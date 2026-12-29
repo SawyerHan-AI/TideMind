@@ -11,18 +11,7 @@ const __filename = fileURLToPath(import.meta.url);
 const repoRoot = path.resolve(path.dirname(__filename), '..');
 const clientRoot = path.join(repoRoot, 'client');
 
-export const ALLOWED_ADVISORIES = new Set([
-  // npm currently models every brace-expansion major as <=5.0.7. The lockfile
-  // guard below requires the patched release in each installed major line.
-  'https://github.com/advisories/GHSA-mh99-v99m-4gvg',
-  // Only affects unstable React Server Components APIs. TideMind is an
-  // Electron HashRouter SPA and the source guard below rejects RSC usage.
-  'https://github.com/advisories/GHSA-qwww-vcr4-c8h2',
-]);
-
-const EXPECTED_BRACE_VERSIONS = new Set(['1.1.21', '2.1.7', '5.0.12']);
-const EXPECTED_ROUTER_VERSION = '7.18.2';
-const EXPECTED_ELECTRON_VERSION = '43.8.7';
+const EXPECTED_ELECTRON_VERSION = '43.10.1';
 const MINIMATCH_ADVISORY = 'https://github.com/advisories/GHSA-g3hv-75wg-m249';
 const MINIMATCH_VERSIONS = {
   root: new Set(['10.2.5']),
@@ -39,7 +28,7 @@ const PICOMATCH_VERSIONS = {
 // Reviewed default-static Astro configuration; an SSR/adapter change requires review.
 const STATIC_ASTRO_CONFIG_SHA256 = '485dc7699f8bb774e17987b6d22eadfb8ca017edf90daba59cff3d58c12490f1';
 
-function allCausesAllowed(name, vulnerabilities, visiting = new Set(), allowed = ALLOWED_ADVISORIES) {
+function allCausesAllowed(name, vulnerabilities, visiting, allowed) {
   const vulnerability = vulnerabilities[name];
   if (visiting.has(name)) return true;
   if (!vulnerability || !Array.isArray(vulnerability.via) || vulnerability.via.length === 0) {
@@ -53,7 +42,7 @@ function allCausesAllowed(name, vulnerabilities, visiting = new Set(), allowed =
   });
 }
 
-function reachesAllowedAdvisory(name, vulnerabilities, visiting = new Set(), allowed = ALLOWED_ADVISORIES) {
+function reachesAllowedAdvisory(name, vulnerabilities, visiting, allowed) {
   if (visiting.has(name)) return false;
   const vulnerability = vulnerabilities[name];
   if (!vulnerability || !Array.isArray(vulnerability.via)) return false;
@@ -65,52 +54,19 @@ function reachesAllowedAdvisory(name, vulnerabilities, visiting = new Set(), all
   });
 }
 
-export function allowedVulnerability(name, vulnerabilities, allowed = ALLOWED_ADVISORIES) {
+export function allowedVulnerability(name, vulnerabilities, allowed = new Set()) {
   return allCausesAllowed(name, vulnerabilities, new Set(), allowed) && reachesAllowedAdvisory(name, vulnerabilities, new Set(), allowed);
 }
 
-// Reviewed 2026-11-07: Electron 43.8.7 includes the 43.8.5/43.8.6 Chromium
-// security backports (#55495, #55517), the eMudhra mitigation
-// (GHSA-jr5w-w6x2-84p9), and Node 24.22.1. npm audit does not cover the
-// bundled Chromium/Node runtime.
-// https://github.com/electron/electron/releases/tag/v43.8.7
+// Reviewed 2026-12-29: 43.10.1 includes the Chromium/V8 backports in
+// 43.9.x and 43.10.0. npm audit does not cover the bundled runtime.
+// https://releases.electronjs.org/release/v43.10.0
+// https://releases.electronjs.org/release/v43.10.1
 export function assertReviewedElectronVersion(lock) {
   const version = lock.packages?.['node_modules/electron']?.version;
   if (version !== EXPECTED_ELECTRON_VERSION) {
     throw new Error(`Electron runtime requires renewed upstream security review; expected ${EXPECTED_ELECTRON_VERSION}, found ${version ?? 'missing'}`);
   }
-}
-
-export function assertPatchedBraceVersions(lock) {
-  const versions = Object.entries(lock.packages ?? {})
-    .filter(([key]) => key === 'node_modules/brace-expansion' || key.endsWith('/node_modules/brace-expansion'))
-    .map(([, value]) => value?.version)
-    .filter(Boolean);
-  if (versions.length === 0) throw new Error('brace-expansion not found in client package-lock');
-  const unexpected = [...new Set(versions)].filter((version) => !EXPECTED_BRACE_VERSIONS.has(version));
-  if (unexpected.length > 0) {
-    throw new Error(`unexpected brace-expansion version(s): ${unexpected.join(', ')}`);
-  }
-}
-
-export function assertExpectedRouterVersions(lock) {
-  const packages = lock.packages ?? {};
-  const router = packages['node_modules/react-router']?.version;
-  const dom = packages['node_modules/react-router-dom']?.version;
-  if (router !== EXPECTED_ROUTER_VERSION || dom !== EXPECTED_ROUTER_VERSION) {
-    throw new Error(
-      `React Router exception is pinned to ${EXPECTED_ROUTER_VERSION}; found router=${router ?? 'missing'}, dom=${dom ?? 'missing'}`,
-    );
-  }
-}
-
-export function containsRscUsage(source) {
-  return (
-    /\b(?:RSC|RSCRouter|createCallServer|matchRSCServerRequest|routeRSCServerRequest)\b/.test(source)
-    || /\bfrom\s*['"]react-router['"]/.test(source)
-    || /\bimport\s*\(\s*['"]react-router['"]\s*\)/.test(source)
-    || /\brequire\s*\(\s*['"]react-router['"]\s*\)/.test(source)
-  );
 }
 
 function walkSourceFiles(directory) {
@@ -122,15 +78,6 @@ function walkSourceFiles(directory) {
     else if (/\.(?:[cm]?[jt]sx?|astro)$/.test(entry)) files.push(target);
   }
   return files;
-}
-
-export function assertNoClientRscUsage(sourceRoot = path.join(clientRoot, 'src')) {
-  const matches = walkSourceFiles(sourceRoot)
-    .filter((file) => containsRscUsage(readFileSync(file, 'utf8')))
-    .map((file) => path.relative(clientRoot, file));
-  if (matches.length > 0) {
-    throw new Error(`React Router RSC exception is invalid because RSC/direct react-router usage was found: ${matches.join(', ')}`);
-  }
 }
 
 // User-approved 0.2.94-only build-time exception; never inherited by a later release.
@@ -211,9 +158,8 @@ export function validateAuditReport(report, lock, sourceRoot, scope = 'client', 
   if (!report || report.error || !report.vulnerabilities || typeof report.vulnerabilities !== 'object'
     || Array.isArray(report.vulnerabilities)) throw new Error('invalid npm audit report');
   const vulnerabilities = report.vulnerabilities;
-  const allowed = new Set(scope === 'client' ? ALLOWED_ADVISORIES : []);
-  allowed.add(MINIMATCH_ADVISORY);
-  allowed.add(PICOMATCH_ADVISORY);
+  // Only the two explicitly release-scoped exceptions below can be considered.
+  const allowed = new Set([MINIMATCH_ADVISORY, PICOMATCH_ADVISORY]);
   const unexpected = Object.keys(vulnerabilities)
     .filter((name) => !allowedVulnerability(name, vulnerabilities, allowed));
   if (unexpected.length > 0) {
@@ -221,11 +167,6 @@ export function validateAuditReport(report, lock, sourceRoot, scope = 'client', 
   }
   assertMinimatchException(vulnerabilities, lock, scope, packageVersion);
   assertPicomatchException(vulnerabilities, lock, scope, packageVersion, releaseVersion, sourceRoot);
-  if (Object.hasOwn(vulnerabilities, 'brace-expansion')) assertPatchedBraceVersions(lock);
-  if (Object.hasOwn(vulnerabilities, 'react-router')) {
-    assertExpectedRouterVersions(lock);
-    assertNoClientRscUsage(sourceRoot);
-  }
   return Object.keys(vulnerabilities);
 }
 
@@ -268,8 +209,6 @@ function main() {
   if (accepted.some(name => reachesAllowedAdvisory(name, report.vulnerabilities, new Set(), new Set([PICOMATCH_ADVISORY])))) {
     console.log('  - 0.2.101 only: GHSA-fc5q-39xc-vjpf high picomatch build-time risk accepted; reviewed versions and trusted build inputs required; vulnerability not fixed');
   }
-  if (accepted.includes('brace-expansion')) console.log('  - brace-expansion pinned to patched versions 1.1.21 / 2.1.7 / 5.0.12');
-  if (accepted.includes('react-router')) console.log('  - React Router 7.18.2 RSC-only advisory accepted; no RSC/direct react-router usage');
 }
 
 const isCli = process.argv[1]

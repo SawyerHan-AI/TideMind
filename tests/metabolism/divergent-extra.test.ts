@@ -127,6 +127,14 @@ describe('runKeystoneIdentification - 额外场景', () => {
     expect(result).toBe(0);
   });
 
+  it('元信息不计入候选总数和 top 5% 名额', () => {
+    for (let i = 0; i < 19; i++) seedNode(db);
+    for (let i = 0; i < 30; i++) seedNode(db, { type: 'meta' });
+    expect(runKeystoneIdentification(db)).toBe(0);
+    seedNode(db);
+    expect(runKeystoneIdentification(db)).toBe(1);
+  });
+
   it('恰好 20 个节点时标记 top 5%（至少 1 个）', () => {
     const nodes = [];
     for (let i = 0; i < 20; i++) {
@@ -166,7 +174,7 @@ describe('runKeystoneIdentification - 额外场景', () => {
   });
 });
 
-import { scoreCandidatePair } from '../../src/metabolism/divergent';
+import { scoreCandidatePair } from '../../src/metabolism/divergent.js';
 
 describe('scoreCandidatePair (纯函数)', () => {
   it('shared=2, deg=2/2 → 1.0 (完美匹配)', () => {

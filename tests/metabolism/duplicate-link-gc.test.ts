@@ -43,6 +43,22 @@ describe('duplicate link gc', () => {
     expect(alive()).toEqual(['r']);
   });
 
+  it('preserves the exact 500-group boundary, direction, separate notes and relationship types', () => {
+    db.transaction(() => {
+      for (let n = 0; n < 501; n++) {
+        const key = String(n).padStart(3, '0');
+        link('confirmed-' + key, { note: key });
+        link('pending-' + key, { note: key, status: 'pending' });
+      }
+      link('different', { note: '002', type: 'tagged' });
+      link('reverse', { note: '003', from: b, to: a });
+    })();
+    expect(runDuplicateLinkGc(db)).toEqual({ groups: 500, deleted: 500 });
+    expect(alive().filter(id => !id.startsWith('confirmed-'))).toEqual(['different', 'pending-500', 'reverse']);
+    expect(runDuplicateLinkGc(db)).toEqual({ groups: 1, deleted: 1 });
+    expect(alive().filter(id => !id.startsWith('confirmed-'))).toEqual(['different', 'reverse']);
+  });
+
   it('ignores already deleted links', () => {
     link('l1'); link('l2');
     db.prepare("UPDATE links SET deleted = 1 WHERE id = 'l2'").run();

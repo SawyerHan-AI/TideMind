@@ -156,6 +156,44 @@ describe('expandFromNode', () => {
     expect(result).toHaveLength(3);
   });
 
+  it.each(['archived', 'superseded', 'cold'])('不可见起点不再沿保留的链接扩展 (%s)', state => {
+    const { A } = buildTestGraph();
+    if (state === 'archived') archiveNode(db, A.id);
+    if (state === 'superseded') db.prepare('UPDATE nodes SET is_superseded = 1 WHERE id = ?').run(A.id);
+    if (state === 'cold') db.prepare('UPDATE nodes SET heat = 0.01 WHERE id = ?').run(A.id);
+    expect(expandFromNode(db, A.id, { depth: 2 })).toEqual([]);
+  });
+
+  it('按关系筛选后再截断，状态、强度和类型必须由同一条边满足', () => {
+    const start = seedNode(db);
+    const other = seedNode(db);
+    const deleted = seedNode(db);
+    const match = seedNode(db);
+    const wanted = [{ type: 'contradicts' as const, confidence: 0.7 }];
+    seedLink(db, start.id, other.id, { strength: 0.9 });
+    seedLink(db, start.id, other.id, { status: 'pending', relation: wanted });
+    seedLink(db, start.id, other.id, { strength: 0.1, relation: wanted });
+    const removed = seedLink(db, start.id, deleted.id, { relation: wanted })!;
+    db.prepare('UPDATE links SET deleted = 1 WHERE id = ?').run(removed.id);
+    seedLink(db, match.id, start.id, {
+      relation: [{ type: 'supports', confidence: 0.9 }, ...wanted],
+    });
+    expect(expandFromNode(db, start.id, { relation: 'contradicts', maxNodes: 1 })).toEqual([match]);
+  });
+
+  it('排除 meta 时不占用结果名额，保留原来的多跳可达性', () => {
+    const start = seedNode(db);
+    const meta = seedNode(db, { type: 'meta' });
+    const direct = seedNode(db);
+    const indirect = seedNode(db);
+    seedLink(db, start.id, meta.id);
+    seedLink(db, start.id, direct.id);
+    seedLink(db, meta.id, indirect.id);
+    expect(expandFromNode(db, start.id, { maxNodes: 1 })).toEqual([meta]);
+    expect(expandFromNode(db, start.id, { maxNodes: 1, excludeMeta: true })).toEqual([direct]);
+    expect(expandFromNode(db, start.id, { depth: 2, maxNodes: 2, excludeMeta: true })).toEqual([direct, indirect]);
+  });
+
   it('起始节点不包含在结果中', () => {
     const { A } = buildTestGraph();
     const result = expandFromNode(db, A.id, { depth: 2 });

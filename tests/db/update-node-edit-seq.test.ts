@@ -7,12 +7,25 @@ import { describe, it, expect } from 'vitest';
 import { setupTestDb, seedNode } from '../helpers/test-db.js';
 import { updateNode, getNode } from '../../src/db/nodes.js';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const editSeq = (db: any, id: string): number => getNode(db, id)!.edit_seq;
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const ver = (db: any, id: string): number => getNode(db, id)!.version;
+function editSeq(db: ReturnType<typeof setupTestDb>, id: string): number {
+  const value = getNode(db, id)?.edit_seq;
+  if (typeof value !== 'number') throw new Error('SQLite fixture must have an edit_seq');
+  return value;
+}
 
 describe('updateNode edit_seq bump 语义', () => {
+  it('the first edit on an old row advances the effective version, not zero', () => {
+    const db = setupTestDb();
+    const n = seedNode(db);
+    db.prepare('UPDATE nodes SET version = 8, edit_seq = 0 WHERE id = ?').run(n.id);
+    updateNode(db, n.id, { content: 'a new edit' });
+    expect(getNode(db, n.id)).toMatchObject({ version: 9, edit_seq: 9 });
+    updateNode(db, n.id, { content: 'automatic edit' }, undefined, { skipEditSeqBump: true });
+    updateNode(db, n.id, { title: 'next title' });
+    expect(getNode(db, n.id)).toMatchObject({ version: 10, edit_seq: 10 });
+    db.close();
+  });
+
   it('用户编辑内容类字段(content)→ bump edit_seq', () => {
     const db = setupTestDb();
     const n = seedNode(db, { content: 'x' });
@@ -41,8 +54,8 @@ describe('updateNode edit_seq bump 语义', () => {
   it('代谢 skipEditSeqBump 仍 bump version(谱系门控不受影响)', () => {
     const db = setupTestDb();
     const n = seedNode(db, { content: 'x' });
-    const before = ver(db, n.id);
+    const before = n.version;
     updateNode(db, n.id, { content: 'metabolized' }, 'reconsolidation', { skipEditSeqBump: true });
-    expect(ver(db, n.id)).toBe(before + 1); // version 仍 +1(代谢谱系),只 edit_seq 因果版本不动
+    expect(getNode(db, n.id)?.version).toBe(before + 1); // version 仍 +1(代谢谱系),只 edit_seq 因果版本不动
   });
 });

@@ -1,19 +1,19 @@
 import { ipcMain, BrowserWindow } from 'electron'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { getClientDb } from '../db.js'
 import {
   listNoteSources, getNoteSource, createNoteSource, updateNoteSource,
   archiveNoteSource, unarchiveNoteSource,
-  markInitialized, getNoteSourceStats,
+  markInitialized, getNoteSourceStats, noteSourceRuntime, type NoteSource,
 } from '@server/integrations/shared/note-sources.js'
-import { getDb } from '@server/db/connection.js'
+import { getDb, getExistingDb } from '@server/db/connection.js'
 import { createLogger } from '@server/utils/logger.js'
 import {
   initSessionManager,
   type InitSessionContext,
   type InitSessionSnapshot,
+  type ToolType,
 } from '@server/integrations/shared/init-session.js'
 import {
   parseNoteSourceCreate,
@@ -27,12 +27,43 @@ import { mainT } from '../i18n.js'
 
 const log = createLogger('note-sources-ipc')
 
-/** Read the current row after loading the runtime: archive or path changes may have won meanwhile. */
-async function startConfiguredObsidianSource(id: string, initializing = false): Promise<void> {
-  const { startObsidianSource } = await import('@server/integrations/obsidian/index.js')
-  const source = getNoteSource(getClientDb(), id)
-  if (!source || source.archived || (!source.initialized && !initializing)) return
-  await startObsidianSource(getDb(), id, source.path, source.poll_interval)
+const { rollingBack, isBusy } = noteSourceRuntime
+const initializers = {
+  logseq: () => import('@server/integrations/logseq/initialization.js'),
+  obsidian: () => import('@server/integrations/obsidian/initialization.js'),
+  'apple-notes': () => import('@server/integrations/apple-notes/initialization.js'),
+  notion: () => import('@server/integrations/notion/initialization.js'),
+}
+
+// 异步加载或停止监听期间可能已关库、切换数据目录或移除来源。旧请求不能重新打开另一份库。
+function bindSource(source: NoteSource) {
+  const { signal } = noteSourceRuntime
+  if (signal.aborted) throw new Error(mainT('noteSource.stopped'))
+  const clientDb = getClientDb()
+  const db = getDb()
+  const currentSource = () => {
+    if (signal.aborted || !db.open || !clientDb.open || getExistingDb() !== db || getClientDb() !== clientDb) return null
+    const current = getNoteSource(db, source.id)
+    return current?.tool_type === source.tool_type && current.created === source.created ? current : null
+  }
+  return { db, currentSource }
+}
+
+async function startConfiguredSource(source: NoteSource): Promise<void> {
+  const { db, currentSource } = bindSource(source)
+  try {
+    const runtime = await noteSourceRuntime.adapter(source.tool_type).load()
+    const current = currentSource()
+    if (!current?.initialized || current.archived || isBusy(source.id)) return
+    await runtime.start(db, current.id, current.path, current.poll_interval)
+  } catch (err) {
+    // 失败的恢复仍保留在归档列表，且不能覆盖用户稍后改过的新配置。
+    const current = currentSource()
+    if (source.archived && current && current.path === source.path && current.poll_interval === source.poll_interval) {
+      archiveNoteSource(db, source.id)
+    }
+    throw err
+  }
 }
 
 function isTerminalStatus(status: InitSessionSnapshot['status']): boolean {
@@ -130,21 +161,19 @@ export function registerNoteSourceHandlers(): void {
     if (!existing) return { success: false, error: 'invalid_arguments', details: ['source not found'] }
     const updates2 = { ...parsedUpdates.data }
     if (updates2.path !== undefined) {
-      const checkedPath = parseNoteSourcePath(existing.tool_type as 'logseq' | 'obsidian' | 'apple-notes' | 'notion', updates2.path)
+      const checkedPath = parseNoteSourcePath(existing.tool_type as ToolType, updates2.path)
       if (!checkedPath.ok) return checkedPath.error
       updates2.path = checkedPath.data
-      if (existing.tool_type === 'obsidian' && updates2.path !== existing.path
-        && initSessionManager.getActiveSourceId() === existing.id) {
-        return { success: false, error: mainT('noteSource.anotherInitializing') }
-      }
+    }
+
+    const restart = (updates2.path !== undefined && updates2.path !== existing.path)
+      || (updates2.pollInterval !== undefined && updates2.pollInterval !== existing.poll_interval)
+    if (restart && isBusy(existing.id)) {
+      return { success: false, error: mainT('noteSource.anotherInitializing') }
     }
 
     updateNoteSource(getClientDb(), parsedId.data, updates2)
-    if (existing.tool_type === 'obsidian' && existing.initialized && !existing.archived
-      && ((updates2.path !== undefined && updates2.path !== existing.path)
-        || (updates2.pollInterval !== undefined && updates2.pollInterval !== existing.poll_interval))) {
-      await startConfiguredObsidianSource(existing.id)
-    }
+    if (restart && existing.initialized && !existing.archived) await startConfiguredSource(existing)
   })
 
   ipcMain.handle('note-sources:archive', async (_e, id: unknown) => {
@@ -154,31 +183,13 @@ export function registerNoteSourceHandlers(): void {
     const source = getNoteSource(getClientDb(), parsedId.data)
     if (!source) return
 
-    archiveNoteSource(getClientDb(), parsedId.data)
-    if (source.tool_type === 'obsidian') {
-      const snapshot = initSessionManager.snapshot(source.id)
-      if (snapshot?.status === 'running' || snapshot?.status === 'aborting') {
-        await initSessionManager.abort(source.id, 'user')
-      }
+    const { currentSource } = bindSource(source)
+    archiveNoteSource(getClientDb(), source.id)
+    if (initSessionManager.getActiveSourceId() === source.id) {
+      await initSessionManager.abort(source.id, 'user')
     }
-
-    // 停止该笔记源的监听
-    try {
-      if (source.tool_type === 'logseq') {
-        const { stopLogseqSource } = await import('@server/integrations/logseq/index.js')
-        // stopLogseqSource 现在 async(drain 在途串行链);移除 source 不必阻塞 IPC,后台 drain 即可
-        void stopLogseqSource(parsedId.data)
-      } else if (source.tool_type === 'obsidian') {
-        const { stopObsidianSource } = await import('@server/integrations/obsidian/index.js')
-        if (getNoteSource(getClientDb(), source.id)?.archived) await stopObsidianSource(source.id)
-      } else if (source.tool_type === 'apple-notes') {
-        const { stopAppleNotesSource } = await import('@server/integrations/apple-notes/index.js')
-        stopAppleNotesSource(parsedId.data)
-      } else if (source.tool_type === 'notion') {
-        const { stopNotionSource } = await import('@server/integrations/notion/index.js')
-        stopNotionSource(parsedId.data)
-      }
-    } catch { /* ignore */ }
+    const runtime = await noteSourceRuntime.adapter(source.tool_type).load()
+    if (currentSource()?.archived) await runtime.stop(source.id)
   })
 
   ipcMain.handle('note-sources:unarchive', async (_e, id: unknown) => {
@@ -186,25 +197,10 @@ export function registerNoteSourceHandlers(): void {
     if (!parsedId.ok) return parsedId.error
 
     const source = getNoteSource(getClientDb(), parsedId.data)
-    if (!source) return
+    if (!source?.archived || rollingBack.has(source.id)) return
 
-    unarchiveNoteSource(getClientDb(), parsedId.data)
-
-    // 重新启动监听
-    try {
-      if (source.tool_type === 'logseq') {
-        const { startLogseqSource } = await import('@server/integrations/logseq/index.js')
-        await startLogseqSource(getDb(), parsedId.data, source.path, source.poll_interval)
-      } else if (source.tool_type === 'obsidian') {
-        await startConfiguredObsidianSource(parsedId.data)
-      } else if (source.tool_type === 'apple-notes') {
-        const { startAppleNotesSource } = await import('@server/integrations/apple-notes/index.js')
-        await startAppleNotesSource(getDb(), parsedId.data, source.path, source.poll_interval)
-      } else if (source.tool_type === 'notion') {
-        const { startNotionSource } = await import('@server/integrations/notion/index.js')
-        await startNotionSource(getDb(), parsedId.data, source.path, source.poll_interval)
-      }
-    } catch { /* ignore */ }
+    unarchiveNoteSource(getClientDb(), source.id)
+    if (source.initialized) await startConfiguredSource(source)
   })
 
   ipcMain.handle('note-sources:stats', async (_e, id: unknown) => {
@@ -232,23 +228,8 @@ export function registerNoteSourceHandlers(): void {
     // 检查是否正在同步
     let syncing = false
     try {
-      if (source.tool_type === 'logseq') {
-        const { getImportProgress } = await import('@server/integrations/logseq/queue.js')
-        const prog = getImportProgress(parsedId.data)
-        syncing = prog.phase !== 'idle' && prog.phase !== 'done'
-      } else if (source.tool_type === 'obsidian') {
-        const { getImportProgress } = await import('@server/integrations/obsidian/queue.js')
-        const prog = getImportProgress(parsedId.data)
-        syncing = prog.phase !== 'idle' && prog.phase !== 'done'
-      } else if (source.tool_type === 'apple-notes') {
-        const { getImportProgress } = await import('@server/integrations/apple-notes/index.js')
-        const prog = getImportProgress(parsedId.data)
-        syncing = prog.phase !== 'idle' && prog.phase !== 'done'
-      } else if (source.tool_type === 'notion') {
-        const { getImportProgress } = await import('@server/integrations/notion/queue.js')
-        const prog = getImportProgress(parsedId.data)
-        syncing = prog.phase !== 'idle' && prog.phase !== 'done'
-      }
+      const { phase } = await noteSourceRuntime.adapter(source.tool_type).progress(source.id)
+      syncing = phase !== 'idle' && phase !== 'done'
     } catch { /* ignore */ }
 
     return { ...stats, syncing, accessible }
@@ -310,6 +291,24 @@ export function registerNoteSourceHandlers(): void {
         // 错误(网络/DNS/502),这里应该回馈"可重试"而不是"token 无效"。
         // UI 侧渲染时可用 `transient` 标识提示用户。
         return { accessible: false, fileCount: 0, path: parsedTestPath, transient: true, error: (err as Error).message }
+      }
+    }
+
+    // Apple Notes 的 path 是只读数据库及账户筛选条件，不能按 Markdown 目录扫描。
+    if (parsedToolType === 'apple-notes') {
+      try {
+        const { parseAccountsFromPath, openNoteStoreDb, detectSchemaVersion, countNotes }
+          = await import('@server/integrations/apple-notes/database.js')
+        const { dbPath, accountZpks } = parseAccountsFromPath(parsedTestPath)
+        const store = openNoteStoreDb(dbPath)
+        try {
+          const fileCount = countNotes(store, detectSchemaVersion(store), accountZpks)
+          return { accessible: true, fileCount, path: parsedTestPath }
+        } finally {
+          store.close()
+        }
+      } catch {
+        return { accessible: false, fileCount: 0, path: parsedTestPath }
       }
     }
 
@@ -392,23 +391,23 @@ export function registerNoteSourceHandlers(): void {
     if (!source) return { success: false, error: mainT('noteSource.notFound') }
 
     try {
-      if (source.tool_type === 'logseq') {
-        const { previewInit } = await import('@server/integrations/logseq/initialization.js')
-        const preview = previewInit(getDb(), parsedId.data, source.path)
-        return { success: true, data: preview }
-      } else if (source.tool_type === 'obsidian') {
-        const { previewInit } = await import('@server/integrations/obsidian/initialization.js')
-        const preview = previewInit(getDb(), parsedId.data, source.path)
-        return { success: true, data: preview }
-      } else if (source.tool_type === 'apple-notes') {
-        const { previewInit } = await import('@server/integrations/apple-notes/initialization.js')
-        const preview = previewInit(getDb(), parsedId.data, source.path)
-        return { success: true, data: preview }
-      } else if (source.tool_type === 'notion') {
-        const { previewInit } = await import('@server/integrations/notion/initialization.js')
-        const token = source.path.startsWith('notion://') ? source.path.slice('notion://'.length) : source.path
-        const preview = await previewInit(token)
-        return { success: true, data: preview }
+      const { db, currentSource } = bindSource(source)
+      const checkSource = () => {
+        if (currentSource()?.path !== source.path || rollingBack.has(source.id)) {
+          throw new Error(mainT('noteSource.stopped'))
+        }
+      }
+      if (source.tool_type === 'notion') {
+        const { previewInit } = await initializers.notion()
+        checkSource()
+        const preview = await previewInit(source.path.replace(/^notion:\/\//, ''))
+        checkSource()
+        return { success: true, data: preview && { ...preview, totalFiles: preview.totalPages } }
+      }
+      if (source.tool_type === 'logseq' || source.tool_type === 'obsidian' || source.tool_type === 'apple-notes') {
+        const { previewInit } = await initializers[source.tool_type]()
+        checkSource()
+        return { success: true, data: previewInit(db, source.id, source.path) }
       }
       return { success: false, error: `${mainT('noteSource.unsupportedType')}: ${source.tool_type}` }
     } catch (err) {
@@ -423,48 +422,50 @@ export function registerNoteSourceHandlers(): void {
     const source = getNoteSource(getClientDb(), parsedId.data)
     if (!source) return { success: false, error: mainT('noteSource.notFound') }
 
-    if (source.tool_type === 'obsidian' && source.archived) return { success: false, error: mainT('noteSource.stopped') }
+    if (source.archived || rollingBack.has(source.id)) return { success: false, error: mainT('noteSource.stopped') }
+    if (initSessionManager.hasActive()) return { success: false, error: mainT('noteSource.anotherInitializing') }
 
-    // 全局互斥
-    const activeId = initSessionManager.getActiveSourceId()
-    if (activeId && activeId !== parsedId.data) {
-      return { success: false, error: mainT('noteSource.anotherInitializing') }
-    }
-
-    // 装配 runner（按 tool_type 选择 runInitialization 实现）
-    const toolType = source.tool_type as 'logseq' | 'obsidian' | 'apple-notes' | 'notion'
+    const { db, currentSource } = bindSource(source)
+    const toolType = source.tool_type as ToolType
     const runner = async (ctx: InitSessionContext): Promise<Record<string, unknown>> => {
-      if (toolType === 'logseq') {
-        const { runInitialization } = await import('@server/integrations/logseq/initialization.js')
-        return await runInitialization(getDb(), ctx, source.path) as unknown as Record<string, unknown>
-      } else if (toolType === 'obsidian') {
-        const { runInitialization } = await import('@server/integrations/obsidian/initialization.js')
-        const { stopObsidianSource } = await import('@server/integrations/obsidian/index.js')
-        await stopObsidianSource(source.id)
+      const [runtime, { runInitialization }] = await Promise.all([
+        noteSourceRuntime.adapter(toolType).load(), initializers[toolType](),
+      ])
+      const checkSource = () => {
         ctx.signal.throwIfAborted()
-        const report = await runInitialization(getDb(), ctx, source.path)
-        ctx.signal.throwIfAborted()
-        const cancelHandoff = () => { void stopObsidianSource(source.id) }
-        ctx.signal.addEventListener('abort', cancelHandoff, { once: true })
-        try {
-          await startConfiguredObsidianSource(source.id, true)
-          ctx.signal.throwIfAborted()
-          const current = getNoteSource(getClientDb(), source.id)
-          if (!current || current.archived || current.path !== source.path) throw new Error(mainT('noteSource.stopped'))
-          markInitialized(getClientDb(), source.id)
-        } finally {
-          ctx.signal.removeEventListener('abort', cancelHandoff)
+        const current = currentSource()
+        if (!current || current.archived || current.path !== source.path || rollingBack.has(source.id)) {
+          throw new Error(mainT('noteSource.stopped'))
         }
-        return report as unknown as Record<string, unknown>
-      } else if (toolType === 'apple-notes') {
-        const { runInitialization } = await import('@server/integrations/apple-notes/initialization.js')
-        return await runInitialization(getDb(), ctx, source.path) as unknown as Record<string, unknown>
-      } else if (toolType === 'notion') {
-        const { runInitialization } = await import('@server/integrations/notion/initialization.js')
-        const token = source.path.startsWith('notion://') ? source.path.slice('notion://'.length) : source.path
-        return await runInitialization(getDb(), ctx, token) as unknown as Record<string, unknown>
+        return current
       }
-      throw new Error(`${mainT('noteSource.unsupportedType')}: ${source.tool_type}`)
+
+      checkSource()
+      await runtime.stop(source.id)
+      checkSource()
+      const input = toolType === 'notion' ? source.path.replace(/^notion:\/\//, '') : source.path
+      const report = await runInitialization(db, ctx, input)
+      const current = checkSource()
+
+      // 首次接入即切换到持续同步。先交接并落库，最后才向窗口发布 done。
+      let stopping: Promise<void> | undefined
+      const cancelHandoff = () => {
+        stopping = Promise.resolve(runtime.stop(source.id))
+        // start 可能比 stop 更晚返回。立即观察拒绝，catch 分支再等待同一次排空。
+        void stopping.catch(err => log.warn('停止笔记源失败', (err as Error).message))
+      }
+      ctx.signal.addEventListener('abort', cancelHandoff, { once: true })
+      try {
+        await runtime.start(db, source.id, current.path, current.poll_interval)
+        checkSource()
+        markInitialized(db, source.id)
+      } catch (err) {
+        await (stopping ?? runtime.stop(source.id))
+        throw err
+      } finally {
+        ctx.signal.removeEventListener('abort', cancelHandoff)
+      }
+      return 'totalPages' in report ? { ...report, totalFiles: report.totalPages } : { ...report }
     }
 
     const startResult = initSessionManager.start({
@@ -478,7 +479,6 @@ export function registerNoteSourceHandlers(): void {
 
     const finalSnap = await waitForTerminal(parsedId.data)
     if (finalSnap.status === 'done') {
-      if (toolType !== 'obsidian') markInitialized(getClientDb(), parsedId.data)
       return { success: true, data: finalSnap.report }
     }
     if (finalSnap.status === 'aborted') {
@@ -520,24 +520,30 @@ export function registerNoteSourceHandlers(): void {
     const source = getNoteSource(getClientDb(), parsedId.data)
     if (!source) return { success: false, error: mainT('noteSource.notFound') }
 
-    // 若仍处于活跃状态（不应该；UI 必先 abort 再 discard），先尝试 abort
-    const snap = initSessionManager.snapshot(parsedId.data)
-    if (snap && (snap.status === 'running' || snap.status === 'aborting')) {
-      await initSessionManager.abort(parsedId.data, 'user')
-    }
+    if (rollingBack.has(source.id)) return { success: false, error: mainT('noteSource.stopped') }
 
+    rollingBack.add(source.id)
     try {
-      if (source.tool_type === 'obsidian') {
-        const { stopObsidianSource } = await import('@server/integrations/obsidian/index.js')
-        await stopObsidianSource(source.id)
+      const { db, currentSource } = bindSource(source)
+      if (initSessionManager.getActiveSourceId() === source.id) {
+        const stopped = await initSessionManager.abort(source.id, 'user')
+        if (!stopped.canDiscard) return { success: false, error: stopped.error ?? mainT('noteSource.stopped') }
       }
-      const { rollbackNoteSource } = await import('@server/integrations/shared/rollback.js')
-      rollbackNoteSource(getDb(), parsedId.data, source.tool_type)
-      // 清空 SessionManager 中残留的终态会话
-      try { initSessionManager.discard(parsedId.data) } catch { /* ignore */ }
+
+      const [runtime, { rollbackNoteSource }] = await Promise.all([
+        noteSourceRuntime.adapter(source.tool_type).load(), import('@server/integrations/shared/rollback.js'),
+      ])
+      if (currentSource()?.path !== source.path) return { success: false, error: mainT('noteSource.notFound') }
+      await runtime.stop(source.id)
+      if (currentSource()?.path !== source.path) return { success: false, error: mainT('noteSource.notFound') }
+
+      rollbackNoteSource(db, source.id, source.tool_type)
+      initSessionManager.discard(source.id)
       return { success: true }
     } catch (err) {
       return { success: false, error: (err as Error).message }
+    } finally {
+      rollingBack.delete(source.id)
     }
   })
 
@@ -551,19 +557,7 @@ export function registerNoteSourceHandlers(): void {
     if (!source) return null
 
     try {
-      if (source.tool_type === 'logseq') {
-        const { getImportProgress } = await import('@server/integrations/logseq/queue.js')
-        return getImportProgress(parsedId.data)
-      } else if (source.tool_type === 'obsidian') {
-        const { getImportProgress } = await import('@server/integrations/obsidian/queue.js')
-        return getImportProgress(parsedId.data)
-      } else if (source.tool_type === 'apple-notes') {
-        const { getImportProgress } = await import('@server/integrations/apple-notes/index.js')
-        return getImportProgress(parsedId.data)
-      } else if (source.tool_type === 'notion') {
-        const { getImportProgress } = await import('@server/integrations/notion/queue.js')
-        return getImportProgress(parsedId.data)
-      }
+      return await noteSourceRuntime.adapter(source.tool_type).progress(source.id)
     } catch { /* ignore */ }
     return null
   })
@@ -576,19 +570,13 @@ export function registerNoteSourceHandlers(): void {
     if (!source) return { success: false, error: mainT('noteSource.notFound') }
 
     try {
-      if (source.tool_type === 'logseq') {
-        const { triggerFullRescan } = await import('@server/integrations/logseq/index.js')
-        await triggerFullRescan(getDb(), parsedId.data, source.path)
-      } else if (source.tool_type === 'obsidian') {
-        const { triggerFullRescan } = await import('@server/integrations/obsidian/index.js')
-        await triggerFullRescan(getDb(), parsedId.data, source.path)
-      } else if (source.tool_type === 'apple-notes') {
-        const { triggerFullRescan } = await import('@server/integrations/apple-notes/index.js')
-        await triggerFullRescan(getDb(), parsedId.data, source.path)
-      } else if (source.tool_type === 'notion') {
-        const { triggerFullRescan } = await import('@server/integrations/notion/index.js')
-        await triggerFullRescan(getDb(), parsedId.data, source.path)
+      const { db, currentSource } = bindSource(source)
+      const runtime = await noteSourceRuntime.adapter(source.tool_type).load()
+      const current = currentSource()
+      if (!current || current.archived || current.path !== source.path || isBusy(source.id)) {
+        return { success: false, error: mainT('noteSource.stopped') }
       }
+      await runtime.rescan(db, current.id, current.path)
       return { success: true }
     } catch (err) {
       return { success: false, error: (err as Error).message }

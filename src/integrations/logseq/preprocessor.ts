@@ -36,13 +36,16 @@ function getBlockIndex(graphRoot: string): Map<string, string> {
  * 注意：walkMdFiles 内部已过滤 iCloud dataless 文件，indexFileBlocks 里的读操作
  * 不会阻塞主进程 event loop。
  */
-export function buildBlockIndex(graphRoot: string): Map<string, string> {
+export function buildBlockIndex(
+  graphRoot: string,
+  files = walkMdFiles(graphRoot),
+  contentCache?: ReadonlyMap<string, string>,
+): Map<string, string> {
   const idx = getBlockIndex(graphRoot);
   const contentHashes = new Map<string, string>();
   idx.clear();
-  const files = walkMdFiles(graphRoot);
   for (const filePath of files) {
-    const content = indexFileBlocks(filePath, idx);
+    const content = indexFileBlocks(filePath, idx, contentCache?.get(filePath));
     if (content !== null) contentHashes.set(filePath, computeContentHash(content));
   }
   return contentHashes;
@@ -59,10 +62,13 @@ export function updateBlockIndexForFile(filePath: string, graphRoot: string): vo
   indexFileBlocks(filePath, idx);
 }
 
-function indexFileBlocks(filePath: string, blockIndex: Map<string, string>): string | null {
-  const res = safeReadTextFileSync(filePath);
-  if (!res.ok) return null;
-  const content = res.content;
+function indexFileBlocks(filePath: string, blockIndex: Map<string, string>, content?: string): string | null {
+  if (content === undefined) {
+    const res = safeReadTextFileSync(filePath);
+    if (!res.ok) return null;
+    content = res.content;
+  }
+  if (!content.includes('id:: ')) return content;
 
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
@@ -129,11 +135,13 @@ export function getBlockIndexSize(graphRoot: string): number {
 export function walkMdFiles(
   graphRoot: string,
   onDatalessSkip?: (filePath: string) => void,
+  onScanError?: (filePath: string) => void,
 ): string[] {
   return walkFilesFiltered(graphRoot, {
     extensions: ['.md'],
     excludeDir: isExcludedDir,
     onDatalessSkip,
+    onScanError,
   });
 }
 
@@ -164,9 +172,12 @@ export function isExcludedDir(relPath: string): boolean {
  * 避免深层子目录里的同名文件夹被误排除。
  */
 export function shouldProcessFile(relPath: string): boolean {
-  if (!relPath.endsWith('.md')) return false;
+  if (!/\.md$/i.test(relPath)) return false;
   const normalized = relPath.replace(/\\/g, '/');
-  const firstSegment = normalized.includes('/') ? normalized.split('/')[0] : '';
+  const parts = normalized.split('/');
+  // 与整库扫描一致，不导入隐藏目录内的文件。
+  if (parts.slice(0, -1).some(part => part.startsWith('.'))) return false;
+  const firstSegment = parts.length > 1 ? parts[0] : '';
   return !EXCLUDED_DIRS.some(excluded => {
     if (excluded.includes('/')) {
       return normalized === excluded || normalized.startsWith(excluded + '/');

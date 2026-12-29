@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle, CheckCircle2, Clock, Loader2, RefreshCw, XCircle } from 'lucide-react'
 import type {
@@ -53,17 +53,22 @@ export function CliModelCatalogPanel({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [refreshError, setRefreshError] = useState<string | null>(null)
-  const [selectedTargets, setSelectedTargets] = useState<string[]>([])
+  const [manualTargets, setManualTargets] = useState<string[] | null>(null)
+  const request = useRef(0)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
   const [showHistory, setShowHistory] = useState(false)
 
   const load = useCallback(async () => {
+    const current = ++request.current
     try {
       const next = await window.api.connections.models(connectionId)
+      if (current !== request.current) return null
       setView(next)
       setLoadError(null)
       return next
     } catch (error) {
-      setLoadError((error as Error).message)
+      if (current === request.current) setLoadError((error as Error).message)
       return null
     }
   }, [connectionId])
@@ -80,8 +85,8 @@ export function CliModelCatalogPanel({
     } catch (error) {
       setRefreshError((error as Error).message)
     } finally {
+      await load()
       setRefreshing(false)
-      void load()
     }
   }, [connectionId, load, t])
 
@@ -90,23 +95,10 @@ export function CliModelCatalogPanel({
     void load().then(next => {
       // Opening the settings shows the cache immediately; a stale catalog is
       // refreshed asynchronously (metadata only, never a model call).
-      if (!cancelled && next && next.catalogStale && next.binding && !busy) void refresh()
+      if (!cancelled && next && next.catalogStale && next.binding && !busyRef.current) void refresh()
     })
     return () => { cancelled = true }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectionId, refreshKey])
-
-  // Default test target (design §6): the single in-use model, else the CLI default.
-  useEffect(() => {
-    if (!view) return
-    const inUse = [...new Set(view.inUse.map(route => route.modelId))]
-    setSelectedTargets(current => {
-      if (current.length > 0) return current
-      if (inUse.length === 1) return inUse
-      if (inUse.length === 0) return [FOLLOW_DEFAULT]
-      return []
-    })
-  }, [view])
+  }, [load, refresh, refreshKey])
 
   const catalogItems = useMemo(
     () => (view?.catalog?.items ?? []).filter(item => !item.hidden),
@@ -133,10 +125,15 @@ export function CliModelCatalogPanel({
     return <Loader2 size={12} className="animate-spin text-gray-500" />
   }
 
+  // A refreshed catalog can hide a previously selected target. Never send a
+  // test for a model the user can no longer see or explicitly deselect.
+  const inUse = [...new Set(view.inUse.map(route => route.modelId))]
+  const defaults = inUse.length === 1 ? inUse : inUse.length === 0 ? [FOLLOW_DEFAULT] : []
+  const selectedTargets = manualTargets?.filter(model => targetOptions.some(([id]) => id === model)) ?? defaults
   const toggleTarget = (model: string) => {
-    setSelectedTargets(current => current.includes(model)
-      ? current.filter(item => item !== model)
-      : current.length >= 10 ? current : [...current, model])
+    setManualTargets(selectedTargets.includes(model)
+      ? selectedTargets.filter(item => item !== model)
+      : selectedTargets.length >= 10 ? selectedTargets : [...selectedTargets, model])
   }
   const catalog = view.catalog
   const scopeUnknown = view.binding?.scopeState === 'unknown'
@@ -255,7 +252,7 @@ export function CliModelCatalogPanel({
           <button
             type="button"
             onClick={() => onTest(selectedTargets)}
-            disabled={busy || selectedTargets.length === 0}
+            disabled={busy || refreshing || selectedTargets.length === 0}
             className="px-2.5 py-1 text-[11px] bg-white/5 hover:bg-white/10 rounded-md text-gray-300 disabled:opacity-40"
           >
             {t('model.catalog.testSelected')}

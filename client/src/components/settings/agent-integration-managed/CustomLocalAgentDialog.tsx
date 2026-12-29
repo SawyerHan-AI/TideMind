@@ -375,7 +375,7 @@ export function CustomLocalAgentDialog({
               <ReviewRow label={t('agent.managed.custom.target')} value={preflight.targetLabel} />
               <ReviewRow label="EB_AGENT_ID" value={preflight.agentId} mono />
               {preflight.reusedLegacyInstallationId && <ReviewRow label={t('agent.managed.custom.legacyIdentity')} value={t('agent.managed.custom.identityPreserved')} />}
-              <ReviewRow label={t('agent.managed.custom.components')} value={preflight.componentKeys.map(key => t(`agent.managed.component.${key}`)).join(' · ')} />
+              <ReviewRow label={t('agent.managed.custom.components')} value={preflight.componentKeys.map(key => t(componentLabelKey(key))).join(' · ')} />
               <ul className="rounded-lg border border-amber-400/15 bg-amber-400/[0.06] px-4 py-3 text-[11px] leading-relaxed text-amber-200">
                 {preflight.warnings.map(warning => <li key={warning}>• {t(`agent.managed.custom.warning.${warning}`)}</li>)}
               </ul>

@@ -21,6 +21,13 @@ vi.mock('../../src/config.js', () => ({
   getDataDir: () => '/tmp/test-eb',
 }));
 
+const accessToken = vi.hoisted(() => vi.fn());
+vi.mock('google-auth-library', () => ({
+  GoogleAuth: class {
+    async getClient() { return { getAccessToken: accessToken }; }
+  },
+}));
+
 import { getConfig } from '../../src/config.js';
 
 // We need to test the module in isolation, so mock fetch globally
@@ -288,4 +295,63 @@ it('rejects a selected Vertex connection absent from the Worker snapshot instead
     expect(await getEmbedding('synthetic',{configSnapshot:config})).toBeNull();
     expect(mockFetch).not.toHaveBeenCalled();
   } finally { runtime.clearMetabolismWorkerRuntimeContext(); }
+});
+
+it('charges Vertex token acquisition and fetch to the same recall deadline', async () => {
+  const { getEmbedding, clearEmbeddingTokenCache } = await import('../../src/llm/embedding.js');
+  const runtime = await import('../../src/metabolism/worker-runtime-context.js');
+  const config = {
+    embedding: { provider: 'vertex', dimensions: 2 },
+    vertex: { project_id: 'synthetic', region: 'us-central1' },
+  } as ReturnType<typeof getConfig>;
+  runtime.installMetabolismWorkerRuntimeContext({
+    runtimeRevision: 1, dataDir: '/synthetic-worker-data',
+    config: { ...config, general: { data_dir: '/synthetic-worker-data' }, metabolism: {}, llm: {} },
+    connectionSnapshot: { connections: [] }, strategySnapshot: {},
+    credentials: { legacyVertex: { project_id: 'synthetic' } },
+  });
+  vi.useFakeTimers();
+  const clock = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  try {
+    clearEmbeddingTokenCache();
+    accessToken.mockImplementationOnce(async () => {
+      vi.advanceTimersByTime(2500);
+      return { token: 'synthetic-token' };
+    });
+    mockFetch.mockReset().mockImplementationOnce(async (_url, { signal }) => {
+      vi.advanceTimersByTime(500);
+      signal.throwIfAborted();
+      return { ok: true, json: async () => ({ predictions: [{ embeddings: { values: [1, 0] } }] }) };
+    });
+    const result = await getEmbedding('text', { configSnapshot: config, timeoutMs: 3000 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(result).toBeNull();
+  } finally {
+    clearEmbeddingTokenCache();
+    clock.mockRestore();
+    vi.useRealTimers();
+    runtime.clearMetabolismWorkerRuntimeContext();
+  }
+});
+
+it.each([
+  { values: [0, 0] }, { values: [1, null] }, { values: [1e100, 0] }, { values: ['1', 0] },
+])('does not report malformed or unusable provider coordinates as a success: $values', async ({ values }) => {
+  const { getEmbedding, setEmbeddingSuccessHook } = await import('../../src/llm/embedding.js');
+  const success = vi.fn();
+  setEmbeddingSuccessHook(success);
+  try {
+    const config = {
+      embedding: { provider: 'ollama', dimensions: 2, model: 'synthetic' },
+      ollama: { url: 'http://localhost:11434' },
+    } as ReturnType<typeof getConfig>;
+    mockFetch.mockReset().mockResolvedValueOnce({ ok: true, json: async () => ({ embeddings: [values] }) });
+    expect(await getEmbedding('synthetic', { configSnapshot: config })).toBeNull();
+    expect(success).not.toHaveBeenCalled();
+  } finally { setEmbeddingSuccessHook(null); }
 });

@@ -1,10 +1,17 @@
+import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
+import { createRequire } from 'node:module'
+import os from 'node:os'
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { transformSync } from 'esbuild'
 import { rollup } from 'rollup'
-import { AGENT_INTEGRATION_RELEASE_MANIFEST } from '../../client/electron/agent-integration/release-manifest'
+import {
+  AGENT_INTEGRATION_RELEASE_MANIFEST,
+  type AgentReleaseDistributionArtifactReceipt,
+  type AgentReleaseEntry,
+} from '../../client/electron/agent-integration/release-manifest'
 
 // @ts-expect-error local plain-ESM release helper has no declaration file
 import {
@@ -19,6 +26,7 @@ const sourceManifest = fs.readFileSync(path.resolve(
   'client/electron/agent-integration/release-manifest.ts',
 ), 'utf8')
 const sourceContract = parseSourceAgentIntegrationReleaseContract(sourceManifest)
+const sourceEntries: readonly AgentReleaseEntry[] = sourceContract.entries
 const catalogSource = fs.readFileSync(path.resolve('client/electron/agent-integration/catalog.ts'), 'utf8')
 
 describe('source release contract matches the actual runtime manifest', () => {
@@ -37,8 +45,8 @@ describe('source release contract matches the actual runtime manifest', () => {
   it('reads embedded Catalog facts for bundles, even when an external Catalog differs', () => {
     const embedded = catalogSource.replace("memoryDomain: 'none'", "memoryDomain: 'host_registry'")
       + '\n' + sourceManifest.replace("import { AGENT_CATALOG } from './catalog'", '')
-    const parsed = parseSourceAgentIntegrationReleaseContract(embedded, catalogSource)
-    const component = parsed.entries.find(entry => entry.catalogId === 'qwenwork-desktop')?.components.find(component => component.componentKey === 'memory_tools')
+    const entries: readonly AgentReleaseEntry[] = parseSourceAgentIntegrationReleaseContract(embedded, catalogSource).entries
+    const component = entries.find(entry => entry.catalogId === 'qwenwork-desktop')?.components.find(component => component.componentKey === 'memory_tools')
     expect(component).toMatchObject({ applicability: 'supported', deliveryMode: 'guided', mutationDomain: 'host_registry' })
     expect(() => parseSourceAgentIntegrationReleaseContract(sourceManifest.replace("import { AGENT_CATALOG } from './catalog'", ''), catalogSource))
       .toThrow(/P0_COMPONENTS/)
@@ -99,7 +107,7 @@ describe('source release contract matches the actual runtime manifest', () => {
   })
 })
 
-function frozenEntriesSource(entries = sourceContract.entries): string {
+function frozenEntriesSource(entries = sourceEntries): string {
   const expressions = new Map([
     ['instruction,memory_tools,lifecycle', 'ALL_COMPONENTS'],
     ['instruction,memory_tools', 'CORE_COMPONENTS'],
@@ -183,30 +191,25 @@ function createProductionAgentIntegrationComposition() {
 describe('packaged Agent Integration release manifest gate', () => {
   it('accepts OMP x64 only with the independently frozen baseline native path', () => {
     const digest = (value: string) => crypto.createHash('sha256').update(value).digest('hex')
-    const executable = { role: 'npm_package_executable', relativePath: 'dist/cli.js', sha256: '1'.repeat(64), sizeBytes: 10, executable: true, normalization: 'raw' }
-    const manifest = { role: 'package_manifest', relativePath: 'package.json', sha256: '2'.repeat(64), sizeBytes: 20, executable: false, normalization: 'raw' }
+    const executable = { role: 'npm_package_executable', relativePath: 'dist/cli.js', sha256: '1'.repeat(64), sizeBytes: 10, executable: true, normalization: 'raw' } as const
+    const manifest = { role: 'package_manifest', relativePath: 'package.json', sha256: '2'.repeat(64), sizeBytes: 20, executable: false, normalization: 'raw' } as const
     const components = [
       {
-        role: 'platform_selector', installName: '@oh-my-pi/pi-natives', manifestName: '@oh-my-pi/pi-natives', version: '18.1.11',
+        role: 'platform_selector' as const, installName: '@oh-my-pi/pi-natives', manifestName: '@oh-my-pi/pi-natives', version: '18.1.11',
         integrity: 'sha512-YQ==', artifactSha256: '3'.repeat(64), artifactSizeBytes: 30,
         ownedPackageSha256: '4'.repeat(64), ownedEntryCount: 2, ownedTotalBytes: 40,
         nativeExecutableRelativePath: null, nativeExecutableSha256: null, nativeExecutableSizeBytes: null,
       },
       {
-        role: 'platform_leaf', installName: '@oh-my-pi/pi-natives-darwin-x64', manifestName: '@oh-my-pi/pi-natives-darwin-x64', version: '18.1.11',
+        role: 'platform_leaf' as const, installName: '@oh-my-pi/pi-natives-darwin-x64', manifestName: '@oh-my-pi/pi-natives-darwin-x64', version: '18.1.11',
         integrity: 'sha512-Yg==', artifactSha256: '5'.repeat(64), artifactSizeBytes: 50,
         ownedPackageSha256: '6'.repeat(64), ownedEntryCount: 2, ownedTotalBytes: 60,
         nativeExecutableRelativePath: 'pi_natives.darwin-x64-baseline.node',
         nativeExecutableSha256: '7'.repeat(64), nativeExecutableSizeBytes: 70,
       },
     ]
-    const runtimeComponents = components.map(component => {
-      const runtime = { ...component } as Record<string, unknown>
-      delete runtime.artifactSha256
-      delete runtime.artifactSizeBytes
-      return runtime
-    })
-    const receipt: any = {
+    const runtimeComponents = components.map(({ artifactSha256, artifactSizeBytes, ...runtime }) => runtime)
+    const receipt = {
       distributionId: 'omp:oh-my-pi', packageProvenance: 'npm_metadata:@oh-my-pi/pi-coding-agent',
       version: '18.1.11', architecture: 'x64', artifactSha256: '8'.repeat(64), artifactSizeBytes: 80,
       executableSha256: executable.sha256, executableSizeBytes: executable.sizeBytes,
@@ -217,17 +220,18 @@ describe('packaged Agent Integration release manifest gate', () => {
         ownedTotalBytes: 100, proofNodes: [executable, manifest],
         composition: { entryRule: 'js_entry_loads_platform_native_v1', components },
       },
-    }
+      distributionSha256: '', portableArtifactFingerprint: '',
+    } satisfies AgentReleaseDistributionArtifactReceipt
     receipt.distributionSha256 = digest(JSON.stringify({
       schema: 'npm-composed-owned-packages-v1',
       root: { packageName: '@oh-my-pi/pi-coding-agent', integrity: receipt.npmPackage.integrity, ownedPackageSha256: receipt.npmPackage.ownedPackageSha256, ownedEntryCount: 3, ownedTotalBytes: 100 },
       entryRule: 'js_entry_loads_platform_native_v1', components: runtimeComponents,
     }))
     receipt.portableArtifactFingerprint = portableArtifactFingerprint(receipt)
-    const entries = sourceContract.entries.map(entry => entry.catalogId === 'omp-cli' ? {
+    const entries = sourceEntries.map(entry => entry.catalogId === 'omp-cli' ? {
       ...entry,
       officialDistributions: entry.officialDistributions.map(distribution => ({
-        ...distribution, supportedMacArchitectures: ['x64'],
+        ...distribution, supportedMacArchitectures: ['x64'] as const,
       })),
       releaseAcceptedExactVersions: ['18.1.11'],
       acceptedDistributionArtifacts: [receipt],
@@ -253,7 +257,7 @@ describe('packaged Agent Integration release manifest gate', () => {
       nativeExecutableRelativePath: 'claude', nativeExecutableSha256: executable.sha256,
       nativeExecutableSizeBytes: executable.sizeBytes,
     }
-    const receipt: any = {
+    const receipt = {
       packageProvenance: 'npm_metadata:@anthropic-ai/claude-code', version: '2.1.261',
       portableFingerprintSchema: 'npm-composed-platform-surface-v1',
       executableSha256: executable.sha256, executableSizeBytes: executable.sizeBytes,
@@ -262,14 +266,13 @@ describe('packaged Agent Integration release manifest gate', () => {
         ownedTotalBytes: 40, proofNodes: [executable],
         composition: { entryRule: 'copy_platform_binary_v1', components: [component] },
       },
+      distributionSha256: '',
     }
-    const runtimeComponents = [{ ...component }]
-    delete runtimeComponents[0].artifactSha256
-    delete runtimeComponents[0].artifactSizeBytes
+    const { artifactSha256, artifactSizeBytes, ...runtimeComponent } = component
     receipt.distributionSha256 = digest(JSON.stringify({
       schema: 'npm-composed-owned-packages-v1',
       root: { packageName: '@anthropic-ai/claude-code', integrity: receipt.npmPackage.integrity, ownedPackageSha256: receipt.npmPackage.ownedPackageSha256, ownedEntryCount: 3, ownedTotalBytes: 40 },
-      entryRule: 'copy_platform_binary_v1', components: runtimeComponents,
+      entryRule: 'copy_platform_binary_v1', components: [runtimeComponent],
     }))
     expect(portableArtifactFingerprint(receipt)).toMatch(/^[a-f0-9]{64}$/u)
     const tampered = structuredClone(receipt)
@@ -348,8 +351,7 @@ describe('packaged Agent Integration release manifest gate', () => {
       ownedTotalBytes: receipt.npmPackage.ownedTotalBytes,
     })))
 
-    const wrongIntegrity = structuredClone(receipt)
-    wrongIntegrity.npmPackage.integrity = 'sha512-YQ=='
+    const wrongIntegrity = { ...receipt, npmPackage: { ...receipt.npmPackage, integrity: 'sha512-YQ==' } }
     expect(() => portableArtifactFingerprint(wrongIntegrity)).toThrow(/distribution identity/)
 
     const pollutedLauncher = structuredClone(receipt)
@@ -425,7 +427,7 @@ describe('packaged Agent Integration release manifest gate', () => {
       return candidate
     }
     const receipts = [receipt('arm64'), receipt('x64')]
-    const entries = sourceContract.entries.map(entry => entry.catalogId === 'kimi-code-native'
+    const entries = sourceEntries.map(entry => entry.catalogId === 'kimi-code-native'
       ? { ...entry, releaseAcceptedExactVersions: ['0.41.0'], acceptedDistributionArtifacts: receipts }
       : entry)
     expect(() => parseSourceAgentIntegrationReleaseContract(bundle({
@@ -525,7 +527,7 @@ describe('packaged Agent Integration release manifest gate', () => {
   })
 
   it('rejects an accepted exact version without the complete immutable distribution artifact matrix', () => {
-    const incompleteEntries = sourceContract.entries.map(entry => entry.catalogId === 'claude-code-cli'
+    const incompleteEntries = sourceEntries.map(entry => entry.catalogId === 'claude-code-cli'
       ? { ...entry, acceptedDistributionArtifacts: entry.acceptedDistributionArtifacts.slice(1) }
       : entry)
     expect(() => parseSourceAgentIntegrationReleaseContract(bundle({
@@ -541,8 +543,58 @@ describe('packaged Agent Integration release manifest gate', () => {
       customEnabled: true,
       customModes: ['nonstandard_config_root', 'manual_mcp_client'],
     })
-    expect(sourceContract.entries.map(entry => entry.catalogId)).toEqual(AGENT_INTEGRATION_RELEASE_MANIFEST.entries.map(entry => entry.catalogId))
+    expect(sourceEntries.map(entry => entry.catalogId)).toEqual(AGENT_INTEGRATION_RELEASE_MANIFEST.entries.map(entry => entry.catalogId))
   })
+
+  it.skipIf(process.platform !== 'darwin')('checks native architecture from Mach-O headers even under mac-arm64', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind-packaged-'))
+    const contents = path.join(root, 'mac-arm64/Tide Mind.app/Contents')
+    const resources = path.join(contents, 'Resources')
+    const unpacked = path.join(resources, 'app.asar.unpacked')
+    const write = (file: string, bytes: Buffer | string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, bytes)
+    }
+    // Minimal, non-executable 64-bit Mach-O headers for lipo.
+    const header = (cpu: 'arm64' | 'x64') => {
+      const bytes = Buffer.alloc(32)
+      bytes.writeUInt32LE(0xfeedfacf, 0)
+      bytes.writeUInt32LE(cpu === 'arm64' ? 0x0100000c : 0x01000007, 4)
+      bytes.writeUInt32LE(cpu === 'arm64' ? 0 : 3, 8)
+      bytes.writeUInt32LE(6, 12)
+      return bytes
+    }
+    try {
+      write(path.join(contents, 'MacOS/Tide Mind'), header('arm64'))
+      for (const name of AGENT_RUNTIME_BUNDLES) write(path.join(unpacked, 'out/bin', name), '// fixture')
+      write(path.join(unpacked, 'out/bin/build-provenance.json'), JSON.stringify({
+        schemaVersion: 1, appVersion: sourceContract.version, sourceCommit: 'development-unbound',
+      }))
+      for (const name of ['better-sqlite3', 'sqlite-vec', 'bindings', 'file-uri-to-path']) {
+        write(path.join(unpacked, 'node_modules', name, 'index.js'), '// fixture')
+      }
+      write(path.join(unpacked, 'node_modules/better-sqlite3/build/Release/better_sqlite3.node'), header('arm64'))
+      write(path.join(unpacked, 'node_modules/secure-store-mac/secure-store-mac.node'), header('arm64'))
+      const vec = path.join(unpacked, 'node_modules/sqlite-vec-darwin-arm64/vec0.dylib')
+      write(vec, header('arm64'))
+      const asar = createRequire(path.resolve('client/package.json'))('@electron/asar')
+      write(path.join(root, 'fixture/out/main/index.js'), bundle())
+      await asar.createPackage(path.join(root, 'fixture'), path.join(resources, 'app.asar'))
+      const verify = (...args: string[]) => execFileSync(process.execPath, [
+        'scripts/verify-mac-release-assets.mjs', '--arch', 'arm64', '--release-dir', root, '--runtime-assets-only', ...args,
+      ], { encoding: 'utf8', stdio: 'pipe' })
+      expect(verify()).toContain('verified unsigned arm64')
+      expect(verify('--app', path.relative(process.cwd(), path.dirname(contents)))).toContain('verified unsigned arm64')
+      const hook = path.join(unpacked, 'out/bin/hook-codex-user-prompt-submit.cjs')
+      fs.unlinkSync(hook)
+      expect(verify).toThrow(/missing Agent runtime bundle hook-codex-user-prompt-submit/u)
+      write(hook, '// fixture')
+      write(vec, header('x64'))
+      expect(verify).toThrow(/native architecture mismatch.*vec0\.dylib/u)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
 
   it('requires the Pi native lifecycle runtime in every packaged app', () => {
     expect(AGENT_RUNTIME_BUNDLES).toContain('hook-pi-lifecycle.cjs')
@@ -579,7 +631,7 @@ describe('packaged Agent Integration release manifest gate', () => {
   it('blocks a formal package when a synthetic production contract lacks a frozen exact candidate', () => {
     const incomplete = {
       ...sourceContract,
-      entries: sourceContract.entries.map(entry => entry.catalogId === 'claude-code-cli'
+      entries: sourceEntries.map(entry => entry.catalogId === 'claude-code-cli'
         ? { ...entry, releaseAcceptedExactVersions: [], acceptedDistributionArtifacts: [] }
         : entry),
     }
@@ -588,7 +640,7 @@ describe('packaged Agent Integration release manifest gate', () => {
     expect(() => assertAgentIntegrationReleaseAcceptance(sourceContract)).not.toThrow()
     expect(() => assertAgentIntegrationReleaseAcceptance({
       ...sourceContract,
-      entries: sourceContract.entries.map(entry => entry.catalogId === 'claude-code-cli'
+      entries: sourceEntries.map(entry => entry.catalogId === 'claude-code-cli'
         ? { ...entry, releaseAcceptedExactVersions: ['not-observed'] }
         : entry),
     })).toThrow(/acceptance is incomplete.*claude-code-cli/u)
@@ -623,10 +675,10 @@ describe('packaged Agent Integration release manifest gate', () => {
     expect(inspectPackagedAgentIntegrationReleaseManifest(emitted, sourceContract).entryCount).toBe(AGENT_INTEGRATION_RELEASE_MANIFEST.entries.length)
     const executable = bundle().replace('"releaseMode":"production"', '"releaseMode":invokeReleaseMode()')
     expect(() => inspectPackagedAgentIntegrationReleaseManifest(executable, sourceContract))
-      .toThrow(`invalid ${sourceContract.entries[0].catalogId} details`)
+      .toThrow(`invalid ${sourceEntries[0].catalogId} details`)
     const duplicate = bundle().replace('"releaseMode":"production"', '"releaseMode":\'production\',"releaseMode":"production"')
     expect(() => inspectPackagedAgentIntegrationReleaseManifest(duplicate, sourceContract))
-      .toThrow(`invalid ${sourceContract.entries[0].catalogId} details`)
+      .toThrow(`invalid ${sourceEntries[0].catalogId} details`)
   })
 
   it('rejects version/schema drift and an empty default surface', () => {

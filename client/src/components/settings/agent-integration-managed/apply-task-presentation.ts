@@ -56,7 +56,13 @@ export function mergeApplyTaskProgress(
   current: AgentIntegrationApplyTaskDto | null,
   incoming: AgentIntegrationApplyTaskDto,
 ): AgentIntegrationApplyTaskDto {
-  if (!current || current.id === incoming.id) return incoming
+  if (!current) return incoming
+  if (current.id === incoming.id) {
+    // Progress events can overtake the initial readback. A completed readback
+    // may still refine an awaiting-verification result.
+    if (incoming.state === 'running' && (current.state === 'completed' || incoming.results.length < current.results.length)) return current
+    return incoming
+  }
   const priority = applyTaskPresentationPriority(incoming) - applyTaskPresentationPriority(current)
   if (priority < 0) return incoming
   if (priority === 0 && incoming.startedAt > current.startedAt) return incoming

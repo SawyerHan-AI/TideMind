@@ -1,26 +1,10 @@
-/**
- * writeVertexCredentials 文件权限测试(HIGH bug 修复)。
- *
- * 背景:
- *   原版 `unlinkSync + writeFileSync({mode:0o600})`,unlink 失败时空 catch 吞掉,
- *   然后 writeFileSync 在现有 0o644 文件上 truncate —— Node.js writeFileSync 的
- *   mode 选项**只在创建新文件时**应用,truncate 不改 mode。GCP Service Account
- *   私钥继续以 0o644 落盘,世界可读。
- *
- * 修复:writeFileSync 之后**强制** chmodSync(destPath, 0o600) 兜底。
- *
- * 本测试覆盖三个场景:
- *   1. 不存在目标文件 → 创建后 mode = 0o600
- *   2. 已存在 0o644 目标文件(模拟老版本残留 / unlink 失败 / 手工拷贝) → 写入后 mode = 0o600
- *   3. 已存在 0o600 目标文件 → 写入后 mode 保持 0o600(回归)
- */
-
+// 旧文件曾以 0644 创建。替换时必须从创建临时文件起就是 0600，且不先删除旧文件。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// electron / logger stub:writeVertexCredentials 只用 fs + logger
+vi.mock('@server/llm/client.js', () => ({ clearClientCache: vi.fn() }));
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn() },
   dialog: { showOpenDialog: vi.fn() },
@@ -50,6 +34,18 @@ describe('writeVertexCredentials — 强制 0o600 mode', () => {
   // 不需在 Win 上运行。
   const itPosix = process.platform === 'win32' ? it.skip : it;
 
+  it('写入失败时旧凭证保持完整，且可以重试', () => {
+    fs.writeFileSync(destPath, 'old credential');
+    const spy = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => { throw new Error('simulated disk full'); });
+    try {
+      expect(() => writeVertexCredentials(destPath, 'replacement')).toThrow('simulated disk full');
+    } finally { spy.mockRestore(); }
+    expect(fs.readFileSync(destPath, 'utf8')).toBe('old credential');
+    expect(fs.readdirSync(tmpDir)).toEqual([path.basename(destPath)]);
+    writeVertexCredentials(destPath, 'replacement');
+    expect(fs.readFileSync(destPath, 'utf8')).toBe('replacement');
+  });
+
   itPosix('目标文件不存在 → mode = 0o600', () => {
     expect(fs.existsSync(destPath)).toBe(false);
     writeVertexCredentials(destPath, JSON.stringify({ type: 'service_account', project_id: 'p1' }));
@@ -67,12 +63,11 @@ describe('writeVertexCredentials — 强制 0o600 mode', () => {
     // 跑写入流程
     writeVertexCredentials(destPath, JSON.stringify({ type: 'service_account', project_id: 'p2' }));
 
-    // 关键:即便 unlinkSync 因为某些原因失败(此处会成功,但 chmod 兜底也保证),
-    // mode 必须降到 0o600
+    // 新文件不能继承旧文件的 0644 权限。
     const stat = fs.statSync(destPath);
     expect(stat.mode & 0o777, 'after writeVertexCredentials, mode must be 0o600').toBe(0o600);
 
-    // 内容也对(确保不是 unlink 失败 → 老内容残留)
+    // 内容也应更新。
     const content = fs.readFileSync(destPath, 'utf-8');
     expect(JSON.parse(content).project_id).toBe('p2');
   });
@@ -86,29 +81,27 @@ describe('writeVertexCredentials — 强制 0o600 mode', () => {
     expect(fs.statSync(destPath).mode & 0o777).toBe(0o600);
   });
 
-  itPosix('unlinkSync 抛 EBUSY(模拟) → chmod 兜底仍把 mode 改成 0o600', () => {
-    // 写一个 0o644 老文件
-    fs.writeFileSync(destPath, 'busy file', { mode: 0o644 });
-    fs.chmodSync(destPath, 0o644);
-
-    // 通过 spy 让 unlinkSync 抛 EBUSY
-    const original = fs.unlinkSync;
-    const spy = vi.spyOn(fs, 'unlinkSync').mockImplementationOnce((p) => {
-      if (String(p) === destPath) {
-        const err = new Error('EBUSY: resource busy or locked') as NodeJS.ErrnoException;
-        err.code = 'EBUSY';
-        throw err;
-      }
-      return original.call(fs, p as fs.PathLike);
+  itPosix('替换前旧文件仍在，临时文件已经是 0o600', () => {
+    fs.writeFileSync(destPath, 'old', { mode: 0o644 });
+    const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementation(() => {
+      throw Object.assign(new Error('fixture busy'), { code: 'EBUSY' });
     });
-
+    const rename = fs.renameSync;
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementationOnce((tmp, target) => {
+      expect(target).toBe(destPath);
+      expect(fs.readFileSync(target, 'utf8')).toBe('old');
+      expect(fs.statSync(tmp).mode & 0o777).toBe(0o600);
+      rename(tmp, target);
+    });
     try {
-      writeVertexCredentials(destPath, JSON.stringify({ type: 'service_account', project_id: 'p4' }));
+      writeVertexCredentials(destPath, 'replacement');
+      expect(spy).toHaveBeenCalledOnce();
+      expect(unlink).not.toHaveBeenCalledWith(destPath);
     } finally {
+      unlink.mockRestore();
       spy.mockRestore();
     }
-
-    // 即便 unlink 失败,write + chmod 兜底应让最终 mode = 0o600
-    expect(fs.statSync(destPath).mode & 0o777, 'chmod fallback must enforce 0o600 even after unlink failure').toBe(0o600);
+    expect(fs.statSync(destPath).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(destPath, 'utf8')).toBe('replacement');
   });
 });

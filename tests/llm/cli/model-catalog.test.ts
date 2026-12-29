@@ -15,6 +15,7 @@ import {
   reconcileAuthBinding,
 } from '../../../src/db/model-discovery.js';
 import { refreshCliModelCatalog } from '../../../src/llm/cli/model-catalog.js';
+import { buildConnectionModelsView } from '../../../src/llm/model-catalog-view.js';
 import { codexIdentityFromAccount } from '../../../src/llm/cli/auth-probe.js';
 import { CLAUDE_FAMILY_ALIASES } from '../../../src/llm/cli/catalogs.js';
 import { CliLLMError } from '../../../src/llm/cli/errors.js';
@@ -96,6 +97,69 @@ function metadata(result: Partial<CodexMetadataResult>): typeof readCodexMetadat
 }
 
 describe('refreshCliModelCatalog', () => {
+  it.each(['cancelled', 'late-failure', 'late-success'] as const)(
+    'discards a %s refresh without changing a newer snapshot or its attempt status',
+    async scenario => {
+      const db = freshDb();
+      const auth = codexIdentityFromAccount(ACCOUNT_A);
+      const signal = new AbortController();
+      const base = { connectionId: CONNECTION, dataDir: '/tmp/unused', environment: environment('codex-cli', auth) };
+      try {
+        const first = await refreshCliModelCatalog(db, { ...base, readMetadata: metadata({ models: [model('one')] }) });
+        let latest = first.snapshot;
+        const result = await refreshCliModelCatalog(db, {
+          ...base, signal: signal.signal,
+          readMetadata: async () => {
+            if (scenario === 'cancelled') signal.abort();
+            else {
+              latest = (await refreshCliModelCatalog(db, {
+                ...base, environment: environment('codex-cli', auth, 'gen-2'),
+                readMetadata: metadata({ models: [model('two')] }),
+              })).snapshot;
+            }
+            if (scenario === 'late-failure') throw new CliLLMError('timeout', 'outdated timeout');
+            return { account: ACCOUNT_A, accountAfter: ACCOUNT_A, models: [model('obsolete')] };
+          },
+        });
+        expect(result.status).toBe('discarded');
+        expect(getCatalogSnapshot(db, CONNECTION)).toEqual(latest);
+      } finally { db.close(); }
+    },
+  );
+
+  it('requires both account reads when refreshing a catalog for an identified account', async () => {
+    const db = freshDb();
+    try {
+      const result = await refreshCliModelCatalog(db, {
+        connectionId: CONNECTION, dataDir: '/tmp/unused',
+        environment: environment('codex-cli', codexIdentityFromAccount(ACCOUNT_A)),
+        readMetadata: metadata({ accountAfter: null, models: [model('unattributed')] }),
+      });
+      expect(result).toMatchObject({ status: 'failed', snapshot: null, errorKind: 'identity_unobserved' });
+    } finally { db.close(); }
+  });
+
+  it('keeps a recent but previous-generation catalog visible as stale until the next refresh', async () => {
+    const db = freshDb();
+    const auth = codexIdentityFromAccount(ACCOUNT_A);
+    try {
+      await refreshCliModelCatalog(db, {
+        connectionId: CONNECTION, dataDir: '/tmp/unused', environment: environment('codex-cli', auth),
+        readMetadata: metadata({ models: [model('previous')] }),
+      });
+      reconcileAuthBinding(db, {
+        connectionId: CONNECTION, auth, cliGeneration: 'gen-2', authStoreSignal: null, identityProbe: { status: 'observed' },
+      });
+      const view = buildConnectionModelsView(db,
+        { id: CONNECTION, provider_type: 'codex-cli', status: 'online' },
+        { llm: { light_model: 'default', standard_model: 'default', heavy_model: 'default' } });
+      expect(view).toMatchObject({
+        catalogStale: true, catalogOutdated: true,
+        catalog: { items: [expect.objectContaining({ id: 'previous' })] },
+      });
+    } finally { db.close(); }
+  });
+
   it('Claude Code: official family aliases as suggestions (claude_aliases), never a full account catalog', async () => {
     const db = freshDb();
     const readMetadata = vi.fn();

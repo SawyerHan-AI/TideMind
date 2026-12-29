@@ -167,7 +167,7 @@ describe('searchHybrid - neighbor expansion', () => {
 
     // Create a confirmed link with high strength
     seedLink(db, nodeA.id, nodeB.id, {
-      relation: 'supports',
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.8,
       status: 'confirmed',
     });
@@ -191,7 +191,7 @@ describe('searchHybrid - neighbor expansion', () => {
     });
 
     seedLink(db, nodeA.id, nodeB.id, {
-      relation: 'supports',
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.9,
       status: 'confirmed',
     });
@@ -215,14 +215,14 @@ describe('searchHybrid - neighbor expansion', () => {
 
     // Pending link - should not expand
     seedLink(db, nodeA.id, nodeB.id, {
-      relation: 'supports',
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.8,
       status: 'pending',
     });
 
     // Weak confirmed link (strength <= 0.5) - should not expand
     seedLink(db, nodeA.id, nodeC.id, {
-      relation: 'supports',
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.3,
       status: 'confirmed',
     });
@@ -235,12 +235,20 @@ describe('searchHybrid - neighbor expansion', () => {
     expect(ids).not.toContain(nodeC.id);
   });
 
+  it('不会经由强链接带回刚好处于热度地板的邻居', async () => {
+    const direct = seedNode(db, { content: 'quartz' });
+    const cold = seedNode(db, { content: 'other', heat: 0.01 });
+    seedLink(db, direct.id, cold.id, { strength: 1 });
+    const results = await searchHybrid(repo, 'quartz');
+    expect(results.map(r => r.node.id)).toEqual([direct.id]);
+  });
+
   it('should not include archived neighbors in expansion', async () => {
     const nodeA = seedNode(db, { content: 'polynomial regression analysis' });
     const nodeB = seedNode(db, { content: 'unrelated neighbor archived content' });
 
     seedLink(db, nodeA.id, nodeB.id, {
-      relation: 'supports',
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.9,
       status: 'confirmed',
     });
@@ -263,7 +271,7 @@ describe('searchHybrid - neighbor expansion', () => {
     // supersede 保留 confirmed 链接(updates link 指向替代节点),旧版本靠
     // is_superseded 标记拦截;heat=0.01 不会被 heat < 0.01 的阈值挡掉
     seedLink(db, nodeA.id, nodeB.id, {
-      relation: 'updates',
+      relation: [{ type: 'updates', confidence: 0.7 }],
       strength: 0.9,
       status: 'confirmed',
     });
@@ -281,7 +289,7 @@ describe('searchHybrid - neighbor expansion', () => {
     const nodeB = seedNode(db, { content: 'unrelated neighbor old era content', heat: 0.7 });
 
     seedLink(db, nodeA.id, nodeB.id, {
-      relation: 'supports',
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.9,
       status: 'confirmed',
     });

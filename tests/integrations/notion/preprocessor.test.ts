@@ -139,15 +139,11 @@ describe('preprocessNotionPage', () => {
     expect(r1.contentHash).not.toBe(r2.contentHash);
   });
 
-  it('cleanContent + properties 全空时 page=null(跳过空页面)', async () => {
-    // 用最简空 page,property 头里只有 title 但 title 不算"属性"
+  it('区分合法空页和读取失败，交给队列判断是否需要替换', async () => {
     getPageBlocksMock.mockResolvedValueOnce([]);
-    const page = makePage({ title: '' });
-    const result = await preprocessNotionPage('t', page);
-    // cleanContent.trim() 为空 + properties 仅 title → page=null
-    // 注意:property-extractor 可能仍把 title 当 metadata 输出,所以这个条件
-    // 实际依赖于 extractor 行为。这里只断言"非异常"
-    expect(result).toHaveProperty('contentHash');
+    const result = await preprocessNotionPage('t', makePage({ title: '' }));
+    expect(result.readError).toBeUndefined();
+    expect(result.page?.cleanContent.trim()).toBe('');
     expect(result.contentHash).toHaveLength(16);
   });
 
@@ -174,7 +170,7 @@ describe('preprocessNotionPage', () => {
     ]);
 
     const result = await preprocessNotionPage('token', page);
-    expect(getFullRelationPropertyMock).toHaveBeenCalledWith('token', page.id, 'rel-1');
+    expect(getFullRelationPropertyMock).toHaveBeenCalledWith('token', page.id, 'rel-1', undefined);
     expect(result.page).not.toBeNull();
     // metadata.pageRefs 应包含 full-* 不含 truncated-*
     expect(result.page!.metadata.pageRefs).toEqual(
@@ -200,7 +196,7 @@ describe('preprocessNotionPage', () => {
     expect(getFullRelationPropertyMock).not.toHaveBeenCalled();
   });
 
-  it('relation 分页失败时 warn 但不抛错(继续处理其他)', async () => {
+  it('relation 分页失败时返回可重试的读取错误，不提交截断结果', async () => {
     const page = makePage({
       properties: {
         'Related': {
@@ -214,8 +210,10 @@ describe('preprocessNotionPage', () => {
     getPageBlocksMock.mockResolvedValueOnce([]);
     getFullRelationPropertyMock.mockRejectedValueOnce(new Error('relation API fail'));
 
-    // 不抛错
-    await expect(preprocessNotionPage('token', page)).resolves.toBeDefined();
+    await expect(preprocessNotionPage('token', page)).resolves.toMatchObject({
+      page: null, readError: expect.objectContaining({ message: 'relation API fail' }),
+    });
+    expect(getPageBlocksMock).not.toHaveBeenCalled();
   });
 
   it('多个 relation 属性独立处理(一个 has_more 一个不 has_more)', async () => {
@@ -241,7 +239,7 @@ describe('preprocessNotionPage', () => {
     await preprocessNotionPage('token', page);
     // 只对 has_more=true 的调一次
     expect(getFullRelationPropertyMock).toHaveBeenCalledTimes(1);
-    expect(getFullRelationPropertyMock).toHaveBeenCalledWith('token', page.id, 'rel-1');
+    expect(getFullRelationPropertyMock).toHaveBeenCalledWith('token', page.id, 'rel-1', undefined);
   });
 
   it('getPageBlocks 只调用一次(不重复获取 blocks)', async () => {

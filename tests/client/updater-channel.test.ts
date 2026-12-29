@@ -6,8 +6,8 @@
  *  - setUpdateChannel(channel):
  *    - atomic write (tmp file + rename) 替代 writeFileSync(Round 4 Audit B-3 修复)
  *    - inflight 锁串行化并发调用
- *    - parseToml 失败时降级到空 raw + warn
- *    - 写入成功后 reloadConfig + log.info
+ *    - parseToml 失败时拒绝提交，保留用户原文件
+ *    - 写入成功后刷新实际运行时配置
  *    - rename 失败时清理 tmp 文件并冒泡错误
  *
  * 风险点(backlog / Round 4):
@@ -21,16 +21,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-// 把 @server/config 模块整体替换——getConfig/getDataDir/reloadConfig 用 mock
+// getter 使用固定输入。setter 用真实配置逻辑及显式指定的临时入口。
 let currentConfig: { update?: { channel?: 'stable' | 'beta' } } = {};
 let currentDataDir = '';
-const reloadConfigMock = vi.fn(() => undefined);
-
-vi.mock('@server/config.js', () => ({
+vi.mock('@server/config.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../src/config.js')>(),
   getConfig: () => currentConfig,
-  getDataDir: () => currentDataDir,
-  reloadConfig: reloadConfigMock,
 }));
+const runtime = await vi.importActual<typeof import('../../src/config.js')>('@server/config.js');
 
 // 在 mock 后再 import 待测模块
 const { getUpdateChannel, setUpdateChannel } = await import(
@@ -80,10 +78,11 @@ describe('updater channel — setUpdateChannel', () => {
   beforeEach(() => {
     currentConfig = {};
     currentDataDir = setupDataDir();
-    reloadConfigMock.mockClear();
+    runtime.loadConfig(path.join(currentDataDir, 'config.toml'));
   });
 
   afterEach(() => {
+    runtime.resetConfigCache();
     cleanupDataDir(currentDataDir);
     currentDataDir = '';
     vi.restoreAllMocks();
@@ -99,7 +98,7 @@ describe('updater channel — setUpdateChannel', () => {
     const content = fs.readFileSync(configPath, 'utf-8');
     expect(content).toContain('channel');
     expect(content).toContain('beta');
-    expect(reloadConfigMock).toHaveBeenCalledTimes(1);
+    expect(runtime.getConfig().update?.channel).toBe('beta');
   });
 
   it('config.toml 已存在 [update] 时保留其他字段', async () => {
@@ -123,15 +122,14 @@ preview = true
     expect(content).toContain('preview = true');
   });
 
-  it('config.toml 解析失败时降级为空 raw + 写入 channel + 不抛错', async () => {
+  it('config.toml 解析失败时拒绝覆盖，缓存与原文件保持不变', async () => {
     const configPath = path.join(currentDataDir, 'config.toml');
     // 写入故意损坏的 TOML
     fs.writeFileSync(configPath, '[invalid:::', 'utf-8');
 
-    await expect(setUpdateChannel('beta')).resolves.toBeUndefined();
-
-    const content = fs.readFileSync(configPath, 'utf-8');
-    expect(content).toContain('channel = "beta"');
+    await expect(setUpdateChannel('beta')).rejects.toThrow(runtime.ConfigParseError);
+    expect(fs.readFileSync(configPath, 'utf-8')).toBe('[invalid:::');
+    expect(runtime.getConfig().update?.channel).toBe('stable');
   });
 
   it('config.toml 中 update 字段不是 object 时被忽略不抛错', async () => {
@@ -192,8 +190,7 @@ preview = true
 
     const content = fs.readFileSync(path.join(currentDataDir, 'config.toml'), 'utf-8');
     expect(content).toContain('channel = "stable"');
-    // reloadConfig 被各调用一次
-    expect(reloadConfigMock).toHaveBeenCalledTimes(2);
+    expect(runtime.getConfig().update?.channel).toBe('stable');
   });
 
   it('inflight 锁:即便前一次抛错,后一次仍能正常执行(catch 不中断链)', async () => {
@@ -216,7 +213,8 @@ preview = true
     renameSpy.mockRestore();
   });
 
-  it('reloadConfig 只在写入成功后调用(失败时不调)', async () => {
+  it('仅在写入成功后更新配置缓存', async () => {
+    const initial = runtime.getConfig();
     const renameSpy = vi
       .spyOn(fs, 'renameSync')
       .mockImplementationOnce(() => {
@@ -224,12 +222,13 @@ preview = true
       });
 
     await expect(setUpdateChannel('beta')).rejects.toThrow();
-    expect(reloadConfigMock).not.toHaveBeenCalled();
+    expect(runtime.getConfig()).toBe(initial);
 
     renameSpy.mockRestore();
-    // 修复后再写一次应该调一次
+    // 修复后再次写入更新运行中的缓存。
     await setUpdateChannel('beta');
-    expect(reloadConfigMock).toHaveBeenCalledTimes(1);
+    expect(runtime.getConfig()).not.toBe(initial);
+    expect(runtime.getConfig().update?.channel).toBe('beta');
   });
 
   it('tmp 文件名包含 pid + 时间戳避免多 Electron 实例打架', async () => {
@@ -252,7 +251,7 @@ preview = true
   it('mkdirSync recursive 确保 dataDir 父目录存在', async () => {
     // 使用嵌套不存在的 dataDir
     const nested = path.join(currentDataDir, 'nested', 'deeper');
-    currentDataDir = nested;
+    runtime.loadConfig(path.join(nested, 'config.toml'));
     await setUpdateChannel('beta');
     expect(fs.existsSync(path.join(nested, 'config.toml'))).toBe(true);
   });

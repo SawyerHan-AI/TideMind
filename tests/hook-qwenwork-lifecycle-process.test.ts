@@ -16,11 +16,9 @@ function runProcess(
   const { input, ...processOptions } = options
   return new Promise((resolve, reject) => {
     const child = execFile(executable, args, processOptions, (error, stdout, stderr) => {
-      if (error && (error.killed || typeof error.code !== 'number')) {
-        reject(error)
-        return
-      }
-      resolve({ status: error?.code ?? 0, stdout, stderr })
+      const status = error ? error.code : 0
+      if (error?.killed || typeof status !== 'number') return reject(error)
+      resolve({ status, stdout, stderr })
     })
     child.stdin?.on('error', reject)
     child.stdin?.end(input)
@@ -58,6 +56,7 @@ describe('QwenWork lifecycle physical process contract', { timeout: 30_000 }, ()
         env: {
           ...process.env,
           HOME: isolatedHome,
+          EB_LOG_LEVEL: 'info',
           XDG_CONFIG_HOME: path.join(isolatedHome, '.config'),
           XDG_DATA_HOME: path.join(isolatedHome, '.local', 'share'),
         },
@@ -76,6 +75,8 @@ describe('QwenWork lifecycle physical process contract', { timeout: 30_000 }, ()
       cwd: isolatedHome,
     })
     expect(result.status).toBe(0)
+    expect(result.stderr).not.toContain('maintenance tick failed')
+    expect(result.stderr.match(/数据库已连接:/g)).toHaveLength(1)
     const output = JSON.parse(result.stdout)
     expect(output.hookSpecificOutput.hookEventName).toBe('SessionStart')
     expect(output.hookSpecificOutput.additionalContext).toContain('QWENWORK_SKILL_SENTINEL')

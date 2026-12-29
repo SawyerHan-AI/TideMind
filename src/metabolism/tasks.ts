@@ -71,17 +71,17 @@ export const ALL_TASKS: TaskDefinition[] = [
           claimKey: parent?.claimKey ?? 'last_task_digest-retry',
           workItemId: item.id,
         }, () => processDigestRetry(repo, input, item.trace_id));
-        completePendingDigest(db, item.id);
+        completePendingDigest(db, item.id, item.retry_count);
       } catch (err) {
         const ambiguous = (err as { kind?: string; code?: string; invocationId?: string });
         if (
           (ambiguous.kind === 'ambiguous_outcome' || ambiguous.code === 'ambiguous_outcome')
           && ambiguous.invocationId
         ) {
-          markPendingDigestAmbiguous(db, item.id, ambiguous.invocationId, (err as Error).message);
+          markPendingDigestAmbiguous(db, item.id, ambiguous.invocationId, (err as Error).message, item.retry_count);
           throw err;
         }
-        failPendingDigest(db, item.id, (err as Error).message);
+        failPendingDigest(db, item.id, (err as Error).message, item.retry_count);
       }
     },
     intervalStrategy: 'metabolism-params',

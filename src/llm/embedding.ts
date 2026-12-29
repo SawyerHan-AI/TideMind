@@ -134,7 +134,7 @@ export function clearEmbeddingTokenCache(): void {
   inflightTokenFetch = null;
 }
 
-async function getVertexToken(timeoutMs: number | undefined, config: AppConfig): Promise<string> {
+async function getVertexToken(signal: AbortSignal, config: AppConfig): Promise<string> {
   const now = Date.now();
   if (cachedToken && now + 30_000 < tokenExpiry) return cachedToken;
 
@@ -163,26 +163,27 @@ async function getVertexToken(timeoutMs: number | undefined, config: AppConfig):
     });
   }
 
-  // google-auth-library 的 token 请求走 gaxios 且默认无超时,不受调用方
-  // AbortSignal.timeout 约束——OAuth 端点 hang(VPN/防火墙/DNS)会把 brain_recall
-  // 的 3s 硬上限无限拖住。用 Promise.race 兜一层调用方预算;超时按服务失败抛出,
-  // 上层 getEmbedding 捕获后降级为 null(纯 BM25 兜底)。in-flight fetch 不取消,
-  // 后续调用仍可复用其结果。
-  const fetchPromise = inflightTokenFetch;
-  if (timeoutMs !== undefined && timeoutMs > 0) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        fetchPromise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new EmbeddingServiceError(`Vertex token fetch timeout after ${timeoutMs}ms`)), timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+  // The token request can serve callers with different deadlines. Only stop
+  // waiting for this caller, without cancelling or restarting the shared fetch.
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      inflightTokenFetch,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
   }
-  return fetchPromise;
+}
+
+/** JSON values such as null or numeric strings must not be coerced to coordinates. */
+function providerVector(values: unknown): Float32Array | null {
+  return Array.isArray(values) && values.length > 0 && values.every(Number.isFinite)
+    ? new Float32Array(values) : null;
 }
 
 /**
@@ -225,9 +226,9 @@ async function getGeminiVertexEmbedding(text: string, timeoutMs: number = 30_000
 }
 
 async function callVertexEmbedding(text: string, projectId: string, region: string, timeoutMs: number, config: AppConfig): Promise<Float32Array | null> {
-  // token 获取在 AbortSignal.timeout 的 fetch 之前,必须单独受调用方预算约束,
-  // 否则 recall 路径承诺的 3s 上限会被 OAuth hang 穿透
-  const token = await getVertexToken(timeoutMs, config);
+  const signal = AbortSignal.timeout(timeoutMs);
+  const token = await getVertexToken(signal, config);
+  signal.throwIfAborted();
   const url = `https://${region}-aiplatform.googleapis.com/v1/projects/${projectId}/locations/${region}/publishers/google/models/gemini-embedding-001:predict`;
 
   const resp = await fetch(url, {
@@ -239,7 +240,7 @@ async function callVertexEmbedding(text: string, projectId: string, region: stri
     body: JSON.stringify({
       instances: [{ content: text }],
     }),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
   });
 
   if (!resp.ok) {
@@ -253,9 +254,7 @@ async function callVertexEmbedding(text: string, projectId: string, region: stri
   const data = await resp.json() as {
     predictions?: Array<{ embeddings?: { values?: number[] } }>;
   };
-  const values = data.predictions?.[0]?.embeddings?.values;
-  if (!values) return null;
-  return new Float32Array(values);
+  return providerVector(data.predictions?.[0]?.embeddings?.values);
 }
 
 /**
@@ -289,9 +288,7 @@ async function getGeminiApiKeyEmbedding(text: string, timeoutMs: number = 30_000
   }
 
   const data = await resp.json() as { embedding?: { values?: number[] } };
-  const values = data.embedding?.values;
-  if (!values) return null;
-  return new Float32Array(values);
+  return providerVector(data.embedding?.values);
 }
 
 /**
@@ -317,8 +314,7 @@ async function getOllamaEmbedding(text: string, timeoutMs: number = 30_000, conf
     }
 
     const data = await response.json() as { embeddings: number[][] };
-    if (!data.embeddings?.[0]) return null;
-    return new Float32Array(data.embeddings[0]);
+    return providerVector(data.embeddings?.[0]);
   } catch (err) {
     log.error('Ollama 连接失败:', (err as Error).message);
     return null;
@@ -342,11 +338,11 @@ async function getOllamaEmbedding(text: string, timeoutMs: number = 30_000, conf
  * 与新查询的 cosine 不再可比 — 配合 S7 的 dim mismatch 提示,客户端在
  * provider 切换 / 升级到本版本后会被引导重建索引(reembedAllNodes)。
  */
-function normalizeL2(vec: Float32Array): Float32Array {
+function normalizeL2(vec: Float32Array): Float32Array | null {
   let sum = 0;
   for (let i = 0; i < vec.length; i++) sum += vec[i] * vec[i];
   const norm = Math.sqrt(sum);
-  if (norm < 1e-8) return vec; // 零向量(理论上不应出现)保持原样,避免除 0
+  if (!Number.isFinite(norm) || norm === 0) return null;
   // 已经接近单位向量(Ollama 等)就直接返回,避免不必要的拷贝
   if (Math.abs(norm - 1) < 1e-4) return vec;
   const out = new Float32Array(vec.length);
@@ -448,9 +444,13 @@ export async function getEmbedding(text: string, opts: GetEmbeddingOptions = {})
     return null;
   }
 
-  // B-3: 真实成功 → 通知 hook 重置熔断器健康度。
+  const normalized = normalizeL2(vec);
+  if (!normalized) {
+    log.error(`embedding invalid norm: provider=${config.embedding.provider}`);
+    return null;
+  }
   notifyEmbeddingSuccess();
-  return normalizeL2(vec);
+  return normalized;
 }
 
 /**

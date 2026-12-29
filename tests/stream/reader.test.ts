@@ -4,7 +4,6 @@
  * parseStreamRef 是纯函数，readStreamEntry 需要 mock fs。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import fs from 'node:fs';
 
 // mock config
 vi.mock('../../src/config.js', () => ({
@@ -16,23 +15,12 @@ vi.mock('../../src/utils/logger.js', () => ({
   createLogger: () => ({ debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }),
 }));
 
-// mock fs
 const mockFiles = new Map<string, string>();
-vi.mock('node:fs', async () => {
-  const actual = await vi.importActual<typeof fs>('node:fs');
-  return {
-    ...actual,
-    default: {
-      ...actual,
-      existsSync: vi.fn((p: string) => mockFiles.has(p)),
-      readFileSync: vi.fn((p: string) => {
-        const content = mockFiles.get(p);
-        if (!content) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-        return content;
-      }),
-    },
-  };
-});
+vi.mock('../../src/utils/safe-fs.js', () => ({
+  safeReadVaultTextFileSync: (file: string) => mockFiles.has(file)
+    ? { ok: true, content: mockFiles.get(file) }
+    : { ok: false, reason: 'missing' },
+}));
 
 import { parseStreamRef, readStreamEntry } from '../../src/stream/reader.js';
 
@@ -53,6 +41,8 @@ describe('parseStreamRef', () => {
 
   it('无效格式返回 null', () => {
     expect(parseStreamRef('invalid')).toBeNull();
+    expect(parseStreamRef('stream/subdir/2026-04-08.md#anchor')).toBeNull();
+    expect(parseStreamRef('stream/other.md#anchor')).toBeNull();
     expect(parseStreamRef('stream/file.txt#anchor')).toBeNull(); // 非 .md
     expect(parseStreamRef('other/2026-04-08.md#anchor')).toBeNull(); // 非 stream/ 前缀
   });

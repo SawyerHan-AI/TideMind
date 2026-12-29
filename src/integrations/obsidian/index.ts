@@ -21,20 +21,15 @@ import { readVaultConfig, getExcludedDirs } from './vault-config.js';
 import {
   ensureSyncSchema, getAllFileStates, hasCompletedFullScan,
   markFullScanCompleted, resetFullScanState, removeStaleFiles,
-  isFileChanged,
+  collectVaultChanges,
 } from './sync-state.js';
 import {
   processFileQueue, processFileChange, getImportProgress, resetProgress,
 } from './queue.js';
 import { clearTagNodeCache } from '../shared/property-promote.js';
-import { clearDanglingTagCache, linksNeedRefresh, refreshObsidianLinks } from './explicit-links.js';
+import { linksNeedRefresh, refreshObsidianLinks } from './explicit-links.js';
 import { DatalessSkipCounter } from '../../utils/safe-fs.js';
-import {
-  buildKnownRelPathSet,
-  collectChangedProcessableFiles,
-  createSourceFileScan,
-  getAllKnownFiles,
-} from '../shared/source-file-state.js';
+import { toSourceRelativePath } from '../shared/source-file-state.js';
 import { updateLastSynced } from '../shared/note-sources.js';
 import { SourceSyncLock } from '../shared/source-sync-lock.js';
 import { decideWatcherChange } from '../shared/source-watch.js';
@@ -59,7 +54,7 @@ const sourceStarts = new Map<string, { db: Database.Database; root: string; inte
  * 不处理删除（decideWatcherChange 对不存在的文件返回 'skip'），删除检测
  * （removeStaleFiles + archiveOrphanNodes）只在 runSync 里发生。没有这个定时器时，
  * 用户删笔记后对应节点会无限期保留在活跃 recall 里直到下次重启/手动 rescan，
- * 且 note_sources.poll_interval 配置完全无效。runSync 的增量路径靠 mtime+hash
+ * 且 note_sources.poll_interval 配置完全无效。runSync 的增量路径复用已验证的文件摘要，
  * 快速跳过未变文件，定时全扫成本可控；syncLock 保证不与 watcher/首扫并发。 */
 const pollTimers = new Map<string, NodeJS.Timeout>();
 /** 文件型源的删除检测扫描默认间隔（秒）。比 Apple Notes 的 60s 长，因为这里每次要
@@ -269,14 +264,13 @@ async function runSyncInner(
   const datalessSkip = new DatalessSkipCounter();
   const datalessPaths: string[] = [];
   let scanComplete = true;
+  const observed = new Map<string, { file: string; stat: fs.Stats }>();
   const processableFiles = walkMdFiles(vaultRoot, excludedDirs, (fp) => {
     datalessSkip.record(fp);
     datalessPaths.push(fp);
-  }, () => { scanComplete = false; });
-  const scan = createSourceFileScan(processableFiles, datalessPaths);
-  const allKnownFiles = getAllKnownFiles(scan);
+  }, () => { scanComplete = false; }, (file, relPath, stat) => observed.set(relPath, { file, stat }));
   log.info(
-    `扫描到 ${allKnownFiles.length} 个文件（可处理 ${processableFiles.length}，dataless ${datalessPaths.length}，source=${sourceId ?? 'default'}）`,
+    `扫描到 ${processableFiles.length + datalessPaths.length} 个文件（可处理 ${processableFiles.length}，dataless ${datalessPaths.length}，source=${sourceId ?? 'default'}）`,
   );
   if (datalessSkip.total > 0) {
     log.warn(
@@ -293,19 +287,16 @@ async function runSyncInner(
     return;
   }
 
-  // 加载同步状态，找出需要处理的文件（只对 processable 做 isFileChanged）
   const syncStates = getAllFileStates(db, sourceId);
-  const filesToProcess = collectChangedProcessableFiles(
-    vaultRoot,
-    scan.processableFiles,
-    syncStates,
-    (filePath, state) => isFileChanged(filePath, state, vaultRoot),
+  const { changed: filesToProcess, complete } = await collectVaultChanges(
+    db, vaultRoot, observed, syncStates, sourceId, isStopped,
   );
+  if (isStopped()) return;
+  scanComplete &&= complete;
 
-  // 清理已删除文件的同步记录，归档关联 nodes
-  // 用 allKnownFiles（含 dataless）构造集合 → 只有真正物理不存在的文件才会被判"已删除"
-  const currentRelPaths = buildKnownRelPathSet(vaultRoot, scan);
-  const { removed: staleRemoved, orphanNodeIds } = scanComplete
+  const currentRelPaths = new Set(observed.keys());
+  for (const file of datalessPaths) currentRelPaths.add(toSourceRelativePath(vaultRoot, file));
+  const { removed: staleRemoved, orphanNodeIds } = scanComplete && [...syncStates.keys()].some(p => !currentRelPaths.has(p))
     ? db.transaction(() => {
       const stale = removeStaleFiles(db, currentRelPaths, sourceId);
       archiveOrphanNodes(db, stale.orphanNodeIds);
@@ -543,8 +534,6 @@ export async function triggerFullRescan(
   // 重置全量扫描标志，触发重新扫描
   resetFullScanState(db, sourceId);
   resetProgress(sourceId);
-  // 清空模块级悬空 tag 缓存，防止跨 vault / 跨轮次指向错误节点
-  clearDanglingTagCache();
   await runSync(db, vaultRoot, sourceId, isStopped);
 }
 

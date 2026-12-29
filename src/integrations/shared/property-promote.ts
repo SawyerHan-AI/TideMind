@@ -9,23 +9,15 @@ import type Database from 'better-sqlite3';
 import { SqliteRepository } from '../../db/sqlite-repository.js';
 import { createLogger } from '../../utils/logger.js';
 import { digest } from '../../tools/digest.js';
-import { updateNode } from '../../db/nodes.js';
-import { markNodeSupersededRecordOnly } from '../../db/node-lifecycle.js';
-import { createLink, linkExists, getLinksForNode, deleteLink } from '../../db/links.js';
+import { retireNodeWithoutReplacement } from '../../db/node-lifecycle.js';
+import { createLink, linkExists, getLinksForNode } from '../../db/links.js';
 
 const log = createLogger('property-promote');
 
-// --- Tag 节点缓存（进程内去重，每次同步周期前重置） ---
-
-const tagNodeCache = new Map<string, string>();
-
-// 进程内 in-flight 单飞：按 normalized tag 名去重并发创建。
-// 文件队列(logseq/obsidian)默认 concurrency=3，同一批 3 个文件含相同属性值/文件夹名
-// 时会并发进入 getOrCreateTagNode；其 cache 检查 → DB 检查 → `await digest()`
-// (含 embedding 网络调用,事件循环切走)→ 写 cache 之间存在竞态窗口:第二个调用
-// 在第一个的 digest 完成前 cache+DB 都查不到 → 各自创建一个同名重复 tag 节点,
-// tagged 链接被分裂到两个节点上。用按 key 共享 Promise 串行化同名创建,消除竞态。
-const tagNodeInflight = new Map<string, Promise<string>>();
+// Resolved IDs and pending creations are local to a database handle. A
+// cycle reset may drop the former but must never split an in-flight creation.
+let tagNodeCache = new WeakMap<Database.Database, Map<string, string>>();
+const tagNodeInflight = new WeakMap<Database.Database, Map<string, Promise<string>>>();
 
 // 仅显式选择 scope 的导入方参与补偿；其他源采用新 tag 后永久保留该共享身份。
 interface ScopedTagRecord { scopes: Set<TagNodeScope>; adopted: boolean }
@@ -59,31 +51,32 @@ export function createTagNodeScope(db: Database.Database, shouldStop?: () => boo
         if (record.adopted && record.scopes.size === 0) records.delete(id);
       }
       const candidates = new Set([...records].filter(([, r]) => !r.adopted && r.scopes.size === 0).map(([id]) => id));
-      // 先找外部活跃节点采用的 tag，再沿候选 tag 间的公共关系传播保护。
-      const protectedIds = new Set<string>();
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const id of candidates) {
-          if (protectedIds.has(id)) continue;
-          const adopted = getLinksForNode(db, id).some(link => {
-            const other = link.from_id === id ? link.to_id : link.from_id;
-            if (candidates.has(other)) return protectedIds.has(other);
-            return !!db.prepare('SELECT id FROM nodes WHERE id = ? AND archived = 0 AND is_superseded = 0').get(other);
-          });
-          if (adopted) { protectedIds.add(id); changed = true; }
-        }
-      }
+      if (!candidates.size) return;
+      // Adoption and retirement must see the same committed graph. Another
+      // connection may have linked a new tag just before this transaction.
       db.transaction(() => {
+        const live = db.prepare('SELECT 1 FROM nodes WHERE id = ? AND archived = 0 AND is_superseded = 0');
+        const protectedIds = new Set<string>();
+        const neighbors = new Map<string, string[]>();
         for (const id of candidates) {
-          if (!protectedIds.has(id)) {
-            for (const link of getLinksForNode(db, id)) deleteLink(db, link.id);
-            markNodeSupersededRecordOnly(db, id);
-            for (const [key, cachedId] of tagNodeCache) if (cachedId === id) tagNodeCache.delete(key);
+          const peers: string[] = [];
+          for (const link of getLinksForNode(db, id)) {
+            const other = link.from_id === id ? link.to_id : link.from_id;
+            if (candidates.has(other)) peers.push(other);
+            else if (live.get(other)) protectedIds.add(id);
           }
-          records.delete(id);
+          neighbors.set(id, peers);
         }
-      })();
+        // A Set iterator also visits entries added during iteration, so
+        // propagate through shared hierarchies without re-querying each level.
+        for (const id of protectedIds) {
+          for (const other of neighbors.get(id)!) protectedIds.add(other);
+        }
+        for (const id of candidates) {
+          if (!protectedIds.has(id)) retireNodeWithoutReplacement(db, id);
+        }
+      }).immediate();
+      for (const id of candidates) records.delete(id);
     },
   };
   return scope;
@@ -104,88 +97,74 @@ function adoptScopedTag(db: Database.Database, id: string, scope?: TagNodeScope)
  * 每次同步周期开始前调用，防止缓存指向已被删除/superseded 的 tag 节点。
  */
 export function clearTagNodeCache(): void {
-  tagNodeCache.clear();
+  tagNodeCache = new WeakMap();
 }
 
-/**
- * 获取或创建 tag 节点
- */
-export async function getOrCreateTagNode(
+export function getOrCreateTagNode(
   db: Database.Database,
   tagName: string,
   source: string = 'brain',
   created?: string,
   scope?: TagNodeScope,
 ): Promise<string> {
-  // 入口规范化：外部调用方（apple-notes/obsidian/notion/logseq 的 folderName /
-  // parent title / frontmatter value）可能传入多行或超长值。必须 trim、合并换行、
-  // 截断到 100 字符，保证 cache key 与 DB 查询一致。
-  const normalized = tagName
-    .replace(/[\r\n]+/g, ' ')
-    .trim()
-    .slice(0, 100);
-  // cache key 与 DB 查询保持一致的大小写语义：DB 侧 content/title 为大小写敏感精确匹配，
-  // 因此 cache key 也必须用原始 case（仅 trim）。
-  // 之前用 toLowerCase 归一会导致 "Foo" 和 "foo" 共享同一缓存条目 —— 与 DB 语义不符。
-  const cacheKey = normalized;
-  if (tagNodeCache.has(cacheKey)) {
-    return adoptScopedTag(db, tagNodeCache.get(cacheKey)!, scope);
+  const name = tagName.replace(/[\r\n]+/g, ' ').trim().slice(0, 100).trimEnd();
+  return resolveTag(db, name, { source, created, context: `属性值节点: ${name}` }, scope);
+}
+
+/** Wiki titles use the same tag identity, without the property length limit. */
+export function getOrCreateReferenceTag(db: Database.Database, name: string, scope: TagNodeScope): Promise<string> {
+  return resolveTag(db, name, { source: 'obsidian', title: name, context: `Obsidian 悬空引用 tag: ${name}` }, scope);
+}
+
+interface TagOrigin { source: string; created?: string; title?: string; context: string }
+
+async function resolveTag(db: Database.Database, name: string, origin: TagOrigin, scope?: TagNodeScope): Promise<string> {
+  if (!tagNodeCache.has(db)) tagNodeCache.set(db, new Map());
+  const cache = tagNodeCache.get(db)!;
+  const cached = cache.get(name);
+  // Verify a cache hit by primary key. A user may have renamed or archived
+  // this tag while a different file was being processed.
+  const match = 'is_tag = 1 AND archived = 0 AND is_superseded = 0 AND (content = ? OR title = ?)';
+  if (cached && db.prepare(`SELECT 1 FROM nodes WHERE id = ? AND ${match}`).get(cached, name, name)) {
+    return adoptScopedTag(db, cached, scope);
   }
 
-  // 同名创建已在飞行中 → 复用同一 Promise,不再各自查 DB / 各自 digest。
-  const pending = tagNodeInflight.get(cacheKey);
-  if (pending) return adoptScopedTag(db, await pending, scope);
-
-  const task = createTagNode(db, normalized, cacheKey, source, created, scope)
-    .finally(() => { tagNodeInflight.delete(cacheKey); });
-  tagNodeInflight.set(cacheKey, task);
+  if (!tagNodeInflight.has(db)) tagNodeInflight.set(db, new Map());
+  const pending = tagNodeInflight.get(db)!;
+  let task = pending.get(name);
+  if (!task) {
+    const existing = db.prepare(`SELECT id FROM nodes WHERE ${match} LIMIT 1`).pluck().get(name, name) as string | undefined;
+    if (existing) {
+      cache.set(name, existing);
+      return adoptScopedTag(db, existing, scope);
+    }
+    task = createTagNode(db, name, origin, scope)
+      .then(id => { cache.set(name, id); return id; })
+      .finally(() => { pending.delete(name); });
+    pending.set(name, task);
+  }
   return adoptScopedTag(db, await task, scope);
 }
 
-async function createTagNode(
-  db: Database.Database,
-  normalized: string,
-  cacheKey: string,
-  source: string,
-  created?: string,
-  scope?: TagNodeScope,
-): Promise<string> {
-  // 查找已存在的 tag 节点（is_tag=1，精确匹配 content 或 title）
-  const existing = db.prepare(
-    "SELECT id FROM nodes WHERE is_tag = 1 AND (content = ? OR title = ?) AND archived = 0 AND is_superseded = 0 LIMIT 1",
-  ).get(normalized, normalized) as { id: string } | undefined;
-
-  if (existing) {
-    tagNodeCache.set(cacheKey, existing.id);
-    return adoptScopedTag(db, existing.id, scope);
-  }
-
-  // 创建普通节点（不直接标记 is_tag，由 promoteFrequentTags 按阈值判断）
-  const repo = new SqliteRepository(db);
-  const result = await digest(repo, {
-    content: normalized,
-    source: { tool: source },
-    context: `属性值节点: ${normalized}`,
-    tags: [normalized],
+async function createTagNode(db: Database.Database, name: string, origin: TagOrigin, scope?: TagNodeScope): Promise<string> {
+  const result = await digest(new SqliteRepository(db), {
+    content: name,
+    title: origin.title,
+    source: { tool: origin.source },
+    context: origin.context,
+    tags: [name],
+    created: origin.created,
     async: false,
-    created,
-    // 身份由 tag 名称精确匹配 + 缓存 + in-flight 单飞负责（上方已查过 existing）
     skipDedupMerge: true,
-  });
-
+  }, { isTag: true });
   const nodeId = result.created_nodes?.[0]?.id;
-  if (nodeId) {
-    if (scope) {
-      if (!scopedTags.has(db)) scopedTags.set(db, new Map());
-      scopedTags.get(db)!.set(nodeId, { scopes: new Set(), adopted: false });
-      scope.track(nodeId);
-    }
-    updateNode(db, nodeId, { is_tag: 1 });
-    tagNodeCache.set(cacheKey, nodeId);
-    return nodeId;
+  if (!nodeId) throw new Error(`创建 tag 节点失败: ${name}`);
+  if (scope) {
+    if (!scopedTags.has(db)) scopedTags.set(db, new Map());
+    scopedTags.get(db)!.set(nodeId, { scopes: new Set(), adopted: false });
+    scope.track(nodeId);
   }
-
-  throw new Error(`创建 tag 节点失败: ${normalized}`);
+  return nodeId;
 }
 
 /**
@@ -238,6 +217,9 @@ export async function promotePropertyValues(
   systemProperties: string[],
   created?: string,
   scope?: TagNodeScope,
+  // Queue importers commit links with the checkpoint, especially if the
+  // first segment was reused and is already visible to other readers.
+  deferLink: (create: () => void) => void = create => create(),
 ): Promise<void> {
   if (nodeIds.length === 0) return;
 
@@ -251,16 +233,17 @@ export async function promotePropertyValues(
       const tagNodeId = await getOrCreateTagNode(db, value, source, created, scope);
       if (scope?.isStopped()) return;
       if (tagNodeId === firstNodeId) continue;
-      if (linkExists(db, firstNodeId, tagNodeId)) continue;
-
-      createLink(db, {
-        from_id: firstNodeId,
-        to_id: tagNodeId,
-        relation: [{ type: 'tagged', confidence: 0.6 }],
-        strength: 0.7,
-        note: `${source} frontmatter: ${key}`,
-        auto: true,
-        status: 'pending',
+      deferLink(() => {
+        if (linkExists(db, firstNodeId, tagNodeId)) return;
+        createLink(db, {
+          from_id: firstNodeId,
+          to_id: tagNodeId,
+          relation: [{ type: 'tagged', confidence: 0.6 }],
+          strength: 0.7,
+          note: `${source} frontmatter: ${key}`,
+          auto: true,
+          status: 'pending',
+        });
       });
     } catch (err) {
       log.debug(`属性值提升失败 ${key}=${value}: ${(err as Error).message}`);

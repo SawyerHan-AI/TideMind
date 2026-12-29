@@ -163,7 +163,15 @@ function loadMcpDescriptions(): Record<string, string> {
     const descPath = join(config.general.data_dir, 'mcp-descriptions.json');
     if (existsSync(descPath)) {
       const loaded = JSON.parse(readFileSync(descPath, 'utf-8'));
-      return { ...defaultDescriptions, ...loaded };
+      // SDK 通过参数类型区分描述和 schema。逐项回退，避免单个无效值
+      // 使该工具被当成无参数调用，甚至把 schema 注册成处理函数。
+      const descriptions: Record<string, string> = { ...defaultDescriptions };
+      for (const name of Object.keys(descriptions)) {
+        const value = loaded?.[name];
+        if (typeof value === 'string') descriptions[name] = value;
+        else if (value !== undefined) log.warn(`MCP 工具 ${name} 的描述应为字符串，已使用默认值`);
+      }
+      return descriptions;
     }
   } catch (err) {
     process.stderr.write(`[warn] MCP descriptions 加载失败: ${(err as Error).message}\n`);
@@ -243,20 +251,10 @@ const recallTool = server.tool(
   async (params: unknown) => {
     if (!enterMcpHandler()) return mcpStoppingResult;
     try {
-    try {
       const db = getDb();
       const rejected = bridgeRejectedResult(db);
       if (rejected) return rejected;
-      await initVec();
-      const repo = new SqliteRepository(db);
-      // 推导 source_tool
-      let sourceTool: string | undefined;
-      if (agentId) {
-        const agent = getAgent(db, agentId);
-        sourceTool = agent?.tool_type;
-      }
-
-      // 1. 废弃字段检测 → 返回结构化 hint
+      // 废弃字段检测 → 返回结构化 hint
       const p = params as Record<string, unknown>;
       const deprecated: string[] = [];
       if ('intent' in p && p.intent !== undefined) deprecated.push('intent');
@@ -265,34 +263,31 @@ const recallTool = server.tool(
         return makeDeprecatedFieldsError(deprecated);
       }
 
-      // 2. 全空 + 无 override → reject
-      // 注意：context 不算 search dim。设计 §5.2 — context 是给 query 提供检索意图,
-      // 单独传 context 没有 query 时没东西可 embed,等同于空输入。v0.2.81 之前
-      // hasSearchDim 包含 context,导致只传 context 时跑空 pipeline 而非 reject。
-      const hasSearchDim = p.query !== undefined;
-      const hasFilterDim = p.time !== undefined || p.tags !== undefined || p.type !== undefined || p.from_agents !== undefined;
-      const hasOverride = p.node_id !== undefined || p.from_node !== undefined || p.vault_file !== undefined || p.source_file !== undefined;
-      const hasCompat = p.scope !== undefined || p.index_ref !== undefined || p.created_after !== undefined || p.created_before !== undefined;
-      if (!hasSearchDim && !hasFilterDim && !hasOverride && !hasCompat) {
+      // 兼容字段先映射，再判断是否有可用维度。空条件会让 recall 退化为
+      // 浏览近期记忆，context 本身也不是搜索条件。
+      const input = normalizeRecallInput(p, agentId, agentId ? getAgent(db, agentId)?.tool_type : undefined);
+      const hasFilter = input.type || input.time?.preset || input.time?.after?.trim() || input.time?.before?.trim()
+        || input.tags?.some(tag => tag.trim()) || input.from_agents?.some(agent => agent.trim());
+      const hasOverride = input.node_id?.trim() || input.from_node?.trim() || input.vault_file?.trim();
+      if (!input.query?.trim() && !hasFilter && !hasOverride) {
         return {
           isError: true,
           content: [{ type: 'text' as const, text: 'brain_recall 至少需要一个有效输入：query / 过滤维度 (time/tags/type/from_agents) / override (node_id/from_node/vault_file) 之一。context 单独传无效，需要配合 query。' }],
         };
       }
 
-      // 3. time.after > before 检查
-      const time = p.time as { after?: string; before?: string } | undefined;
-      if (time?.after && time?.before && time.after > time.before) {
+      // 比较显式上下界对应的时刻，带时区的 ISO 日期不能用字符串顺序判断。
+      const { after, before } = input.time ?? {};
+      if (after && before && Date.parse(after) > Date.parse(before)) {
         return {
           isError: true,
           content: [{ type: 'text' as const, text: 'time.after 不能晚于 time.before' }],
         };
       }
 
-      // 4. normalizeInput: 兼容字段映射到新字段
-      const input = normalizeRecallInput(p, agentId, sourceTool);
-
       if (diagnosticContext) validateDiagnosticInput(db, diagnosticContext, diagnosticCaller, 'brain_recall', params);
+      await initVec();
+      const repo = new SqliteRepository(db);
       const result = await recall(repo, diagnosticContext ? { node_id: input.node_id, mode: 'detail', limit: 1 } : input);
       if (diagnosticContext) completeDiagnosticRecall(db, diagnosticContext, diagnosticCaller, result);
       recordMcpActivity(db, 'brain_recall');
@@ -303,7 +298,6 @@ const recallTool = server.tool(
       const msg = err instanceof Error ? err.message : String(err);
       log.error('brain_recall 失败:', msg);
       return { isError: true, content: [{ type: 'text' as const, text: `Error: ${msg}` }] };
-    }
     } finally {
       leaveMcpHandler();
     }

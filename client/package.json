@@ -1,6 +1,6 @@
 {
   "name": "tidemind-client",
-  "version": "0.2.104",
+  "version": "0.2.105",
   "description": "Tide Mind 桌面客户端",
   "main": "./out/main/index.js",
   "scripts": {
@@ -34,14 +34,14 @@
     "react-dom": "^19.0.0",
     "react-i18next": "^17.0.2",
     "react-markdown": "^10.1.0",
-    "react-router-dom": "^7.18.2",
+    "react-router-dom": "^7.18.8",
     "recharts": "^2.15.0",
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
     "secure-store-mac": "file:./electron/native/secure-store-mac",
     "smol-toml": "^1.7.1",
     "sqlite-vec": "^0.1.9",
-    "ws": "^8.20.0"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@electron/rebuild": "^4.0.4",
@@ -58,7 +58,7 @@
     "@vitejs/plugin-react": "^4.3.0",
     "autoprefixer": "^10.4.20",
     "cross-env": "^10.1.0",
-    "electron": "43.8.7",
+    "electron": "43.10.1",
     "electron-builder": "26.16.1",
     "electron-vite": "^5.0.0",
     "esbuild": "^0.28.1",
@@ -67,10 +67,13 @@
     "typescript": "^5.7.0"
   },
   "overrides": {
-    "minimatch@>=7.0.0 <11.0.1": "11.0.5",
+    "minimatch@>=7.0.0 <11.0.1": "11.0.30",
     "tmp": "^0.2.7",
     "esbuild": "^0.28.1",
     "browserslist": "4.28.7",
-    "postcss-selector-parser": "6.1.5"
+    "postcss-selector-parser": "6.1.6",
+    "semver@7": "7.8.6",
+    "tar": "8.2.3",
+    "node-gyp": "13.2.0"
   }
 }

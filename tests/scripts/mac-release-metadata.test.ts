@@ -71,6 +71,19 @@ describe('macOS update metadata merger', () => {
     expect(merged.releaseDate).toBe('2026-08-12T00:00:02.000Z')
   })
 
+  it.each(['replace', 'prepend'])('rejects hash-valid stale ZIP metadata (%s)', (mode) => {
+    const directory = fixture('0.2.93')
+    const metadata = path.join(directory, 'latest-mac-arm64.yml')
+    const doc = yaml.load(fs.readFileSync(metadata, 'utf8')) as { files: Array<{ url: string }> }
+    const old = { ...doc.files[0], url: 'Tide.Mind-0.2.92-arm64.zip' }
+    fs.copyFileSync(path.join(directory, doc.files[0].url), path.join(directory, old.url))
+    doc.files.splice(0, mode === 'replace' ? 1 : 0, old)
+    fs.writeFileSync(metadata, yaml.dump(doc))
+    expect(() => execFileSync(process.execPath, ['scripts/merge-mac-update-metadata.mjs', directory], { stdio: 'pipe' }))
+      .toThrow(/arm64.*0\.2\.93/u)
+    expect(fs.existsSync(path.join(directory, 'latest-mac.yml'))).toBe(false)
+  })
+
   it('rejects a document whose filename and artifact architecture disagree', () => {
     const directory = fixture()
     const arm64 = yaml.load(fs.readFileSync(path.join(directory, 'latest-mac-arm64.yml'), 'utf8')) as {

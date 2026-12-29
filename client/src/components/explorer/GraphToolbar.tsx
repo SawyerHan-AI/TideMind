@@ -127,12 +127,13 @@ export function GraphToolbar({
             type="range"
             min={0}
             max={maxConnectivity}
+            step="any"
             value={connectivityThreshold}
             onChange={e => onConnectivityThresholdChange(Number(e.target.value))}
             className="w-20 h-1 accent-indigo-400"
           />
-          <span className="text-xs text-gray-400 tabular-nums w-4 text-right">
-            {connectivityThreshold}
+          <span className="text-xs text-gray-400 tabular-nums w-8 text-right">
+            {connectivityThreshold.toFixed(2)}
           </span>
         </div>
       )}

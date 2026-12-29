@@ -1,3 +1,4 @@
+import { RECENT_ACTIVITY_INDEX_SQL } from './recent-activity.js';
 import { retainCodexSourceRejection } from './codex-bridge-continuity.js';
 import { addRecoveryAuthColumns, RECOVERY_LINEAGE } from './schema41-recovery.js';
 import { assertSupportedDatabaseSchema, CURRENT_SCHEMA_VERSION } from './schema-compatibility.js';
@@ -54,6 +55,8 @@ CREATE TABLE IF NOT EXISTS sync_apply_guard (
     applying INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO sync_apply_guard (k, applying) VALUES (0, 0);
+-- Older clients could commit the guard separately and then crash.
+UPDATE sync_apply_guard SET applying=0 WHERE k=0 AND applying<>0;
 CREATE TRIGGER IF NOT EXISTS trg_nodes_dirty_ins AFTER INSERT ON nodes
     WHEN (SELECT applying FROM sync_apply_guard WHERE k = 0) = 0
     BEGIN INSERT OR IGNORE INTO cloud_dirty (tbl, id) VALUES ('nodes', NEW.id); END;
@@ -227,13 +230,6 @@ CREATE INDEX IF NOT EXISTS idx_nodes_keystone ON nodes(is_keystone);
 CREATE INDEX IF NOT EXISTS idx_nodes_is_crystal ON nodes(is_crystal);
 CREATE INDEX IF NOT EXISTS idx_nodes_is_tag ON nodes(is_tag);
 CREATE INDEX IF NOT EXISTS idx_nodes_is_meta ON nodes(is_meta);
-
--- 复合索引(perf-optimization-2026-05-17 P1-1):
--- 多数 stats / nodes.list 查询过滤组合是 (archived, is_superseded, heat) 或
--- (archived, is_superseded, updated)。单列索引下走全表扫,加复合索引让查询
--- 走覆盖扫描。
-CREATE INDEX IF NOT EXISTS idx_nodes_active_heat ON nodes(archived, is_superseded, heat DESC);
-CREATE INDEX IF NOT EXISTS idx_nodes_active_updated ON nodes(archived, is_superseded, updated DESC);
 
 -- 标签使用聚合表(perf-optimization-2026-05-17 P1-2):
 -- 用于 stats:dashboard / stats:overview / nodes:tags 三个 handler,避免每次
@@ -615,28 +611,46 @@ CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE OF title, content, tags ON no
 END;
 `;
 
+// 外部内容表不会自动索引已有行。漏掉触发器也会使索引过期，下一次
+// UPDATE 的 FTS delete 可能报 SQLITE_CORRUPT_VTAB，须在同一事务恢复。
+function ensureFtsSchema(db: Database.Database): void {
+  const count = db.prepare(`
+    SELECT count(*) FROM sqlite_master WHERE (type = 'table' AND name = 'nodes_fts')
+      OR (type = 'trigger' AND tbl_name = 'nodes' AND name IN ('nodes_ai', 'nodes_ad', 'nodes_au'))
+  `).pluck().get();
+  if (count === 4) {
+    // 老版可能已补建空索引，随后只有新写入的笔记被索引。直接数 nodes_fts
+    // 会读回 nodes，默认 FTS5 的 docsize 才按实际索引的文档逐行计数。
+    if (!tableExists(db, 'nodes_fts_docsize')) return;
+    if (db.prepare('SELECT (SELECT count(*) FROM nodes) = (SELECT count(*) FROM nodes_fts_docsize)').pluck().get()) return;
+  }
+  db.transaction(() => {
+    db.exec(FTS_SQL);
+    db.exec(FTS_TRIGGERS_SQL);
+    db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')");
+  })();
+}
+
 // ── Migration 系统 ──────────────────────────────────────────────
 
 type Migration = {
   version: number;
   description: string;
-  up: (db: Database.Database) => void;
+  up: (db: Database.Database, configPath: string) => void;
 };
 
 /**
  * 从 config.toml 迁移旧的单实例笔记源配置到 note_sources 表。
  * 仅在 note_sources 表为空时执行（避免重复迁移）。
  */
-function migrateLegacyNoteSources(db: Database.Database): void {
+function migrateLegacyNoteSources(db: Database.Database, configPath: string): void {
   // 检查是否已有数据（避免重复迁移）
   const count = (db.prepare('SELECT COUNT(*) as cnt FROM note_sources').get() as { cnt: number }).cnt;
   if (count > 0) return;
 
   // 直接读 config.toml 文件（不依赖 config 模块，避免 ESM 循环依赖）
-  const defaultDir = path.join(os.homedir(), '.tidemind');
-  const configPath = path.join(defaultDir, 'config.toml');
   if (!fs.existsSync(configPath)) {
-    log.info('迁移 v7: config.toml 不存在，跳过旧配置迁移');
+    log.info('迁移 v8: config.toml 不存在，跳过旧配置迁移');
     return;
   }
 
@@ -645,7 +659,7 @@ function migrateLegacyNoteSources(db: Database.Database): void {
     const raw = fs.readFileSync(configPath, 'utf-8');
     config = parseToml(raw) as Record<string, unknown>;
   } catch (err) {
-    log.warn('迁移 v7: 解析 config.toml 失败:', (err as Error).message);
+    log.warn('迁移 v8: 解析 config.toml 失败:', (err as Error).message);
     return;
   }
 
@@ -657,35 +671,30 @@ function migrateLegacyNoteSources(db: Database.Database): void {
     'INSERT INTO note_sources (id, name, tool_type, path, poll_interval, initialized, created) VALUES (?, ?, ?, ?, ?, 1, ?)'
   );
 
-  const tableExists = (name: string) => {
-    const row = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
-    return !!row;
-  };
-
   // 迁移 Logseq
   if (typeof sources.logseq?.path === 'string' && sources.logseq.path) {
     const id = generateSourceId();
     const rawInterval = sources.logseq.poll_interval;
     const pollInterval = typeof rawInterval === 'number' ? rawInterval : 60;
     insertStmt.run(id, 'Logseq', 'logseq', sources.logseq.path, pollInterval, now);
-    if (tableExists('logseq_sync')) {
+    if (tableExists(db, 'logseq_sync')) {
       db.prepare("UPDATE logseq_sync SET source_id = ? WHERE source_id = ''").run(id);
     }
-    log.info(`迁移 v7: Logseq 笔记源已迁移 → ${id}`);
+    log.info(`迁移 v8: Logseq 笔记源已迁移 → ${id}`);
   } else if (sources.logseq?.path) {
-    log.warn(`迁移 v7: Logseq path 非字符串,跳过 (type=${typeof sources.logseq.path})`);
+    log.warn(`迁移 v8: Logseq path 非字符串,跳过 (type=${typeof sources.logseq.path})`);
   }
 
   // 迁移 Obsidian
   if (typeof sources.obsidian?.path === 'string' && sources.obsidian.path) {
     const id = generateSourceId();
     insertStmt.run(id, 'Obsidian', 'obsidian', sources.obsidian.path, 60, now);
-    if (tableExists('obsidian_sync')) {
+    if (tableExists(db, 'obsidian_sync')) {
       db.prepare("UPDATE obsidian_sync SET source_id = ? WHERE source_id = ''").run(id);
     }
-    log.info(`迁移 v7: Obsidian 笔记源已迁移 → ${id}`);
+    log.info(`迁移 v8: Obsidian 笔记源已迁移 → ${id}`);
   } else if (sources.obsidian?.path) {
-    log.warn(`迁移 v7: Obsidian path 非字符串,跳过 (type=${typeof sources.obsidian.path})`);
+    log.warn(`迁移 v8: Obsidian path 非字符串,跳过 (type=${typeof sources.obsidian.path})`);
   }
 }
 
@@ -693,12 +702,10 @@ function migrateLegacyNoteSources(db: Database.Database): void {
  * 从 config.toml 迁移旧的单实例模型服务配置到 model_connections 表。
  * 仅在 model_connections 表为空时执行。
  */
-function migrateModelConnections(db: Database.Database): void {
+function migrateModelConnections(db: Database.Database, configPath: string): void {
   const count = (db.prepare('SELECT COUNT(*) as cnt FROM model_connections').get() as { cnt: number }).cnt;
   if (count > 0) return;
 
-  const defaultDir = path.join(os.homedir(), '.tidemind');
-  const configPath = path.join(defaultDir, 'config.toml');
   if (!fs.existsSync(configPath)) {
     log.info('迁移 v9: config.toml 不存在，跳过旧模型配置迁移');
     return;
@@ -780,7 +787,7 @@ function migrateModelConnections(db: Database.Database): void {
         if (connectionIdMap[embProv]) embedding.connection = connectionIdMap[embProv];
       }
 
-      fs.writeFileSync(configPath, stringifyToml(config), 'utf-8');
+      fs.writeFileSync(fs.realpathSync(configPath), stringifyToml(config), 'utf-8');
       log.info('迁移 v9: config.toml 已更新 connection 引用');
     } catch (err) {
       // config.toml 更新失败不阻塞迁移
@@ -1001,29 +1008,14 @@ const MIGRATIONS: Migration[] = [
     version: 6,
     description: '移除 project 字段：数据迁移到 tags，重建表和 FTS',
     up: (db) => {
-      // 崩溃恢复 (2026-05-09): v6 因 PRAGMA foreign_keys=OFF 走非事务路径,
-      // 先 DROP TABLE nodes 再 RENAME nodes_new。中途断电 / 进程被 kill 会
-      // 留下 "nodes 不存在但 nodes_new 存在" 的半完成状态,setSchemaVersion
-      // 没跑过 → 重启后 v6 重跑,但开头 SELECT id, project, tags FROM nodes
-      // 直接抛 "no such table: nodes",数据库永远不可启动。
-      // 这里在最开头检测此状态:若发现,直接 RENAME 回去再走完整流程
-      // (nodes_new 已含正确 schema + 用户数据,RENAME 即等价于走完一次 v6)。
-      const tableInfo = db.prepare(`
-        SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('nodes', 'nodes_new')
-      `).all() as Array<{ name: string }>;
-      const tableNames = new Set(tableInfo.map(r => r.name));
-      if (!tableNames.has('nodes') && tableNames.has('nodes_new')) {
-        log.warn('迁移 v6: 检测到上次中断后的半完成状态(nodes 缺失,nodes_new 存在),恢复 RENAME');
-        db.exec('ALTER TABLE nodes_new RENAME TO nodes');
-        // 索引/触发器/FTS 由后续步骤的 IF NOT EXISTS 兜底,这里只补 RENAME。
-        // 继续走完正常流程,后续 INSERT INTO nodes_new 因为 nodes_new 已不存在
-        // 会跳过(下面会重建);但 project 列已被移除,所以前面的数据迁移要 skip。
-      }
+      // 旧版可能在已有笔记上只创建了空 FTS。先撤下同步触发器，避免更改
+      // tags 时尝试从空索引删除旧词。下方统一重建，失败则随本次迁移回滚。
+      db.exec('DROP TRIGGER IF EXISTS nodes_ai');
+      db.exec('DROP TRIGGER IF EXISTS nodes_ad');
+      db.exec('DROP TRIGGER IF EXISTS nodes_au');
 
       // 1. 将 project 值迁移到 tags 数组(只在 nodes 仍含 project 列时跑)
-      const projectColExists = (db.prepare("PRAGMA table_info('nodes')").all() as Array<{ name: string }>)
-        .some(c => c.name === 'project');
-      const nodesWithProject = projectColExists
+      const nodesWithProject = tableHasColumn(db, 'nodes', 'project')
         ? (db.prepare(
             "SELECT id, project, tags FROM nodes WHERE project IS NOT NULL"
           ).all() as Array<{ id: string; project: string; tags: string | null }>)
@@ -1031,27 +1023,18 @@ const MIGRATIONS: Migration[] = [
 
       const updateTags = db.prepare('UPDATE nodes SET tags = ? WHERE id = ?');
       for (const node of nodesWithProject) {
-        let tags: string[] = [];
-        if (node.tags) {
-          try { tags = JSON.parse(node.tags); } catch { tags = []; }
-        }
-        if (!tags.includes(node.project)) {
-          tags.push(node.project);
-          updateTags.run(JSON.stringify(tags), node.id);
-        }
+        let parsed: unknown;
+        try { parsed = JSON.parse(node.tags ?? '[]'); } catch { /* 无效 JSON 与 parseTags 一样视为空 */ }
+        if (Array.isArray(parsed) && parsed.includes(node.project)) continue;
+        const tags = Array.isArray(parsed) ? parsed : typeof parsed === 'string' && parsed ? [parsed] : [];
+        if (!tags.includes(node.project)) tags.push(node.project);
+        updateTags.run(JSON.stringify(tags), node.id);
       }
       log.info(`迁移 v6: ${nodesWithProject.length} 个节点的 project 值已迁移到 tags`);
 
       // 2. 重建 nodes 表(去掉 project 列)
       //
-      // 临时关闭外键检查以允许 DROP TABLE(links 引用 nodes)。注意这整段
-      // 不能放在事务里(PRAGMA foreign_keys 在事务中无效),所以 migration
-      // runner 对 v6 单独走非事务路径。
-      //
-      // 幂等性:如果 setSchemaVersion 前崩溃再启动,v6 会被重跑。老代码
-      // `CREATE TABLE nodes_new` 就会报 "table nodes_new already exists"。
-      // 先 DROP IF EXISTS 兜底,让重跑也能完成。
-      db.pragma('foreign_keys = OFF');
+      // runMigrations 已在事务外关闭外键。旧实现的中断恢复先于 SCHEMA_SQL。
       db.exec('DROP TABLE IF EXISTS nodes_new');
       db.exec(`
         CREATE TABLE nodes_new (
@@ -1107,10 +1090,7 @@ const MIGRATIONS: Migration[] = [
       db.exec('CREATE INDEX IF NOT EXISTS idx_nodes_is_tag ON nodes(is_tag)');
       db.exec('CREATE INDEX IF NOT EXISTS idx_nodes_is_meta ON nodes(is_meta)');
 
-      // 4. 重建 FTS（删除旧 FTS 及触发器，重建不含 project 列的版本）
-      db.exec('DROP TRIGGER IF EXISTS nodes_ai');
-      db.exec('DROP TRIGGER IF EXISTS nodes_ad');
-      db.exec('DROP TRIGGER IF EXISTS nodes_au');
+      // 4. 重建不含 project 的 FTS 和触发器
       db.exec('DROP TABLE IF EXISTS nodes_fts');
 
       db.exec(`
@@ -1142,8 +1122,7 @@ const MIGRATIONS: Migration[] = [
       // 5. 回填 FTS 索引
       db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')");
 
-      // 6. 恢复外键检查并验证完整性
-      db.pragma('foreign_keys = ON');
+      // 6. 验证完整性
       const fkErrors = db.pragma('foreign_key_check') as unknown[];
       if (fkErrors.length > 0) {
         log.warn(`外键检查发现 ${fkErrors.length} 个问题，但不影响迁移`);
@@ -1162,7 +1141,7 @@ const MIGRATIONS: Migration[] = [
   {
     version: 8,
     description: '笔记源多实例：新增 note_sources 表，logseq_sync/obsidian_sync 添加 source_id 列',
-    up: (db) => {
+    up: (db, configPath) => {
       // 1. 创建 note_sources 表
       db.exec(`
         CREATE TABLE IF NOT EXISTS note_sources (
@@ -1183,7 +1162,7 @@ const MIGRATIONS: Migration[] = [
       execIgnoringErrors(db, "ALTER TABLE obsidian_sync ADD COLUMN source_id TEXT DEFAULT ''", ['duplicate column', 'no such table']);
 
       // 3. 迁移旧配置：从 config.toml 读取已有笔记源并创建记录
-      migrateLegacyNoteSources(db);
+      migrateLegacyNoteSources(db, configPath);
 
       log.info('迁移 v8 完成: note_sources 表已创建，旧配置已迁移');
     },
@@ -1191,7 +1170,7 @@ const MIGRATIONS: Migration[] = [
   {
     version: 9,
     description: '模型连接多实例：新增 model_connections 表，迁移 config.toml 中的已有服务配置',
-    up: (db) => {
+    up: (db, configPath) => {
       // 1. 建表
       db.exec(`
         CREATE TABLE IF NOT EXISTS model_connections (
@@ -1208,7 +1187,7 @@ const MIGRATIONS: Migration[] = [
       `);
 
       // 2. 从 config.toml 迁移已有的服务配置
-      migrateModelConnections(db);
+      migrateModelConnections(db, configPath);
 
       log.info('迁移 v9 完成: model_connections 表已创建');
     },
@@ -1225,31 +1204,7 @@ const MIGRATIONS: Migration[] = [
     version: 11,
     description: 'Notion 集成：添加 notion_sync 和 notion_pending_relations 表',
     up: (db) => {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS notion_sync (
-          page_id TEXT NOT NULL,
-          content_hash TEXT NOT NULL,
-          last_edited_time TEXT NOT NULL,
-          page_type TEXT NOT NULL DEFAULT 'page',
-          last_synced TEXT NOT NULL,
-          node_ids TEXT,
-          source_id TEXT DEFAULT '',
-          PRIMARY KEY (page_id, source_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS notion_pending_relations (
-          source_page_id TEXT NOT NULL,
-          target_page_id TEXT NOT NULL,
-          source_node_id TEXT NOT NULL,
-          property_name TEXT NOT NULL,
-          source_id TEXT NOT NULL DEFAULT '',
-          created TEXT NOT NULL,
-          PRIMARY KEY (source_page_id, target_page_id, property_name, source_id)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_notion_pending_target
-          ON notion_pending_relations(target_page_id, source_id);
-      `);
+      ensureNotionSyncSchema(db);
       log.info('迁移 v11 完成: Notion 集成表已创建');
     },
   },
@@ -1398,43 +1353,8 @@ const MIGRATIONS: Migration[] = [
       db.exec("DROP TRIGGER IF EXISTS nodes_au");
       db.exec("DROP TABLE IF EXISTS nodes_fts");
 
-      // 重建包含 title 的 FTS 表
-      db.exec(`
-        CREATE VIRTUAL TABLE nodes_fts USING fts5(
-          title,
-          content,
-          tags,
-          content=nodes,
-          content_rowid=rowid
-        )
-      `);
-
-      // 重建触发器。**必须用 IF NOT EXISTS** — ensureSchema 每次启动先
-      // `db.exec(FTS_TRIGGERS_SQL)`(同样 IF NOT EXISTS 创建),再跑 migrations。
-      // 如果 v14 的 CREATE TRIGGER 不加 IF NOT EXISTS,schema_version 没写就
-      // 重启时,触发器在前一步已建过 → v14 migration 会 "trigger already exists"
-      // 抛异常 → daemon 启动失败。事务回滚能救,但错误干扰排查。
-      db.exec(`
-        CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
-          INSERT INTO nodes_fts(rowid, title, content, tags)
-          VALUES (new.rowid, new.title, new.content, new.tags);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN
-          INSERT INTO nodes_fts(nodes_fts, rowid, title, content, tags)
-          VALUES('delete', old.rowid, old.title, old.content, old.tags);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
-          INSERT INTO nodes_fts(nodes_fts, rowid, title, content, tags)
-          VALUES('delete', old.rowid, old.title, old.content, old.tags);
-          INSERT INTO nodes_fts(rowid, title, content, tags)
-          VALUES (new.rowid, new.title, new.content, new.tags);
-        END;
-      `);
-
-      // 全量重建索引
-      db.exec("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')");
+      // 这里已具备全部索引列，直接使用新库的触发器，避免 v17 回填时间时再重写全文索引。
+      ensureFtsSchema(db);
 
       log.info('迁移 v14 完成: FTS 索引已加入 title 字段并重建');
     },
@@ -1756,15 +1676,8 @@ const MIGRATIONS: Migration[] = [
     up: (db) => {
       // 现有 nodes_au trigger 无 OF 子句,bumpHeat / synaptic 衰减等高频 UPDATE 都
       // 重写 FTS。drop 后重建带 OF 子句版本(SCHEMA_SQL 里同步更新)。
-      db.exec(`
-        DROP TRIGGER IF EXISTS nodes_au;
-        CREATE TRIGGER nodes_au AFTER UPDATE OF title, content, tags ON nodes BEGIN
-            INSERT INTO nodes_fts(nodes_fts, rowid, title, content, tags)
-            VALUES('delete', old.rowid, old.title, old.content, old.tags);
-            INSERT INTO nodes_fts(rowid, title, content, tags)
-            VALUES (new.rowid, new.title, new.content, new.tags);
-        END;
-      `);
+      db.exec('DROP TRIGGER IF EXISTS nodes_au');
+      db.exec(FTS_TRIGGERS_SQL);
       log.info('迁移 v23 完成: nodes_au trigger 已加 OF 子句,FTS 写放大已修');
     },
   },
@@ -1918,7 +1831,7 @@ const MIGRATIONS: Migration[] = [
     description: '因果版本号 edit_seq(nodes/links)+ 衰减 generation 锚点 decay_gen(nodes)',
     up: (db) => {
       // 因果版本号:内容类字段变更时 +1,代谢派生改写不碰。同步内容仲裁用 (edit_seq, updated)。
-      addColumnIfMissing(db, 'nodes', 'edit_seq', 'ALTER TABLE nodes ADD COLUMN edit_seq INTEGER NOT NULL DEFAULT 0');
+      ensureNodeEditSequence(db);
       addColumnIfMissing(db, 'nodes', 'decay_gen', 'ALTER TABLE nodes ADD COLUMN decay_gen INTEGER NOT NULL DEFAULT 0');
       addColumnIfMissing(db, 'links', 'edit_seq', 'ALTER TABLE links ADD COLUMN edit_seq INTEGER NOT NULL DEFAULT 0');
       // 回填 edit_seq = version:已同步、语义最接近的因果基线。迁移瞬间两者相等,
@@ -2296,18 +2209,6 @@ export function backfillTagUsage(db: Database.Database): { tagCount: number; row
   return tx();
 }
 
-/**
- * 读取当前 schema 版本。返回 -1 表示 metadata 表不存在或无版本记录。
- */
-function getSchemaVersion(db: Database.Database): number {
-  try {
-    const row = db.prepare("SELECT value FROM metadata WHERE key = 'schema_version'").get() as { value: string } | undefined;
-    return row ? parseInt(row.value, 10) : -1;
-  } catch {
-    return -1; // metadata 表不存在
-  }
-}
-
 function setSchemaVersion(db: Database.Database, version: number): void {
   db.prepare(
     "INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_version', ?)"
@@ -2317,22 +2218,26 @@ function setSchemaVersion(db: Database.Database, version: number): void {
 /**
  * 执行待运行的 migrations。每个 migration 在事务中执行。
  */
-function runMigrations(db: Database.Database, fromVersion: number): void {
+function runMigrations(
+  db: Database.Database,
+  fromVersion: number,
+  configPath = path.join(os.homedir(), '.tidemind', 'config.toml'),
+): void {
   const pending = MIGRATIONS.filter(m => m.version > fromVersion)
     .sort((a, b) => a.version - b.version);
 
   for (const migration of pending) {
     log.info(`执行迁移 v${migration.version}: ${migration.description}`);
-    if (migration.version === 6) {
-      // v6 需要 PRAGMA foreign_keys = OFF，不能在事务中执行
-      migration.up(db);
+    const txn = db.transaction(() => {
+      migration.up(db, configPath);
       setSchemaVersion(db, migration.version);
-    } else {
-      const txn = db.transaction(() => {
-        migration.up(db);
-        setSchemaVersion(db, migration.version);
-      });
+    });
+    // 只有外键开关必须在事务外，v6 的数据拷贝、换表和版本号必须一起提交。
+    if (migration.version === 6) db.pragma('foreign_keys = OFF');
+    try {
       txn();
+    } finally {
+      if (migration.version === 6) db.pragma('foreign_keys = ON');
     }
     log.info(`迁移 v${migration.version} 完成`);
   }
@@ -2340,36 +2245,51 @@ function runMigrations(db: Database.Database, fromVersion: number): void {
 
 // ── 公开 API ────────────────────────────────────────────────────
 
-/** nodes 表是否已存在（区分"全新空 DB 文件"与"已有库"）。 */
-function nodesTableExists(db: Database.Database): boolean {
+function tableExists(db: Database.Database, name: string): boolean {
   const row = db.prepare(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'",
-  ).get();
+    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+  ).get(name);
   return row !== undefined;
+}
+
+function recoverInterruptedV6(db: Database.Database): void {
+  if (!tableExists(db, 'nodes_new')) return;
+  // 正常的中间状态是原表仍有数据，副本未完成。仅在原表已丢失或之前
+  // 重试留下了空壳时接回副本，且必须早于创建新库表的 SCHEMA_SQL。
+  if (tableExists(db, 'nodes')) {
+    if (!db.prepare('SELECT 1 FROM nodes_new LIMIT 1').get()) return;
+    if (db.prepare('SELECT 1 FROM nodes LIMIT 1').get()) {
+      const differingCopy = db.prepare(`
+        SELECT 1 FROM nodes_new c LEFT JOIN nodes n ON n.id = c.id
+        WHERE n.id IS NULL OR n.content IS NOT c.content OR n.tags IS NOT c.tags LIMIT 1
+      `).get();
+      if (differingCopy) throw new Error('迁移 v6 暂停：nodes 与 nodes_new 的笔记不一致，已保留两张表，请核对备份。');
+      return;
+    }
+  }
+  db.transaction(() => {
+    db.exec('DROP TABLE IF EXISTS nodes; ALTER TABLE nodes_new RENAME TO nodes');
+  })();
+}
+
+function ensureNodeEditSequence(db: Database.Database): void {
+  addColumnIfMissing(db, 'nodes', 'edit_seq', 'ALTER TABLE nodes ADD COLUMN edit_seq INTEGER NOT NULL DEFAULT 0');
 }
 
 /**
  * 旧库专用：在跑 SCHEMA_SQL 前给老 nodes 表补齐它引用的新列。
  *
- * SCHEMA_SQL 末尾有针对 is_crystal/is_tag/is_meta/is_superseded/updated 的
- * CREATE INDEX，tag_usage 的 CREATE TRIGGER 引用 is_superseded，FTS 触发器
- * (nodes_ai/nodes_au) 引用 title；这些列在迁移框架引入前的老 nodes 表里不存在，
- * 整段 db.exec(SCHEMA_SQL)/FTS 触发器创建会在第一条引用这些列的语句上抛
- * "no such column" 直接崩在建表阶段，后续 migration 永远跑不到。先把这几列幂等
- * 补上，SCHEMA_SQL + FTS 触发器即可创建；随后的全量 migration 会再次用
- * addColumnIfMissing/execIgnoringDuplicateColumn 处理这些列（幂等无副作用）并
- * 完成其余结构升级。默认值与 SCHEMA_SQL / migration 中保持一致。
+ * 基线索引引用 is_crystal/is_tag/is_meta，tag_usage 触发器引用 is_superseded。
+ * updated 留给 v17 新增和回填，避免提前补列跳过回填或使未完成迁移的旧库误判为新库。
  */
 function addLegacyNodesColumns(db: Database.Database): void {
-  addColumnIfMissing(db, 'nodes', 'title', 'ALTER TABLE nodes ADD COLUMN title TEXT');
   addColumnIfMissing(db, 'nodes', 'is_crystal', 'ALTER TABLE nodes ADD COLUMN is_crystal INTEGER DEFAULT 0');
   addColumnIfMissing(db, 'nodes', 'is_tag', 'ALTER TABLE nodes ADD COLUMN is_tag INTEGER DEFAULT 0');
   addColumnIfMissing(db, 'nodes', 'is_meta', 'ALTER TABLE nodes ADD COLUMN is_meta INTEGER DEFAULT 0');
   addColumnIfMissing(db, 'nodes', 'is_superseded', 'ALTER TABLE nodes ADD COLUMN is_superseded INTEGER DEFAULT 0');
-  addColumnIfMissing(db, 'nodes', 'updated', 'ALTER TABLE nodes ADD COLUMN updated TEXT');
 }
 
-export function ensureSchema(db: Database.Database, recoverSchema41 = false): void {
+export function ensureSchema(db: Database.Database, recoverSchema41 = false, routeConfigPath?: string): void {
   const sourceVersion = assertSupportedDatabaseSchema(db, CURRENT_SCHEMA_VERSION, recoverSchema41);
   if (sourceVersion === 41) {
     // Only the backed-up pre-migration path opts in. All DDL and version changes
@@ -2381,56 +2301,35 @@ export function ensureSchema(db: Database.Database, recoverSchema41 = false): vo
       db.prepare("INSERT OR REPLACE INTO metadata(key,value) VALUES ('schema_lineage', ?)").run(RECOVERY_LINEAGE);
       db.prepare("INSERT OR REPLACE INTO metadata(key,value) VALUES ('schema_recovered_from', 'observed-dormant-41')").run();
       setSchemaVersion(db, CURRENT_SCHEMA_VERSION);
-      ensureSchema(db);
+      ensureSchema(db, false, routeConfigPath);
     })();
     return;
   }
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
 
-  // 在动 SCHEMA_SQL 之前判定库的状态。三种情况：
-  // 1. 全新空 DB 文件（连 nodes 表都没有）→ SCHEMA_SQL 直接建最新结构 + 盖戳。
-  // 2. 旧库（nodes 存在但缺 updated 列、且没有 schema_version）→ 迁移框架引入前
-  //    安装的库（含从未写入任何节点的旧空库）。必须跑全量 migration。
-  // 3. 已有版本号的库 → 常规升级路径。
-  //
-  // 约束：判别"旧库 vs 全新库"必须用"关键列是否存在"，不能用 nodes 行数。旧版本
-  // 安装后从未写入数据的空库 nodes 行数也是 0，按行数判定会被误当作全新库直接
-  // 盖戳 v28，跳过全部 migration → 旧表缺 updated 等列，后续所有写入永久失败且
-  // 不可自愈（schema_version 已是最新，重启也不修）。nodes.updated（v17 引入、
-  // 存在于最新 SCHEMA_SQL）是可靠判别位：全新库由 SCHEMA_SQL 建出即带该列。
-  const hadNodesTable = nodesTableExists(db);
-  const versionBeforeSchema = getSchemaVersion(db);
-  const isLegacyDb = hadNodesTable
-    && versionBeforeSchema === -1
-    && !tableHasColumn(db, 'nodes', 'updated');
-
-  if (isLegacyDb) {
-    // 旧库：先给老 nodes 表补齐 SCHEMA_SQL 的索引/触发器引用到的新列，SCHEMA_SQL
-    // 才能整段执行；随后从 v0 跑全量幂等 migration 完成其余结构升级。
-    log.info('检测到迁移框架引入前的旧数据库，执行全量迁移...');
-    addLegacyNodesColumns(db);
-    db.exec(SCHEMA_SQL);
-    db.exec(FTS_SQL);
-    db.exec(FTS_TRIGGERS_SQL);
-    runMigrations(db, 0);
-    return;
-  }
+  if (sourceVersion === 5) recoverInterruptedV6(db);
+  // 建表前按列识别迁移框架引入前的无版本库。旧空库也必须从 v0 升级。
+  // 旧实现会在第一次写版本号之前预加 updated，中断时仍可据 v6 移除的 project 识别。
+  const isLegacyDb = sourceVersion === -1 && tableExists(db, 'nodes')
+    && (!tableHasColumn(db, 'nodes', 'updated') || tableHasColumn(db, 'nodes', 'project'));
+  const currentVersion = isLegacyDb ? 0 : sourceVersion;
+  if (currentVersion >= 0 && currentVersion < 7 && tableExists(db, 'nodes')) addLegacyNodesColumns(db);
+  // 旧实现可能已给带 updated 的旧库安装引用 edit_seq 的触发器，导致重试也
+  // 无法 UPDATE 或换表。提前补同一列，保留 v29 的实际数据回填。
+  if (currentVersion >= 17 && currentVersion < 29 && tableExists(db, 'nodes')) ensureNodeEditSequence(db);
 
   // 建表（IF NOT EXISTS 保证幂等）
   db.exec(SCHEMA_SQL);
   ensureAgentIntegrationSchema(db);
   ensureModelDiscoverySchema(db);
-  ensureVectorCacheSchema(db);
+  // 更早的库由 v48 安装，提前建触发器会在旧表的 UPDATE 上引用尚不存在的 edit_seq。
+  if (currentVersion === -1 || currentVersion >= 48) ensureVectorCacheSchema(db);
   ensureRecallFollowupSchema(db);
   ensureCloudSyncExclusionSchema(db);
 
-  // FTS5
-  db.exec(FTS_SQL);
-  db.exec(FTS_TRIGGERS_SQL);
-
-  // 检查 schema 版本并执行迁移
-  const currentVersion = getSchemaVersion(db);
+  // v14 会整表重建 FTS。之前的库可能没有 title，不能预装依赖新列的触发器。
+  if (currentVersion === -1 || currentVersion >= 14) ensureFtsSchema(db);
 
   if (currentVersion === -1) {
     // 走到这里只剩"全新库"（nodes 由 SCHEMA_SQL 刚建出，带 updated 列），直接盖戳。
@@ -2440,19 +2339,71 @@ export function ensureSchema(db: Database.Database, recoverSchema41 = false): vo
   } else if (currentVersion < CURRENT_SCHEMA_VERSION) {
     // 需要升级
     log.info(`数据库 schema v${currentVersion} → v${CURRENT_SCHEMA_VERSION}，执行迁移...`);
-    runMigrations(db, currentVersion);
+    runMigrations(db, currentVersion, routeConfigPath);
   }
   // else: 已是最新版本，无需操作
 
   // 实时上行(M6):脏集 + guard + 触发器。放在 migration 之后建,避免升级时 v29 回填(改所有
   // nodes)触发全量脏集。IF NOT EXISTS 幂等;新装(不跑 migration)与已最新版本都安全重建。
-  db.exec(CLOUD_UPLINK_SQL);
+  ensureCloudUplinkSchema(db);
+  ensureNotionSyncSchema(db);
+  ensureReadIndexes(db);
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_llm_usage_connection
       ON llm_usage_log(connection_id, created);
     CREATE INDEX IF NOT EXISTS idx_llm_usage_source
       ON llm_usage_log(source_type, created);
   `);
+}
+
+// 新库直接写当前版本，不经过 v11。旧版新装的同版本库也需要在启动时补齐。
+export function ensureNotionSyncSchema(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS notion_sync (
+      page_id TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      last_edited_time TEXT NOT NULL,
+      page_type TEXT NOT NULL DEFAULT 'page',
+      last_synced TEXT NOT NULL,
+      node_ids TEXT,
+      source_id TEXT DEFAULT '',
+      PRIMARY KEY (page_id, source_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS notion_pending_relations (
+      source_page_id TEXT NOT NULL,
+      target_page_id TEXT NOT NULL,
+      source_node_id TEXT NOT NULL,
+      property_name TEXT NOT NULL,
+      source_id TEXT NOT NULL DEFAULT '',
+      created TEXT NOT NULL,
+      PRIMARY KEY (source_page_id, target_page_id, property_name, source_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notion_pending_target
+      ON notion_pending_relations(target_page_id, source_id);
+  `);
+}
+
+export function ensureCloudUplinkSchema(db: Database.Database): void {
+  db.exec(CLOUD_UPLINK_SQL);
+}
+
+/** 客户端和核心都在迁移后调用，此时旧库的 deleted 等列已经补齐。 */
+export function ensureReadIndexes(db: Database.Database): void {
+  // One schema commit on the first open. All these indexes are derived data.
+  db.transaction(() => db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_nodes_active_heat ON nodes(archived, is_superseded, heat DESC);
+    CREATE INDEX IF NOT EXISTS idx_nodes_active_updated ON nodes(archived, is_superseded, updated DESC);
+    CREATE INDEX IF NOT EXISTS idx_nodes_created ON nodes(created DESC);
+    ${RECENT_ACTIVITY_INDEX_SQL}
+    CREATE INDEX IF NOT EXISTS idx_links_active_to ON links(to_id) WHERE deleted=0;
+    CREATE INDEX IF NOT EXISTS idx_links_visible_created ON links(status, created) WHERE deleted=0;
+    CREATE INDEX IF NOT EXISTS idx_operations_action_created ON operation_log(operation, created);
+    CREATE INDEX IF NOT EXISTS idx_operations_created ON operation_log(created DESC);
+    CREATE INDEX IF NOT EXISTS idx_versions_changed ON node_versions(changed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_versions_node ON node_versions(node_id, version DESC);
+  `))();
 }
 
 export function ensureVectorTable(db: Database.Database, dimensions: number = 3072): void {

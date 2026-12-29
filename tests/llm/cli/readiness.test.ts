@@ -98,6 +98,19 @@ function resolveOptions(executable: string, version: string) {
 const CHATGPT = { kind: 'chatgpt' as const, accountId: 'acct-xinghai', email: 'fixture@xinghai.example', planType: 'pro' };
 
 describe('checkCliEnvironment — Codex execution contract and identity', () => {
+  it('discards a final catalog read that completes after cancellation', async () => {
+    const { home, executable } = trustedHome('codex');
+    const controller = new AbortController();
+    await expect(checkCliEnvironment({
+      providerType: 'codex-cli', homeDir: home, sourceEnv: { HOME: home }, dataDir: home,
+      platform: 'darwin', signal: controller.signal,
+      resolveOptions: resolveOptions(executable, 'codex-cli 0.156.1'),
+      exec: codexExec().exec,
+      readCodexAccount: async () => ({ account: CHATGPT, accountAfter: null, models: null }),
+      prepareCodexCatalog: async () => { controller.abort(); return '{"models":[]}'; },
+    })).rejects.toMatchObject({ kind: 'aborted' });
+  });
+
   it('revalidates a saved nonstandard candidate and never falls back when it disappears', async () => {
     const { home, executable } = trustedHome('codex');
     const probe = vi.fn(async () => ({ stdout: 'codex-cli 0.156.1', stderr: '' }));

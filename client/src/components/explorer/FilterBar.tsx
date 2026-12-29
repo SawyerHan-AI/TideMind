@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { SearchInput } from '../SearchInput'
 import { DERIVED_CATEGORY_LABELS } from '../../lib/constants'
 import { useIPC } from '../../hooks/useIPC'
+import { useDataRevision } from '../../contexts/DataChangeContext'
 import type { ExplorerFilter } from '../../lib/api'
 
 const NODE_TYPES = ['record', 'knowledge', 'belief', 'hypothesis', 'intention'] as const
@@ -28,8 +29,11 @@ export function FilterBar({ filter, onFilterChange, viewMode, onViewModeChange, 
 }) {
   const { t } = useTranslation('explorer')
   const fetchAllTags = useCallback(() => window.api.nodes.tags(), [])
-  const { data: allTags } = useIPC(fetchAllTags)
+  const rev = useDataRevision(['nodes'])
+  const { data: allTags } = useIPC(fetchAllTags, rev)
   const coreTags = (allTags ?? []).filter(item => item.isCore)
+  // 入口链接可以带普通标签，已选的核心标签也可能被后台降级。
+  const extraTag = filter.tags && !coreTags.some(item => item.tag === filter.tags) ? filter.tags : null
 
   return (
     <div className="space-y-2.5">
@@ -69,7 +73,7 @@ export function FilterBar({ filter, onFilterChange, viewMode, onViewModeChange, 
         {/* 类型筛选 */}
         <select
           value={filter.type ?? ''}
-          onChange={e => onFilterChange({ type: e.target.value || null })}
+          onChange={e => onFilterChange({ type: e.target.value || undefined })}
           disabled={filtersDisabled}
           className={`${selectClass} disabled:cursor-not-allowed`}
         >
@@ -80,7 +84,7 @@ export function FilterBar({ filter, onFilterChange, viewMode, onViewModeChange, 
         </select>
 
         {/* 标签筛选 */}
-        {coreTags.length > 0 && (
+        {(coreTags.length > 0 || extraTag) && (
           <select
             value={filter.tags ?? ''}
             onChange={e => onFilterChange({ tags: e.target.value || undefined })}
@@ -88,15 +92,16 @@ export function FilterBar({ filter, onFilterChange, viewMode, onViewModeChange, 
             className={`${selectClass} max-w-[180px] disabled:cursor-not-allowed`}
           >
             <option value="">{t('filter.allTags')}</option>
+            {extraTag && <option value={extraTag}>{extraTag}</option>}
             {coreTags.map(item => <option key={item.tag} value={item.tag}>{item.tag} ({item.count})</option>)}
           </select>
         )}
 
         {/* 排序 */}
         <select
-          value={filter.sortBy ?? 'created'}
+          value={viewMode === 'graph' ? 'heat' : filter.sortBy ?? 'created'}
           onChange={e => onFilterChange({ sortBy: e.target.value })}
-          disabled={filtersDisabled}
+          disabled={filtersDisabled || viewMode === 'graph'}
           className={`${selectClass} disabled:cursor-not-allowed`}
         >
           {SORT_OPTION_KEYS.map(opt => (

@@ -186,6 +186,33 @@ describe('packaged metabolism performance gate', () => {
     expect(`${result.stdout}${result.stderr}`).toContain('only available through run-packaged')
   })
 
+  it.each([
+    ['run-packaged-metabolism-worker-performance.mjs', 'invalid frozen CPU utilization environment gate'],
+    ['run-metabolism-worker-electron-performance.mjs', 'metabolism Worker bundle is missing'],
+  ])('resolves a non-ASCII checkout path in %s', (script, expected) => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind-build-path-'))
+    const checkout = path.join(temp, '项目 #1')
+    try {
+      const scripts = path.join(checkout, 'scripts')
+      fs.mkdirSync(scripts, { recursive: true })
+      fs.cpSync(path.join(repoRoot, 'scripts'), scripts, {
+        recursive: true, filter: file => file === path.join(repoRoot, 'scripts') || file.endsWith('.mjs'),
+      })
+      fs.symlinkSync(path.join(repoRoot, 'node_modules'), path.join(checkout, 'node_modules'), 'dir')
+      // Stop both programs at local preflight, before Git, builds or subprocess execution.
+      fs.writeFileSync(path.join(scripts, 'metabolism-worker-candidate-thresholds.json'), '{}')
+      const electron = path.join(checkout, 'client/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron')
+      fs.mkdirSync(path.dirname(electron), { recursive: true })
+      fs.writeFileSync(electron, 'fixture')
+      const result = spawnSync(process.execPath, [path.join(scripts, script)], { cwd: checkout, encoding: 'utf8' })
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain(expected)
+      expect(fs.readdirSync(temp)).toEqual([path.basename(checkout)])
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true })
+    }
+  }, 15_000)
+
   it('materializes the one-shot runner in a private directory with repo dependency resolution', () => {
     const wrapper = fs.readFileSync(path.join(repoRoot, 'scripts', 'run-packaged-metabolism-worker-performance.mjs'), 'utf8')
     expect(wrapper).toContain("mkdtempSync(path.join(os.tmpdir(), 'tide-metabolism-performance-runner-'))")
@@ -269,33 +296,34 @@ describe('packaged metabolism performance gate', () => {
     expect(harness).toContain('baselineWindows: mainBaselineCpuWindows')
   })
 
-  it.each([
-    ['null timing', (result: any) => { result.eventLoopDelayMs.p99 = null }],
-    ['string writer latency', (result: any) => { result.foregroundWriterDelayMs.renderer.p99 = '10' }],
-    ['null contention count', (result: any) => { result.correctness.unexpectedSqliteBusyOrLocked = null }],
-    ['string threshold', (_result: any, thresholds: any) => { thresholds.eventLoopDelayMs.p99Max = '50' }],
-    ['invalid CPU sample window', (_result: any, thresholds: any) => { thresholds.environment.cpuSampleMinimumWindowMs = 0 }],
-    ['zero fixture', (result: any) => { result.fixture.nodeCount = 0 }],
-    ['short run array', (result: any) => { result.throughput.workerRunsMs = [10, 11] }],
-    ['short contention run array', (result: any) => { result.contentionRuns.pop() }],
-    ['tampered contention median', (result: any) => { result.eventLoopDelayMs.p99 = 4 }],
-    ['invalid contention writer count', (result: any) => { result.contentionRuns[0].foregroundWriterDelayMs.note.count = 99 }],
-    ['null retained percentile', (result: any) => { result.foregroundWriterDelayMs.cloud.p50 = null }],
-    ['inconsistent ratio', (result: any) => { result.throughput.workerVsMainBaselineRatio = 2 }],
-    ['changed workload set', (_result: any, thresholds: any) => { thresholds.requiredWorkloads.pop() }],
-    ['invalid CPU utilization', (result: any) => { result.machine.cpuUtilizationGate.start = 2 }],
-    ['underreported maximum CPU utilization', (result: any) => { result.machine.cpuUtilizationGate.beforeCandidate = 0.4; result.machine.cpuUtilizationGate.maximumObserved = 0.1 }],
-    ['polluted main baseline CPU', (result: any) => { result.machine.cpuUtilizationGate.baselineExternalMaximumObserved = 0.75 }],
-    ['underreported baseline external CPU', (result: any) => { result.machine.cpuUtilizationGate.baselineWindows[1].external = 0.01 }],
-    ['unbound baseline host maximum', (result: any) => { result.machine.cpuUtilizationGate.baselineHostMaximumObserved = 0.3 }],
-    ['impossible baseline process CPU', (result: any) => {
+  type MutateMeasurement = (result: ReturnType<typeof validResult>, thresholds: typeof validThresholds) => void
+  it.each<[string, MutateMeasurement]>([
+    ['null timing', result => { Object.assign(result.eventLoopDelayMs, { p99: null }) }],
+    ['string writer latency', result => { Object.assign(result.foregroundWriterDelayMs.renderer, { p99: '10' }) }],
+    ['null contention count', result => { Object.assign(result.correctness, { unexpectedSqliteBusyOrLocked: null }) }],
+    ['string threshold', (_result, thresholds) => { Object.assign(thresholds.eventLoopDelayMs, { p99Max: '50' }) }],
+    ['invalid CPU sample window', (_result, thresholds) => { thresholds.environment.cpuSampleMinimumWindowMs = 0 }],
+    ['zero fixture', result => { result.fixture.nodeCount = 0 }],
+    ['short run array', result => { result.throughput.workerRunsMs = [10, 11] }],
+    ['short contention run array', result => { result.contentionRuns.pop() }],
+    ['tampered contention median', result => { result.eventLoopDelayMs.p99 = 4 }],
+    ['invalid contention writer count', result => { result.contentionRuns[0].foregroundWriterDelayMs.note.count = 99 }],
+    ['null retained percentile', result => { Object.assign(result.foregroundWriterDelayMs.cloud, { p50: null }) }],
+    ['inconsistent ratio', result => { result.throughput.workerVsMainBaselineRatio = 2 }],
+    ['changed workload set', (_result, thresholds) => { thresholds.requiredWorkloads.pop() }],
+    ['invalid CPU utilization', result => { result.machine.cpuUtilizationGate.start = 2 }],
+    ['underreported maximum CPU utilization', result => { result.machine.cpuUtilizationGate.beforeCandidate = 0.4; result.machine.cpuUtilizationGate.maximumObserved = 0.1 }],
+    ['polluted main baseline CPU', result => { result.machine.cpuUtilizationGate.baselineExternalMaximumObserved = 0.75 }],
+    ['underreported baseline external CPU', result => { result.machine.cpuUtilizationGate.baselineWindows[1].external = 0.01 }],
+    ['unbound baseline host maximum', result => { result.machine.cpuUtilizationGate.baselineHostMaximumObserved = 0.3 }],
+    ['impossible baseline process CPU', result => {
       result.machine.cpuUtilizationGate.baselineWindows = Array.from({ length: 3 }, () => ({ host: 0.2, process: 0.9, external: 0 }))
       result.machine.cpuUtilizationGate.baselineProcessMaximumObserved = 0.9
       result.machine.cpuUtilizationGate.baselineExternalMaximumObserved = 0
     }],
-    ['missing writer focus evidence', (result: any) => { result.workloads.focusedRendererIpcWrites = false }],
-    ['missing background backlog evidence', (result: any) => { result.workloads.backgroundFullBacklog = false }],
-    ['inflated baseline summary', (result: any) => { result.mainBaselineEventLoopDelayMs.p99 = 1e9; result.mainBaselineEventLoopDelayMs.max = 1e9 }],
+    ['missing writer focus evidence', result => { result.workloads.focusedRendererIpcWrites = false }],
+    ['missing background backlog evidence', result => { result.workloads.backgroundFullBacklog = false }],
+    ['inflated baseline summary', result => { result.mainBaselineEventLoopDelayMs.p99 = 1e9; result.mainBaselineEventLoopDelayMs.max = 1e9 }],
   ])('fails closed for malformed performance data: %s', async (_label, mutate) => {
     const { evaluateMetabolismPerformanceResult } = await import('../../scripts/evaluate-metabolism-performance-result.mjs')
     const result = validResult()
@@ -424,24 +452,26 @@ describe('packaged metabolism performance gate', () => {
   }
   const localReceiptBytes = (receipt = localReceipt()) => Buffer.from(`${JSON.stringify(receipt, null, 2)}\n`)
 
-  it.each([
-    ['mismatched private source', (receipt: any) => { receipt.sourceCommit = 'b'.repeat(40) }, /source or input/],
-    ['rewritten raw Git head', (receipt: any) => { receipt.result.provenance.gitHead = 'b'.repeat(40) }, /measured Git head/],
-    ['stale root lock', (receipt: any) => { receipt.inputSha256['package-lock.json'] = workerHash }, /source or input/],
-    ['stale client lock', (receipt: any) => { receipt.inputSha256['client/package-lock.json'] = workerHash }, /source or input/],
-    ['stale harness', (receipt: any) => { receipt.inputSha256['scripts/metabolism-worker-electron-performance-harness.ts'] = workerHash }, /source or input/],
-    ['stale measured thresholds', (receipt: any) => { receipt.result.provenance.thresholdSha256 = workerHash }, /measured threshold/],
-    ['stale Electron', (receipt: any) => { receipt.result.machine.electronVersion = '1.0.0' }, /locked macOS/],
-    ['bad raw CPU despite passed summary', (receipt: any) => { receipt.result.machine.cpuUtilizationGate.maximumObserved = 0.72 }, /frozen thresholds/],
-    ['missing foreground focus', (receipt: any) => { receipt.result.workloads.focusedRendererIpcWrites = false }, /frozen thresholds/],
-    ['historical exception', (receipt: any) => { receipt.result.releaseException = { id: '0.2.94-packaged-performance-user-approved' } }, /cannot use an exception/],
-    ['unreviewed public data', (receipt: any) => { receipt.result.provenance.assets.workerBundle.logPath = '/private/example' }, /unexpected measurement fields/],
-    ['nonstandard machine metadata', (receipt: any) => { receipt.result.machine.cpu = 'Apple M1 Max /private/example' }, /unexpected public measurement metadata/],
-    ['different measured Worker', (receipt: any) => { receipt.result.provenance.assets.workerBundle.sha256 = 'b'.repeat(64) }, /packaged Worker differs/],
+  it.each<[string, (receipt: ReturnType<typeof localReceipt>) => void, RegExp]>([
+    ['mismatched private source', receipt => { receipt.sourceCommit = 'b'.repeat(40) }, /source or input/],
+    ['rewritten raw Git head', receipt => { receipt.result.provenance.gitHead = 'b'.repeat(40) }, /measured Git head/],
+    ['stale root lock', receipt => { receipt.inputSha256['package-lock.json'] = workerHash }, /source or input/],
+    ['stale client lock', receipt => { receipt.inputSha256['client/package-lock.json'] = workerHash }, /source or input/],
+    ['stale harness', receipt => { receipt.inputSha256['scripts/metabolism-worker-electron-performance-harness.ts'] = workerHash }, /source or input/],
+    ['stale measured thresholds', receipt => { receipt.result.provenance.thresholdSha256 = workerHash }, /measured threshold/],
+    ['stale Electron', receipt => { receipt.result.machine.electronVersion = '1.0.0' }, /locked macOS/],
+    ['bad raw CPU despite passed summary', receipt => { receipt.result.machine.cpuUtilizationGate.maximumObserved = 0.72 }, /frozen thresholds/],
+    ['missing foreground focus', receipt => { receipt.result.workloads.focusedRendererIpcWrites = false }, /frozen thresholds/],
+    ['historical exception', receipt => { Object.assign(receipt.result, { releaseException: { id: '0.2.94-packaged-performance-user-approved' } }) }, /cannot use an exception/],
+    ['unreviewed public data', receipt => { Object.assign(receipt.result.provenance.assets.workerBundle, { logPath: '/private/example' }) }, /unexpected measurement fields/],
+    ['nonstandard machine metadata', receipt => { receipt.result.machine.cpu = 'Apple M1 Max /private/example' }, /unexpected public measurement metadata/],
+    ['different measured Worker', receipt => { receipt.result.provenance.assets.workerBundle.sha256 = 'b'.repeat(64) }, /packaged Worker differs/],
   ])('rejects local packaged evidence with %s', (_name, mutate, error) => {
     const receipt = localReceipt()
     mutate(receipt)
-    expect(() => validateLocalPackagedMetabolismReceipt(receipt, { root: localFixtureRoot(), sourceCommit })).toThrow(error)
+    expect(() => validateLocalPackagedMetabolismReceipt(receipt, {
+      root: localFixtureRoot(), sourceCommit, worker: null, app: null,
+    })).toThrow(error)
   })
 
   it('binds a local measurement to both the fresh Worker and the Worker in the signed App', () => {

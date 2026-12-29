@@ -1,12 +1,22 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { ensureVectorTable } from './schema.js';
-import { preserveLegacyVectorData } from './vector-cache-schema.js';
+import { archiveVectorRows, preserveLegacyVectorData } from './vector-cache-schema.js';
 import { decodeVector, embeddingProfileId, validateVectorBundle, type VectorBundle } from '../embedding/bundle-contract.js';
 import type { EmbeddingProfileSelection } from '../embedding/profile.js';
 import { nodeEmbeddingInputHash } from '../embedding/input-contract.js';
 
 const RUNTIME_KEY = 'vector.runtime.v1';
+
+/** Read in the same transaction as the projection. Do not reuse caller-owned snapshots. */
+export function vectorSnapshotRevision(db: Database.Database): string {
+  // Local writes (including triggers), other connections' commits and DDL respectively.
+  return db.prepare(`
+    SELECT total_changes() || ':' || data_version || ':' || schema_version
+    FROM pragma_data_version, pragma_schema_version
+  `).pluck().get() as string;
+}
+
 export interface VectorRuntimeInput {
   /** Local route identity only; never part of a portable profile. */
   bindingId?: string | null;
@@ -63,16 +73,30 @@ function matchingRuntime(db: Database.Database, expected: VectorRuntimeState): b
     && (current.bindingId ?? null) === (expected.bindingId ?? null)
     && !!current.awaitingDesktopAuth === !!expected.awaitingDesktopAuth;
 }
+/** Verify both the persisted dimension and the installed table. vec0 omits
+ * column types from PRAGMA table_info, so inspect the declaration we create. */
+export function vectorProjectionMatches(db: Database.Database, dimensions: number): boolean {
+  const sql = db.prepare(`
+    SELECT sql FROM sqlite_master WHERE type='table' AND name='nodes_vec'
+    AND (SELECT value FROM metadata WHERE key='vector_dimensions')=?
+  `).pluck().get(String(dimensions)) as string | undefined;
+  return !!sql && Number(/\bembedding\s+float\s*\[\s*(\d+)\s*\]/i.exec(sql)?.[1]) === dimensions;
+}
+
 /** Only the current configuration owner activates; Workers consume this persisted epoch. */
 export function activateVectorRuntime(db: Database.Database, input: VectorRuntimeInput): VectorRuntimeState {
   validateRuntimeInput(input);
   return db.transaction(() => {
     const old = readVectorRuntime(db);
-    if (old && old.selection.id === input.selection.id && old.selection.shareable === input.selection.shareable
+    // A previous initialization may have stopped between replacing the vec0
+    // table and activating its runtime. Do not reuse that generation.
+    const reusable = old?.selection.id === input.selection.id
+      && vectorProjectionMatches(db, input.selection.profile.dimensions);
+    if (old && reusable && old.selection.shareable === input.selection.shareable
       && old.accountId === input.accountId && old.syncEnabled === input.syncEnabled
       && old.backgroundBuilder === input.backgroundBuilder && (old.bindingId ?? null) === (input.bindingId ?? null)
       && !!old.awaitingDesktopAuth === !!input.awaitingDesktopAuth && (old.endpointId ?? null) === (input.endpointId ?? null)) return old;
-    if (!old || old.selection.id !== input.selection.id) {
+    if (!reusable) {
       // Preserve before touching the projection; rollback includes archive + DDL.
       preserveLegacyVectorData(db, true);
       db.exec('DROP TABLE IF EXISTS nodes_vec');
@@ -124,10 +148,16 @@ export function commitVectorBundle(db: Database.Database, value: unknown, expect
       && pendingAcknowledgement.accountId === expected.accountId
       && pendingAcknowledgement.nodeId === id && pendingAcknowledgement.profileId === bundle.profileId
       && pendingAcknowledgement.inputHash === pending.input_hash && pendingAcknowledgement.checksum === pending.checksum;
-    // A download cannot strand the current account's pending identity without its
-    // exact acknowledgement. Cached projection rebuilds with identical bytes keep it.
-    if (!queueUpload && pending && (pending.input_hash !== bundle.inputHash || pending.checksum !== bundle.checksum)
-      && !acknowledgesPending) return false;
+    // Offline edits can leave an older upload queued. Rebuilding the existing
+    // local bundle changes neither payload. Adopting different bytes still
+    // requires an exact acknowledgement of the pending identity.
+    if (!queueUpload && pending && !acknowledgesPending
+      && (pending.input_hash !== bundle.inputHash || pending.checksum !== bundle.checksum)) {
+      const local = db.prepare(`SELECT 1 FROM vector_bundles
+        WHERE node_id=? AND profile_id=? AND input_hash=? AND checksum=?`)
+        .get(id, bundle.profileId, bundle.inputHash, bundle.checksum);
+      if (!local) return false;
+    }
     if (pendingAcknowledgement && pending && !acknowledgesPending) return false;
 
     db.prepare(`INSERT INTO vector_bundles(node_id,profile_id,input_hash,checksum,bundle_json,shareable)
@@ -138,11 +168,18 @@ export function commitVectorBundle(db: Database.Database, value: unknown, expect
     const remove = db.prepare('DELETE FROM nodes_vec WHERE id=?');
     for (const segment of oldSegments) remove.run(segment.segment_id);
     db.prepare('DELETE FROM node_segments WHERE node_id=?').run(id);
+    const exists = db.prepare('SELECT 1 FROM nodes_vec WHERE id=?');
     const writeVector = db.prepare('INSERT INTO nodes_vec(id,embedding) VALUES (?,?)');
     const writeSegment = db.prepare('INSERT INTO node_segments(segment_id,node_id,segment_index) VALUES (?,?,?)');
     for (const part of bundle.segments) {
       const vector = decodeVector(part.vector,bundle.profile.dimensions);
       const segmentId = `${id}#${part.index}`;
+      // Older cleanups could remove a mapping without loading sqlite-vec.
+      // Preserve the unverified row before reclaiming this exact segment ID.
+      if (exists.get(segmentId)) {
+        archiveVectorRows(db, segmentId);
+        remove.run(segmentId);
+      }
       writeVector.run(segmentId,Buffer.from(vector.buffer,vector.byteOffset,vector.byteLength));
       writeSegment.run(segmentId,id,part.index);
     }

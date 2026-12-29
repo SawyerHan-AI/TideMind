@@ -16,6 +16,7 @@ import { initAutoUpdater, runUpdateCheck } from './updater/index'
 import { scheduleUpdateChecks } from './updater/scheduler'
 import { getActivityState } from './activity-state'
 import { getSchedulerExecutionMode } from './scheduler-execution-mode'
+import { getConfigSourcePath } from '@server/config.js'
 import { migrateDataDirIfNeeded } from '@server/utils/migrate-data-dir.js'
 import { createLogger } from '@server/utils/logger.js'
 import { mainT } from './i18n'
@@ -39,7 +40,7 @@ process.on('unhandledRejection', (reason) => {
 /** 检测 Ollama 是否在运行，没运行则自动拉起（仅当 embedding 使用 ollama 时） */
 async function ensureOllama(): Promise<void> {
   // 只在 embedding provider 为 ollama 时才自动启动
-  const configPath = path.join(getDataDir(), 'config.toml')
+  const configPath = getConfigSourcePath()
   try {
     const { parse } = await import('smol-toml')
     const fs = await import('node:fs')
@@ -523,20 +524,14 @@ app.whenReady().then(async () => {
         getActivityState().notifySuspend()
         getSchedulerExecutionMode().notifySuspend()
       })
-      powerMonitor.on('resume', () => {
-        getActivityState().notifyResume('resume')
-        getSchedulerExecutionMode().notifyResume(
-          mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
-        )
+      const resume = (reason: 'resume' | 'unlock-screen') => {
+        const window = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+        getActivityState().notifyResume(reason, !window || !window.isVisible() || window.isMinimized())
+        getSchedulerExecutionMode().notifyResume(window)
         triggerProductionAgentIntegrationScan()
-      })
-      powerMonitor.on('unlock-screen', () => {
-        getActivityState().notifyResume('unlock-screen')
-        getSchedulerExecutionMode().notifyResume(
-          mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
-        )
-        triggerProductionAgentIntegrationScan()
-      })
+      }
+      powerMonitor.on('resume', () => resume('resume'))
+      powerMonitor.on('unlock-screen', () => resume('unlock-screen'))
     } catch (err) {
       // powerMonitor 在某些 Linux 桌面环境可能初始化失败,降级即可:仍有 BrowserWindow 信号兜底
       mainLog.warn(`powerMonitor subscribe failed (non-fatal): ${(err as Error).message}`)
@@ -593,8 +588,10 @@ app.whenReady().then(async () => {
         // 订阅计划变化(例如升级)后解除“设备数超限”并立即重新注册。
         const { setPlanChangedListener } = await import('./cloud/auth-client.js')
         const { clearDeviceLimit } = await import('./cloud/device.js')
+        const { clearUplinkBackoff } = await import('./cloud/uplink.js')
         setPlanChangedListener(() => {
           clearDeviceLimit()
+          clearUplinkBackoff(dbForCloud)
           void role.syncRoleOutcome(dbForCloud, { force: true })
             .then(() => session.notifyCloudChanged())
             .catch(() => undefined)
@@ -724,15 +721,16 @@ app.on('before-quit', (event) => {
     })()
       .catch(err => mainLog.warn('destroySyncClient failed:', (err as Error).message))
 
-    await llmShutdown
-    // stopDaemon 会让在途 start generation 失效并等待它退出；这里保留显式引用，
-    // 防止 timer callback 清空后启动 promise 变成退出 barrier 的盲区。
-    const daemonShutdown = stopDaemon()
-    await Promise.all([
+    // Close Worker admission immediately. Keep the quit flag set through any
+    // pending role check, even if an independent shutdown operation fails.
+    const results = await Promise.allSettled([
+      stopDaemon(llmShutdown),
       cloudShutdown,
-      daemonShutdown,
-      pendingDaemonStartup?.catch(() => undefined),
+      pendingDaemonStartup,
     ])
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
     closeClientDb()
     quitCleanupComplete = true
     app.quit()

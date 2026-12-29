@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback, useRef, type KeyboardEvent } from 're
 import { useTranslation } from 'react-i18next'
 import { useFormatters } from '../../hooks/useFormatters'
 import { motion } from 'framer-motion'
-import { Save, CheckCircle, Loader2, FileText, ChevronRight, History, Lock, RotateCcw } from 'lucide-react'
+import { Save, CheckCircle, Loader2, History, RotateCcw } from 'lucide-react'
+import { checkWrite } from './useSettingsAutosave'
 import { useIPC } from '../../hooks/useIPC'
 import { AgentIntegration } from './AgentIntegration'
 import { NoteSync } from './NoteSync'
@@ -41,7 +42,7 @@ export function ExternalIntegration({ initialSub }: { initialSub?: string } = {}
   }
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next = index
+    let next: number
     if (event.key === 'ArrowRight') next = (index + 1) % SUB_TABS.length
     else if (event.key === 'ArrowLeft') next = (index - 1 + SUB_TABS.length) % SUB_TABS.length
     else if (event.key === 'Home') next = 0
@@ -122,7 +123,7 @@ function ToolInterface() {
   const [selected, setSelected] = useState<ToolItem | null>(null)
 
   // 构建完整列表
-  const skillItems: ToolItem[] = (skills ?? []).map((s: any) => ({ type: 'skill' as const, name: s.name }))
+  const skillItems: ToolItem[] = (skills ?? []).map(s => ({ type: 'skill' as const, name: s.name }))
 
   // 自动选择第一个
   useEffect(() => {
@@ -210,10 +211,12 @@ function McpDetailPanel({ tool }: { tool: Extract<ToolItem, { type: 'mcp' }> }) 
   const { t } = useTranslation('settings')
   const [description, setDescription] = useState('')
   const [originalDescription, setOriginalDescription] = useState('')
-  const [allDescriptions, setAllDescriptions] = useState<Record<string, string>>({})
+  const [allDescriptions, setAllDescriptions] = useState<Record<string, string> | null>(null)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState(false)
+  const [readError, setReadError] = useState(false)
+  const [reload, setReload] = useState(0)
   const [versions, setVersions] = useState<VersionEntry[]>([])
   const [selectedVersion, setSelectedVersion] = useState<VersionEntry | null>(null)
   const [showVersions, setShowVersions] = useState(true)
@@ -224,15 +227,17 @@ function McpDetailPanel({ tool }: { tool: Extract<ToolItem, { type: 'mcp' }> }) 
   useEffect(() => {
     let cancelled = false
     setSelectedVersion(null)
+    setReadError(false)
     window.api.config.mcpDescriptions().then((d: Record<string, string>) => {
       if (cancelled) return
+      checkWrite(d)
       setAllDescriptions(d)
       setDescription(d[tool.name] ?? '')
       setOriginalDescription(d[tool.name] ?? '')
-    })
+    }).catch(() => { if (!cancelled) setReadError(true) })
     void loadVersionsWithCancel(() => cancelled)
     return () => { cancelled = true }
-  }, [tool.name])
+  }, [tool.name, reload])
 
   const loadVersionsWithCancel = async (isCancelled: () => boolean) => {
     try {
@@ -254,11 +259,12 @@ function McpDetailPanel({ tool }: { tool: Extract<ToolItem, { type: 'mcp' }> }) 
   const hasChanges = description !== originalDescription
 
   const handleSave = async () => {
+    if (!allDescriptions || saving) return
     setSaving(true)
     setSaveError(false)
     try {
       const updated = { ...allDescriptions, [tool.name]: description }
-      await window.api.config.mcpDescriptionsUpdate(updated, tool.name)
+      checkWrite(await window.api.config.mcpDescriptionsUpdate(updated, tool.name))
       setAllDescriptions(updated)
       setSaved(true)
       setOriginalDescription(description)
@@ -293,14 +299,20 @@ function McpDetailPanel({ tool }: { tool: Extract<ToolItem, { type: 'mcp' }> }) 
         <p className="text-[11px] text-gray-500 mt-1">{t(tool.hintKey)}{t('external.mcpRestartNote')}</p>
       </div>
 
+      {readError && (
+        <p role="alert" className="flex gap-2 px-5 py-2 text-xs text-red-400">
+          {t('common:errors.unexpectedError')}
+          <button className="underline" onClick={() => setReload(n => n + 1)}>{t('common:errors.retry')}</button>
+        </p>
+      )}
       {/* 编辑区 */}
       <div className="px-5 py-3">
         <div className="flex gap-3">
           <div className="flex-1 flex flex-col min-w-0">
             <textarea
               value={selectedVersion ? selectedVersion.content : description}
-              onChange={e => { if (!selectedVersion) setDescription(e.target.value) }}
-              readOnly={!!selectedVersion}
+              onChange={e => { if (!selectedVersion) { setDescription(e.target.value); setSaved(false) } }}
+              readOnly={!!selectedVersion || !allDescriptions || saving}
               rows={10}
               className={`w-full px-4 py-3 bg-white/5 border rounded-xl text-sm text-gray-200 font-mono leading-relaxed resize-none focus:outline-none ${
                 selectedVersion ? 'border-amber-500/30 bg-amber-500/5' : 'border-white/10 focus:border-indigo-400/50'
@@ -321,7 +333,7 @@ function McpDetailPanel({ tool }: { tool: Extract<ToolItem, { type: 'mcp' }> }) 
                   )}
                   <button
                     onClick={handleSave}
-                    disabled={saving || !hasChanges}
+                    disabled={saving || !allDescriptions || !hasChanges}
                     className="flex items-center gap-2 px-4 py-2 bg-indigo-500 hover:bg-indigo-400 rounded-lg text-sm font-medium text-white transition-colors disabled:opacity-50"
                   >
                     {saving ? <Loader2 size={14} className="animate-spin" /> : saved ? <CheckCircle size={14} /> : <Save size={14} />}
@@ -344,10 +356,12 @@ function McpDetailPanel({ tool }: { tool: Extract<ToolItem, { type: 'mcp' }> }) 
 function SkillDetailPanel({ name }: { name: string }) {
   const { t } = useTranslation('settings')
   const [content, setContent] = useState('')
-  const [originalContent, setOriginalContent] = useState('')
+  const [originalContent, setOriginalContent] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState(false)
+  const [readError, setReadError] = useState(false)
+  const [reload, setReload] = useState(0)
   const [showReason, setShowReason] = useState(false)
   const [reason, setReason] = useState('')
   const [versions, setVersions] = useState<VersionEntry[]>([])
@@ -356,6 +370,7 @@ function SkillDetailPanel({ name }: { name: string }) {
 
   const loadContent = useCallback(async () => {
     const c = await window.api.config.skillContent(name)
+    if (typeof c !== 'string') throw new Error('Invalid skill content')
     setContent(c)
     setOriginalContent(c)
   }, [name])
@@ -371,12 +386,13 @@ function SkillDetailPanel({ name }: { name: string }) {
   useEffect(() => {
     let cancelled = false
     setSelectedVersion(null)
-    void (async () => {
-      const c = await window.api.config.skillContent(name)
+    setReadError(false)
+    window.api.config.skillContent(name).then(c => {
       if (cancelled) return
+      if (typeof c !== 'string') throw new Error('Invalid skill content')
       setContent(c)
       setOriginalContent(c)
-    })()
+    }).catch(() => { if (!cancelled) setReadError(true) })
     void (async () => {
       try {
         const v = await window.api.config.skillVersions(name)
@@ -387,16 +403,17 @@ function SkillDetailPanel({ name }: { name: string }) {
       }
     })()
     return () => { cancelled = true }
-  }, [name])
+  }, [name, reload])
 
-  const hasChanges = content !== originalContent
+  const hasChanges = originalContent !== null && content !== originalContent
 
   const handleSave = async () => {
+    if (originalContent === null || saving) return
     if (showReason) {
       setSaving(true)
       setSaveError(false)
       try {
-        await window.api.config.skillUpdate(name, content, reason || undefined)
+        checkWrite(await window.api.config.skillUpdate(name, content, reason || undefined))
         setSaved(true)
         setShowReason(false)
         setReason('')
@@ -414,13 +431,19 @@ function SkillDetailPanel({ name }: { name: string }) {
   }
 
   const handleRollback = async (version: number) => {
+    if (saving || originalContent === null) return
+    setSaving(true)
+    setSaved(false)
+    setSaveError(false)
     try {
-      await window.api.config.skillRollback(name, version)
+      checkWrite(await window.api.config.skillRollback(name, version))
       await loadContent()
       await loadVersions()
       setSelectedVersion(null)
-    } catch (err) {
-      console.error('Rollback failed:', err)
+    } catch {
+      setSaveError(true)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -447,14 +470,20 @@ function SkillDetailPanel({ name }: { name: string }) {
         </p>
       </div>
 
+      {readError && (
+        <p role="alert" className="flex gap-2 px-5 py-2 text-xs text-red-400">
+          {t('common:errors.unexpectedError')}
+          <button className="underline" onClick={() => setReload(n => n + 1)}>{t('common:errors.retry')}</button>
+        </p>
+      )}
       {/* 编辑区 */}
       <div className="px-5 py-3">
           <div className="flex gap-3">
             <div className="flex-1 flex flex-col min-w-0">
               <textarea
                 value={selectedVersion ? selectedVersion.content : content}
-                onChange={e => { if (!selectedVersion) setContent(e.target.value) }}
-                readOnly={!!selectedVersion}
+                onChange={e => { if (!selectedVersion) { setContent(e.target.value); setSaved(false) } }}
+                readOnly={!!selectedVersion || originalContent === null || saving}
                 rows={14}
                 className={`w-full px-4 py-3 bg-white/5 border rounded-xl text-sm text-gray-200 font-mono leading-relaxed resize-none focus:outline-none ${
                   selectedVersion ? 'border-amber-500/30 bg-amber-500/5' : 'border-white/10 focus:border-indigo-400/50'
@@ -470,6 +499,7 @@ function SkillDetailPanel({ name }: { name: string }) {
                 ) : showReason ? (
                   <div className="flex items-center gap-2 flex-1 mr-3">
                     <input
+                      disabled={saving}
                       value={reason}
                       onChange={e => setReason(e.target.value)}
                       placeholder={t('external.changeReason')}
@@ -484,11 +514,12 @@ function SkillDetailPanel({ name }: { name: string }) {
                 ) : <div />}
 
                 <div className="flex items-center gap-2">
-                  {saveError && !selectedVersion && (
+                  {saveError && (
                     <span className="text-[11px] text-red-400">{t('external.saveFailed')}</span>
                   )}
                   {selectedVersion && (
                     <button
+                      disabled={saving || originalContent === null}
                       onClick={() => handleRollback(selectedVersion.version)}
                       className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 rounded-lg transition-colors"
                     >

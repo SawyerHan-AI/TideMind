@@ -370,7 +370,16 @@ interface CachedGuidedRemovalAction {
  * IPC only ever sees redacted summaries plus an opaque hash.
  */
 export class AgentIntegrationService {
-  private knownCliProbeCursor = 0
+  private readonly probeCursors = { codex: 0, other: 0 }
+
+  private registeredProbeBatch<T>(group: keyof typeof this.probeCursors, candidates: T[]): T[] {
+    if (!candidates.length) return []
+    const start = this.probeCursors[group] % candidates.length
+    const batch = [...candidates.slice(start), ...candidates.slice(0, start)].slice(0, 2)
+    this.probeCursors[group] = (start + batch.length) % candidates.length
+    return batch
+  }
+
   private readonly plans = new Map<string, CachedPlanBundle>()
   private readonly circuitResetPlans = new Map<string, CachedCircuitResetPlan>()
   private readonly customPreflights = new Map<string, CachedCustomPreflight>()
@@ -459,10 +468,11 @@ export class AgentIntegrationService {
       }
     }).sort((left, right) => left.displayName.localeCompare(right.displayName))
     const byConnection = new Map<string, { identity: ReturnType<AgentIntegrationRepository['connectionIdentity']>; members: AgentIntegrationInstallationDto[] }>()
+    const currentIds = new Set(installations.map(item => item.id))
     for (const installation of installations) {
       // An entry point that reads a sibling's configuration belongs to that sibling's row.
       const identity = this.dependencies.repository.connectionIdentity(
-        installation.configurationOwnerId && installations.some(item => item.id === installation.configurationOwnerId)
+        installation.configurationOwnerId && currentIds.has(installation.configurationOwnerId)
           ? installation.configurationOwnerId : installation.id)
       const group = byConnection.get(identity.key) ?? { identity, members: [] }
       group.identity.valid &&= identity.valid
@@ -471,7 +481,11 @@ export class AgentIntegrationService {
     }
     const activeInstallationIds = new Set([...this.applyTasks.values()]
       .filter(task => task.state === 'running').flatMap(task => task.pendingInstallationIds))
-    for (const member of installations) if (this.automaticDomains.has(this.dependencies.repository.connectionIntent(member.id).domainKey)) activeInstallationIds.add(member.id)
+    if (this.automaticDomains.size) {
+      for (const member of installations) {
+        if (this.automaticDomains.has(this.dependencies.repository.connectionIntent(member.id).domainKey)) activeInstallationIds.add(member.id)
+      }
+    }
     const connections = [...byConnection.values()].map(({ identity, members }) => {
       const sorted = [...members].sort(compareInstallations)
       const evidence = identity.shared && identity.valid
@@ -485,7 +499,9 @@ export class AgentIntegrationService {
         connectionIntent: this.dependencies.repository.connectionIntent((sorted.find(member => !member.configurationOwnerId) ?? sorted[0]).id), activeInstallationIds })
     }).sort((left, right) => left.displayName.localeCompare(right.displayName) || left.id.localeCompare(right.id))
     const issueEpisodes = this.dependencies.repository.syncConnectionIssues(connections.flatMap(connection => {
-      const actions = installations.filter(member => connection.actionInstallationIds.includes(member.id))
+      if (!connection.actionInstallationIds.length) return []
+      const actionIds = new Set(connection.actionInstallationIds)
+      const actions = byConnection.get(connection.id)!.members.filter(member => actionIds.has(member.id))
       if (!actions.length) return []
       const reason = connection.attentionReason ?? actions[0].statusReason
       return [{ connectionId: connection.id, installationId: actions[0].id, reason,
@@ -1879,11 +1895,7 @@ export class AgentIntegrationService {
 
   async resumeConnection(connectionId: string): Promise<AgentIntegrationSnapshotDto> {
     this.dependencies.repository.resumeConnection(connectionId, this.now().toISOString())
-    if (this.scanInFlight) this.rescanRequested = true
-    try { await this.dependencies.afterResume?.() } catch (error) {
-      this.dependencies.repository.recordEvent({ kind: 'post_resume_scan_failed', severity: 'error',
-        payload: { connectionId, message: safeErrorMessage(error) }, createdAt: this.now().toISOString() })
-    }
+    await this.scanAfterResume({ connectionId })
     return this.snapshot()
   }
 
@@ -1901,19 +1913,26 @@ export class AgentIntegrationService {
     this.dependencies.repository.setMemberUserIntent(installationId, 'managed', this.now().toISOString())
     // Resuming undoes a disconnect that could only stop the bridge (manual host removal pending).
     this.dependencies.repository.restoreBridgeAfterPendingManualRemoval(installationId, this.now().toISOString())
+    await this.scanAfterResume({ installationId })
+    return this.toInstallationDto(this.requireInstallation(installationId))
+  }
+
+  private async scanAfterResume(target: { connectionId: string } | { installationId: string }): Promise<void> {
+    // afterResume may join a scan that already passed this member.
+    if (this.scanInFlight && this.automaticRescansEnabled) this.rescanRequested = true
     try {
       await this.dependencies.afterResume?.()
     } catch (error) {
       this.dependencies.repository.recordEvent({
-        installationId,
         kind: 'post_resume_scan_failed',
         severity: 'error',
-        dedupeKey: `post_resume_scan_failed:${installationId}`,
-        payload: { message: safeErrorMessage(error) },
+        ...('installationId' in target
+          ? { installationId: target.installationId, dedupeKey: `post_resume_scan_failed:${target.installationId}` }
+          : {}),
+        payload: { ...('connectionId' in target ? target : {}), message: safeErrorMessage(error) },
         createdAt: this.now().toISOString(),
       })
     }
-    return this.toInstallationDto(this.requireInstallation(installationId))
   }
 
   detail(installationId: string, includeTechnicalDetails = false): AgentIntegrationDetailDto {
@@ -2315,13 +2334,11 @@ export class AgentIntegrationService {
       || !registeredCli.some(row => found.identity.installKey === row.install_key && found.executablePath !== row.executable_path))
     const missingCli = registeredCli.filter(row => !installations.some(found =>
       found.identity.installKey === row.install_key && found.executablePath === row.executable_path))
-    const uncertainCodex = new Set<string>()
+    const uncertainCli = new Set<string>()
     const rejectedCodex = new Set<string>()
     if (missingCli.length && scanner.probeRegisteredCodexCli) {
       const paths = [...new Set(missingCli.map(row => row.executable_path!))]
-      const start = this.knownCliProbeCursor % paths.length
-      const batch = [...paths.slice(start),...paths.slice(0,start)].slice(0,2)
-      this.knownCliProbeCursor = (start + batch.length) % paths.length
+      const batch = this.registeredProbeBatch('codex', paths)
       const reports = await Promise.allSettled(batch.map(executable => scanner.probeRegisteredCodexCli!(executable)))
       for (const row of missingCli) {
         const executable = row.executable_path!
@@ -2343,24 +2360,30 @@ export class AgentIntegrationService {
         } else if (found) installations.push(found)
         else if (!exact || !await scanner.confirmedMissingCodexLauncher?.(
           executable, parseStoredMetadata(row.metadata_json).codexLauncherParentIdentity,
-        )) uncertainCodex.add(row.id)
+        )) uncertainCli.add(row.id)
       }
     }
+    const deferredCli = new Set<string>()
     if (scanner.probeRegisteredCli) {
-      // A GUI PATH can miss a CLI that is still installed. Ask the exact
-      // registered path before the row is counted as absent; bounded per scan.
+      // GUI PATH can omit registered CLIs. An unexamined path is not a new
+      // observation: keep the prior evidence until this row's turn.
       const missed = before.filter(row => row.host_variant !== 'codex-cli' && !row.app_path && row.executable_path
+        && row.family !== 'custom-local-agent' && row.host_variant !== 'claude-cowork-local'
         && (row.desired_state === 'managed' || row.desired_state === 'disabled') && !row.tombstoned_at
-        // Once two scans in a row confirmed the miss the row is shown as uninstalled; stop probing it every scan.
-        && row.health_state === 'discovered'
-        && !installations.some(found => found.identity.installKey === row.install_key)).slice(0, 2)
-      for (const row of missed) {
-        try {
-          const exact = await scanner.probeRegisteredCli(row.host_variant as CatalogId, row.executable_path!)
-          const found = exact.installations.find(candidate => candidate.catalogId === row.host_variant
-            && candidate.identity.installKey === row.install_key && candidate.executablePath === row.executable_path)
-          if (found) installations.push(found)
-        } catch { /* an unreadable path stays a normal miss */ }
+        && !installations.some(found => found.identity.installKey === row.install_key))
+      const batch = this.registeredProbeBatch('other', missed)
+      for (const row of missed) if (!batch.includes(row)) deferredCli.add(row.id)
+      const reports = await Promise.allSettled(batch.map(async row =>
+        scanner.probeRegisteredCli!(row.host_variant as CatalogId, row.executable_path!)))
+      for (const [index, row] of batch.entries()) {
+        const result = reports[index]
+        const exact = result.status === 'fulfilled' ? result.value : null
+        const found = exact?.installations.find(candidate => candidate.catalogId === row.host_variant
+          && candidate.identity.installKey === row.install_key && candidate.executablePath === row.executable_path
+          && candidate.identity.runtimeRealm === row.runtime_realm && candidate.configRoot === row.config_root
+          && candidate.identity.osUserIdentity === row.os_user_identity)
+        if (found) installations.push(found)
+        else if (!exact || exact.unresolved.length || exact.installations.length) uncertainCli.add(row.id)
       }
     }
     const detectedAt = this.now().toISOString()
@@ -2488,10 +2511,10 @@ export class AgentIntegrationService {
         seenInstallationIds.add(existing.id)
         continue
       }
-      const uncertainty = uncertainCodex.has(existing.id) ? ['probe_inaccessible'] : uncertaintyByCatalog.get(existing.host_variant as CatalogId)
+      const uncertainty = uncertainCli.has(existing.id) ? ['probe_inaccessible'] : uncertaintyByCatalog.get(existing.host_variant as CatalogId)
       if (uncertainty) {
         this.dependencies.repository.markInstallationProbeUncertain(existing.id, detectedAt, uncertainty, observation)
-      } else {
+      } else if (!deferredCli.has(existing.id)) {
         this.dependencies.repository.markInstallationNotDetected(existing.id, detectedAt, observation)
       }
     }
@@ -3446,7 +3469,7 @@ export class AgentIntegrationService {
       memoryComponent.configurationCheck={kind:'semantic',observedAt:semantic.observedAt}
       memoryComponent.evidenceScope='configuration_domain'
     }
-    const actionRun = this.dependencies.repository.getLatestRunUserActions(row.id)
+    const actionRun = row.desired_state === 'managed' ? this.dependencies.repository.getLatestRunUserActions(row.id) : undefined
     if (row.desired_state === 'managed' && actionRun?.state === 'applied_unverified' && ['connect','repair'].includes(actionRun.operation_type)) {
       for (const action of requiredUserActionsFromPreparedPlanJson(actionRun.prepared_plan_json, this.homeDir)) {
         const component = components.find(item => item.key === action.componentKey)
@@ -3505,11 +3528,7 @@ export class AgentIntegrationService {
       accessLevel: status.accessLevel,
       accessIsHistorical: historicalRecord || status.accessIsHistorical,
       components,
-      unreadEventCount: this.dependencies.repository.listInstallationEvents(row.id, {
-        state: 'unread',
-        includeConnectionIssues: false,
-        limit: 1_000,
-      }).length,
+      unreadEventCount: this.dependencies.repository.unreadInstallationEventCount(row.id),
       lastDetectedAt: row.last_detected_at,
       lastVerifiedAt: row.last_verified_at,
       lastRepairedAt: row.last_repaired_at,

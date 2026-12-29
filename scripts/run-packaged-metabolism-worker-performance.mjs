@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 import { materializeMetabolismPerformanceRunner } from './materialize-metabolism-performance-runner.mjs'
 import { assertPerformanceReleaseAccepted } from './metabolism-performance-release-exception.mjs'
@@ -14,7 +15,7 @@ import {
   externalCpuUtilizationBetween,
 } from './cpu-utilization-sampler.mjs'
 
-const repoRoot = path.resolve(new URL('..', import.meta.url).pathname)
+const repoRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
 const clientDir = path.join(repoRoot, 'client')
 const runner = path.join(repoRoot, 'scripts', 'run-metabolism-worker-electron-performance.mjs')
 const builder = path.join(clientDir, 'node_modules', '.bin', 'electron-builder')

@@ -10,7 +10,7 @@ import { createLogger } from '../../utils/logger.js';
 import { getPageBlocks, getFullRelationProperty } from './api-client.js';
 import { renderBlocks } from './block-renderer.js';
 import { extractMetadata, renderPropertiesHeader, extractTitle } from './property-extractor.js';
-import type { PreprocessedPage, PageMetadata } from './types.js';
+import type { PreprocessedPage } from './types.js';
 import { createHash } from 'crypto';
 
 const log = createLogger('notion:preprocess');
@@ -18,6 +18,7 @@ const log = createLogger('notion:preprocess');
 /** 预处理结果，包含 content hash（避免双重 block 获取） */
 export interface PreprocessResult {
   page: PreprocessedPage | null;
+  readError?: Error;
   contentHash: string;
 }
 
@@ -29,32 +30,30 @@ export interface PreprocessResult {
 export async function preprocessNotionPage(
   token: string,
   page: PageObjectResponse,
+  options?: { signal?: AbortSignal },
 ): Promise<PreprocessResult> {
   const title = extractTitle(page);
-
-  // 1. 提取属性
-  const metadata = extractMetadata(page);
-
-  // 2. 处理 relation 分页（>25 条截断）
-  await resolveRelationPagination(token, page, metadata);
-
-  // 3. 获取 blocks（只获取一次）
+  // 先补齐 relation，再由同一份属性计算引用和 hash，避免尾部变化无法触发更新。
+  let properties: PageObjectResponse['properties'];
   let blocks: BlockObjectResponse[];
   try {
-    blocks = await getPageBlocks(token, page.id);
+    properties = await resolveRelationPagination(token, page, options);
+    blocks = await getPageBlocks(token, page.id, options);
   } catch (e) {
-    log.error(`获取页面 blocks 失败 (${page.id}): ${(e as Error).message}`);
-    // block 获取失败时无法计算稳定 hash，返回基于属性的 hash + null page
+    if (options?.signal?.aborted) throw e;
+    log.error(`获取页面内容失败 (${page.id}): ${(e as Error).message}`);
+    // 任一分页失败都不能提交截断快照，让队列重试本页。
     const propsHash = createHash('sha256')
       .update(JSON.stringify(page.properties) + '__BLOCKS_FAILED__')
       .digest('hex').slice(0, 16);
-    return { page: null, contentHash: propsHash };
+    return { page: null, contentHash: propsHash, readError: e instanceof Error ? e : new Error(String(e)) };
   }
 
   // 4. 计算 content hash（properties + icon + blocks，共享同一次 block 获取）
   // 修复 F9(2026-05-21): icon (emoji) 必须纳入 hash,否则用户只改 emoji icon
   // 时 hash 不变,sync 误认为页面无变化,UI 上的 icon 永远是旧的。
-  const propsJson = JSON.stringify(page.properties);
+  const metadata = extractMetadata({ ...page, properties });
+  const propsJson = JSON.stringify(properties);
   const blocksJson = JSON.stringify(blocks.map(b => ({ id: b.id, type: b.type, last_edited_time: b.last_edited_time })));
   const iconJson = JSON.stringify(page.icon ?? null);
   const contentHash = createHash('sha256')
@@ -77,12 +76,8 @@ export async function preprocessNotionPage(
   const propsHeader = renderPropertiesHeader(metadata.properties);
   const cleanContent = propsHeader + renderResult.text;
 
-  // 空内容检查
-  if (cleanContent.trim().length === 0 && Object.keys(metadata.properties).length === 0) {
-    log.debug(`跳过空页面: ${title} (${page.id})`);
-    return { page: null, contentHash };
-  }
-
+  // An empty snapshot can represent a user clearing a previously synced page.
+  // Only the queue knows whether the page has an existing version to retire.
   return { page: { title, cleanContent, metadata }, contentHash };
 }
 
@@ -94,21 +89,13 @@ export async function preprocessNotionPage(
 async function resolveRelationPagination(
   token: string,
   page: PageObjectResponse,
-  metadata: PageMetadata,
-): Promise<void> {
-  for (const [, prop] of Object.entries(page.properties)) {
-    if (prop.type !== 'relation') continue;
-    const relProp = prop as { type: 'relation'; id: string; relation: Array<{ id: string }>; has_more?: boolean };
-    if (!relProp.has_more) continue;
-
-    log.debug(`Relation 属性 ${relProp.id} 超过 25 条，分页获取`);
-    try {
-      const fullIds = await getFullRelationProperty(token, page.id, relProp.id);
-      const truncatedIds = new Set(relProp.relation.map(r => r.id));
-      metadata.pageRefs = metadata.pageRefs.filter(ref => !truncatedIds.has(ref));
-      metadata.pageRefs.push(...fullIds);
-    } catch (e) {
-      log.warn(`分页获取 relation 失败: ${(e as Error).message}`);
-    }
+  options?: { signal?: AbortSignal },
+): Promise<PageObjectResponse['properties']> {
+  const properties = { ...page.properties };
+  for (const [key, prop] of Object.entries(properties)) {
+    if (prop.type !== 'relation' || !('has_more' in prop && prop.has_more)) continue;
+    const ids = await getFullRelationProperty(token, page.id, prop.id, options);
+    properties[key] = { ...prop, relation: ids.map(id => ({ id })) };
   }
+  return properties;
 }

@@ -161,6 +161,29 @@ describe('canRunLearning2', () => {
 describe('checkMonitoringWindows', () => {
   const evolutionLogPath = () => path.join(strategiesDir, 'evolution-log.jsonl');
 
+  it('监控期间用户已修改同一个参数时，不用旧的回滚覆盖新值', () => {
+    writeStrategyFile('test-strategy', '| threshold | 0.7 | user edit |');
+    insertParamAdjustment(db, {
+      strategy_name: 'test-strategy', param_name: 'threshold', signal_type: 'link_survival',
+      old_value: 0.5, new_value: 0.55, pre_avg: 0.6,
+    });
+    for (let i = 0; i < 5; i++) insertParamFeedback(db, 'test-strategy', 'link_survival', -0.5, i + 2);
+    expect(checkMonitoringWindows(db, strategiesDir, evolutionLogPath()).rollbacks).toEqual([]);
+    expect(readStrategyFile('test-strategy')).toBe('| threshold | 0.7 | user edit |');
+    expect(db.prepare('SELECT * FROM strategy_versions').all()).toEqual([]);
+  });
+
+  it('回滚兼容旧记录舍入差异，准确恢复用户原先设置的小数位', () => {
+    writeStrategyFile('test-strategy', '| threshold | 0.3667 | test |');
+    insertParamAdjustment(db, {
+      strategy_name: 'test-strategy', param_name: 'threshold', signal_type: 'link_survival',
+      old_value: 0.333333, new_value: 0.3666663, pre_avg: 0.6,
+    });
+    for (let i = 0; i < 5; i++) insertParamFeedback(db, 'test-strategy', 'link_survival', -0.5, i + 2);
+    expect(checkMonitoringWindows(db, strategiesDir, evolutionLogPath()).rollbacks).toEqual(['test-strategy.threshold']);
+    expect(readStrategyFile('test-strategy')).toBe('| threshold | 0.333333 | test |');
+  });
+
   it('没有到期的调整时返回空', () => {
     const result = checkMonitoringWindows(db, strategiesDir, evolutionLogPath());
     expect(result.rollbacks).toHaveLength(0);
@@ -463,6 +486,87 @@ describe('runLearning2', () => {
     // 清理标记应存在
     const cleaned = db.prepare("SELECT * FROM metadata WHERE key = 'learning2_legacy_cleaned'").get();
     expect(cleaned).toBeTruthy();
+  });
+});
+
+describe('学习调参写回', () => {
+  function decliningFeedback(strategy = 'recall-rank', param = 'alpha', value = 0.3, signal = 'recall_hit') {
+    for (let i = 0; i < 5; i++) seedNode(db);
+    seedRecallOps(db, 2);
+    writeStrategyFile(strategy, `| ${param} | ${value} | test |`);
+    mockGetStrategy.mockImplementation((name: string) =>
+      name === strategy ? { params: { [param]: value } } : null);
+    for (let i = 0; i < 10; i++) {
+      insertParamFeedback(db, strategy, signal, 0.7, 28 - i);
+      insertParamFeedback(db, strategy, signal, 0.1, 10 - i);
+    }
+    mockCallLLM.mockResolvedValue('{"direction":"decrease"}');
+  }
+
+  it('无法识别调参方向时不默认降低参数', async () => {
+    decliningFeedback();
+    mockCallLLM.mockResolvedValue('{"reason":"unknown"}');
+    expect((await runLearning2(db)).adjustments).toEqual([]);
+    expect(readStrategyFile('recall-rank')).toContain('| alpha | 0.3 |');
+  });
+
+  it('前后半月按 UTC 实际时间划分，SQLite 格式也能落入后半月', async () => {
+    const midday = new Date().setUTCHours(12, 0, 0, 0);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(midday);
+    try {
+      decliningFeedback();
+      const late = new Date(midday - 15 * 86400000 + 3600000).toISOString().slice(0, 19).replace('T', ' ');
+      db.prepare('UPDATE param_feedback SET created=? WHERE signal_value < 0.2').run(late);
+      expect((await runLearning2(db)).adjustments).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('模型返回前用户已修改参数，保留用户设置', async () => {
+    decliningFeedback();
+    mockCallLLM.mockImplementation(async () => {
+      writeStrategyFile('recall-rank', '| alpha | 0.4 | user edit |');
+      return '{"direction":"decrease"}';
+    });
+    await runLearning2(db);
+    expect(readStrategyFile('recall-rank')).toBe('| alpha | 0.4 | user edit |');
+    expect(db.prepare('SELECT * FROM param_adjustments').all()).toEqual([]);
+  });
+
+  it.each([true, false])('按实际修改的文件记录版本，参数位于独立文件=%s', async (split) => {
+    decliningFeedback();
+    const params = path.join(strategiesDir, 'recall-rank.params.md');
+    fs.writeFileSync(params, split ? '| alpha | 0.3 | params |' : '| beta | 0.4 | params |');
+    await runLearning2(db);
+    const content = split ? fs.readFileSync(params, 'utf8') : readStrategyFile('recall-rank');
+    expect(content).toContain('| alpha | 0.27 |');
+    expect(db.prepare('SELECT strategy_name,content FROM strategy_versions').all()).toEqual([
+      { strategy_name: split ? 'recall-rank.params' : 'recall-rank', content },
+    ]);
+  });
+
+  it('记录写入失败不应单独改动策略文件', async () => {
+    decliningFeedback();
+    db.exec("CREATE TRIGGER fail_adjustment BEFORE INSERT ON param_adjustments BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+    expect((await runLearning2(db)).adjustments).toEqual([]);
+    expect(readStrategyFile('recall-rank')).toBe('| alpha | 0.3 | test |');
+    expect(db.prepare('SELECT * FROM strategy_versions').all()).toEqual([]);
+  });
+
+  it('批次上限调参后仍然可用于 SQLite LIMIT', async () => {
+    decliningFeedback('annotate', 'batch_size', 9, 'correction');
+    await runLearning2(db);
+    expect(readStrategyFile('annotate')).toContain('| batch_size | 8 |');
+    expect(db.prepare("SELECT new_value FROM param_adjustments WHERE strategy_name='annotate'").get()).toEqual({ new_value: 8 });
+  });
+
+  it('首次清理保留无关备份与非策略文件', async () => {
+    decliningFeedback();
+    const files = ['notes.backup-manual.json', 'custom.variant-blue.txt', 'plan.backup-draft.md'];
+    for (const file of files) fs.writeFileSync(path.join(strategiesDir, file), 'keep');
+    await runLearning2(db);
+    expect(fs.readdirSync(strategiesDir)).toEqual(expect.arrayContaining(files));
   });
 });
 

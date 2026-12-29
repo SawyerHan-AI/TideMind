@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-import { parse as parseToml } from 'smol-toml';
+import { parse as parseToml, stringify as stringifyToml, TomlError } from 'smol-toml';
 import Database from 'better-sqlite3';
 import type { AppConfig } from './types.js';
 import { isEmbeddingProviderType, isLLMProviderType } from './llm/provider-types.js';
@@ -170,10 +170,18 @@ export function getLoadedConfigSourcePath(): string | null {
   return cachedConfigSource;
 }
 
+/**
+ * 桌面、daemon 和 MCP 按同一入口加载配置。general.data_dir 是数据目录，
+ * 不代表配置也搬到了那里。显式 loadConfig(path) 的覆盖优先。
+ */
+export function getConfigSourcePath(): string {
+  return cachedConfigSource ?? path.join(DEFAULT_CONFIG.general.data_dir, 'config.toml');
+}
+
 /** Resolve only the configured control path before applying the child-only diagnostic route. */
 export function getRuntimeDiagnosticContext(configPath?: string): ValidatedDiagnosticContext | null {
   if (!isDiagnosticRequested()) return null;
-  const source = configPath ?? cachedConfigSource ?? path.join(DEFAULT_CONFIG.general.data_dir, 'config.toml');
+  const source = configPath ?? getConfigSourcePath();
   let raw: Record<string, unknown>;
   try { raw = fs.existsSync(source) ? parseToml(fs.readFileSync(source, 'utf8')) as Record<string, unknown> : {}; }
   catch { throw new Error('agent_diagnostic:control_configuration_unavailable'); }
@@ -194,7 +202,7 @@ function diagnosticConfiguration(context: ValidatedDiagnosticContext): AppConfig
   return isolated;
 }
 
-export function loadConfig(configPath?: string): AppConfig {
+export function loadConfig(configPath?: string, refresh = false): AppConfig {
   const workerRuntime = getMetabolismWorkerRuntimeContext();
   const diagnostic = getRuntimeDiagnosticContext(configPath);
   if (diagnostic) {
@@ -205,23 +213,29 @@ export function loadConfig(configPath?: string): AppConfig {
     if (configPath !== undefined) throw new Error('metabolism Worker禁止从文件重新加载配置');
     return workerRuntime.config;
   }
-  // configPath 显式传入,且与缓存源不同 → 强制重读
+  // 显式切换来源时禁止沿用旧配置。同一入口的刷新要等校验通过再替换缓存。
   if (configPath !== undefined && cachedConfig && cachedConfigSource !== configPath) {
     cachedConfig = null;
     cachedConfigSource = null;
-  } else if (cachedConfig) {
+  } else if (cachedConfig && !refresh) {
     return cachedConfig;
   }
 
   let userConfig: Record<string, unknown> = {};
-  const requestedSource = configPath ?? path.join(DEFAULT_CONFIG.general.data_dir, 'config.toml');
-  const configFile = requestedSource;
+  const configFile = configPath ?? getConfigSourcePath();
 
   if (fs.existsSync(configFile)) {
     const raw = fs.readFileSync(configFile, 'utf-8');
     userConfig = parseToml(raw) as Record<string, unknown>;
   }
 
+  const merged = resolveConfig(userConfig);
+  cachedConfig = merged;
+  cachedConfigSource = configFile;
+  return merged;
+}
+
+function resolveConfig(userConfig: Record<string, unknown>): AppConfig {
   const merged = deepMerge(DEFAULT_CONFIG as unknown as Record<string, unknown>, userConfig) as unknown as AppConfig;
 
   // 校验关键配置
@@ -234,12 +248,49 @@ export function loadConfig(configPath?: string): AppConfig {
 
   // 环境变量覆盖
   if (process.env.ANTHROPIC_API_KEY && !merged.anthropic.api_key) {
-    merged.anthropic.api_key = process.env.ANTHROPIC_API_KEY;
+    // 未覆盖的 section 可能仍与默认值和上次缓存共享引用。
+    merged.anthropic = { ...merged.anthropic, api_key: process.env.ANTHROPIC_API_KEY };
   }
 
-  cachedConfig = merged;
-  cachedConfigSource = requestedSource;
   return merged;
+}
+
+export class ConfigParseError extends Error {}
+
+/**
+ * 基于当前磁盘内容同步合并，避免跨 await 覆盖其它设置。只持久化用户配置，
+ * 不把默认值、环境变量或展开后的路径写回。提交成功才更新当前缓存。
+ */
+export function persistConfigPatch(patch: Record<string, unknown>, entry = getConfigSourcePath()): void {
+  if (getMetabolismWorkerRuntimeContext() || getRuntimeDiagnosticContext(entry)) {
+    throw new Error('This runtime cannot change configuration');
+  }
+  // lstat 能区分新文件和断开的软链接；后者必须拒写，不能用 rename 换掉入口。
+  const exists = fs.lstatSync(entry, { throwIfNoEntry: false });
+  const target = exists ? fs.realpathSync(entry) : entry;
+  let current: Record<string, unknown> = {};
+  if (exists) {
+    try {
+      current = parseToml(fs.readFileSync(target, 'utf8'));
+    } catch (error) {
+      // TomlError 附带上下文，可能含有凭据。只上报位置。
+      if (error instanceof TomlError) throw new ConfigParseError('Invalid config.toml at ' + error.line + ':' + error.column);
+      throw error;
+    }
+  }
+  const text = stringifyToml(deepMerge(current, patch));
+  const next = resolveConfig(parseToml(text));
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    fs.renameSync(tmp, target);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* best effort */ }
+    throw error;
+  }
+  cachedConfig = next;
+  cachedConfigSource = entry;
 }
 
 export function getConfig(refreshBackgroundRole = false): AppConfig {
@@ -247,7 +298,7 @@ export function getConfig(refreshBackgroundRole = false): AppConfig {
   // A long-lived MCP process has its own config cache. Read only this local role
   // when scheduling; do not reload credentials or mutate a Worker's frozen config.
   if (!refreshBackgroundRole || getMetabolismWorkerRuntimeContext() || getRuntimeDiagnosticContext()) return config;
-  const source = cachedConfigSource ?? path.join(DEFAULT_CONFIG.general.data_dir, 'config.toml');
+  const source = getConfigSourcePath();
   const document = fs.existsSync(source) ? parseToml(fs.readFileSync(source,'utf8')) as Record<string, unknown> : {};
   if (document.metabolism !== undefined && (document.metabolism === null || typeof document.metabolism !== 'object' || Array.isArray(document.metabolism))) throw new Error('config.metabolism must be an object');
   const metabolism = document.metabolism as Record<string, unknown> | undefined;
@@ -340,7 +391,7 @@ export function ensureDataDirs(): void {
     path.join(dataDir, 'exports'),
   ];
   for (const dir of dirs) {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 
   // 首次运行：复制默认策略和 Skill 文件

@@ -84,7 +84,7 @@ export function getNoteState(
   noteUuid: string,
   sourceId?: string,
 ): NoteSyncState | null {
-  const row = sourceId
+  const row = typeof sourceId === 'string'
     ? db.prepare('SELECT * FROM apple_notes_sync WHERE note_uuid = ? AND source_id = ?').get(noteUuid, sourceId) as Record<string, unknown> | undefined
     : db.prepare('SELECT * FROM apple_notes_sync WHERE note_uuid = ?').get(noteUuid) as Record<string, unknown> | undefined;
 
@@ -107,7 +107,7 @@ export function getAllNoteStates(
   db: Database.Database,
   sourceId?: string,
 ): Map<string, NoteSyncState> {
-  const rows = sourceId
+  const rows = typeof sourceId === 'string'
     ? db.prepare('SELECT * FROM apple_notes_sync WHERE source_id = ?').all(sourceId) as Array<Record<string, unknown>>
     : db.prepare('SELECT * FROM apple_notes_sync').all() as Array<Record<string, unknown>>;
 
@@ -176,6 +176,13 @@ export function removeStaleNotes(
   currentUuids: Set<string>,
   sourceId?: string,
 ): { removed: number; orphanNodeIds: string[] } {
+  // 普通编辑也会触发删除检测。先用复合主键检查 UUID，避免每轮在写锁下
+  // 加载全部同步记录并逐条反序列化 node_ids。
+  if (sourceId !== undefined) {
+    const known = db.prepare('SELECT note_uuid FROM apple_notes_sync WHERE source_id = ?').pluck().all(sourceId) as string[];
+    if (known.every(uuid => currentUuids.has(uuid))) return { removed: 0, orphanNodeIds: [] };
+  }
+
   const allStates = getAllNoteStates(db, sourceId);
   let removed = 0;
   const orphanNodeIds: string[] = [];
@@ -228,26 +235,14 @@ export function resetFullScanState(db: Database.Database, sourceId?: string): vo
 // --- 变更检测 ---
 
 /**
- * 检查笔记是否需要重新处理。
- *
- * 两步检测：
- * 1. 比较 modification_date（来自 Apple Notes 数据库）
- * 2. modification_date 不同时计算文本 hash 确认
+ * 修改时间用于筛选增量候选。已经取到正文时以内容判断，覆盖保留原时间的恢复和时间漂移。
  */
 export function isNoteChanged(
-  modificationDate: number,
+  _modificationDate: number,
   contentHash: string,
   syncState: NoteSyncState | null,
 ): boolean {
-  if (!syncState) return true; // 新笔记
-
-  // Step 1: modification_date 比较
-  if (modificationDate === syncState.modification_date) {
-    return false;
-  }
-
-  // Step 2: hash 比较（处理 modification_date 漂移但内容未变的情况）
-  return contentHash !== syncState.content_hash;
+  return !syncState || contentHash !== syncState.content_hash;
 }
 
 /**

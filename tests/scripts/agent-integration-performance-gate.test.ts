@@ -268,6 +268,31 @@ describe('Agent Integration deterministic performance gate', { timeout: 30_000 }
     }
   })
 
+  it('keeps manifest ordering stable across operator and CI locales', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind-gate-locale-'))
+    temporaryRepos.push(root)
+    fs.mkdirSync(path.join(root, 'src'))
+    for (const name of ['InternalStrategy.tsx', 'internal-strategy.ts']) {
+      fs.writeFileSync(path.join(root, 'src', name), name)
+    }
+    const capture = (locale: string) => {
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        import cp from 'node:child_process'
+        import { syncBuiltinESMExports } from 'node:module'
+        cp.spawnSync = (_, [op]) => ({ status: 0, stdout: op === 'rev-parse' ? 'a'.repeat(40) : '' })
+        syncBuiltinESMExports()
+        const { captureAgentIntegrationGateProvenance } = await import('./scripts/agent-integration-gate-provenance.mjs')
+        const gate = captureAgentIntegrationGateProvenance({
+          repoRoot: process.argv[1], sourceRoots: ['src'], buildRoots: ['src'],
+        })
+        process.stdout.write(JSON.stringify(gate))
+      `, root], { cwd: repoRoot, encoding: 'utf8', env: { ...process.env, LANG: locale, LC_ALL: locale } })
+      expect(result.status, result.stderr).toBe(0)
+      return JSON.parse(result.stdout)
+    }
+    expect(capture('tr_TR.UTF-8')).toEqual(capture('en_US.UTF-8'))
+  })
+
   it('fails closed when a retained gate receipt is not bound to the current source and build', async () => {
     const { validateAgentIntegrationGateProvenance } = await import(
       '../../scripts/agent-integration-gate-provenance.mjs'

@@ -1,8 +1,13 @@
 import { getVectorReadiness } from './vector-readiness.js';
-import { activeVectorRuntime, ELIGIBLE_VECTOR_SEGMENTS_SQL, validUnitVector, vectorQueryCurrent, vectorSpaceCurrent } from './vector-query.js';
+import { nodeFilterSql } from './node-filter.js';
+import type { SearchFilter } from './repository.js';
+import {
+  activeVectorRuntime, ELIGIBLE_VECTOR_SCAN_SQL, ELIGIBLE_VECTOR_SEGMENTS_SQL,
+  validUnitVector, vectorQueryCurrent, vectorSpaceCurrent,
+} from './vector-query.js';
 import { stampVector, type VectorSpaceStamp } from '../embedding/vector-space.js';
 import { getConfig } from '../config.js';
-import { readVectorRuntime } from './vector-cache-store.js';
+import { readVectorRuntime, vectorSnapshotRevision } from './vector-cache-store.js';
 import { generateNodeVectorBundle, type NodeVectorGenerationOptions } from '../embedding/generate-node.js';
 import type Database from 'better-sqlite3';
 import { nodeEmbeddingInput, nodeEmbeddingInputHash, segmentForEmbedding } from '../embedding/input-contract.js';
@@ -32,8 +37,13 @@ export async function insertSegmentVectors(
   _content: string,
   options: NodeVectorGenerationOptions = {},
 ): Promise<number> {
+  if (!db.open || options.signal?.aborted) return 0;
   if (readVectorRuntime(db)) return generateNodeVectorBundle(db,nodeId,getConfig(),options);
-  if (db.prepare("SELECT 1 FROM metadata WHERE key IN ('vector.legacy_archive_version','vector.runtime_error') LIMIT 1").get()) return 0;
+  // A request started before initialization must never overwrite the new
+  // generation's verified projection when the provider eventually returns.
+  const legacyCurrent = () => db.open && !options.signal?.aborted && !options.expectedEpoch
+    && !db.prepare("SELECT 1 FROM metadata WHERE key IN ('vector.legacy_archive_version','vector.runtime_error','vector.runtime.v1') LIMIT 1").get();
+  if (!legacyCurrent()) return 0;
   const readSnapshot = () => db.prepare('SELECT content, title, archived, is_superseded FROM nodes WHERE id = ?')
     .get(nodeId) as { content: string; title: string | null; archived: number; is_superseded: number } | undefined;
   const before = readSnapshot();
@@ -41,55 +51,44 @@ export async function insertSegmentVectors(
   const snapshot = JSON.stringify(before);
   const input = nodeEmbeddingInput(before.content,before.title);
   const segments = segmentForEmbedding(input);
-  if (!segments.length) {
-    db.transaction(() => {
-      deleteVector(db,nodeId);
+  const inputHash = nodeEmbeddingInputHash(before.content, before.title);
+  const previousInput = db.prepare('SELECT value FROM metadata WHERE key=?').pluck().get(`vector.input:${nodeId}`);
+  if (!segments.length || (previousInput !== undefined && previousInput !== inputHash)) {
+    const cleared = db.transaction(() => {
+      if (!legacyCurrent() || JSON.stringify(readSnapshot()) !== snapshot) return false;
+      deleteVector(db, nodeId);
       db.prepare('DELETE FROM metadata WHERE key=?').run(`vector.input:${nodeId}`);
+      return true;
     })();
-    return 0;
-  }
-
-  const previousInput = db.prepare('SELECT value FROM metadata WHERE key=?').get(`vector.input:${nodeId}`) as { value:string } | undefined;
-  if (previousInput && previousInput.value !== nodeEmbeddingInputHash(before.content,before.title)) {
-    db.transaction(() => {
-      deleteVector(db,nodeId);
-      db.prepare('DELETE FROM metadata WHERE key=?').run(`vector.input:${nodeId}`);
-    })();
+    if (!cleared || !segments.length) return 0;
   }
 
   // 先异步收集所有 embedding（不能在 better-sqlite3 同步事务内 await）
   const embeddings: Array<{ index: number; embedding: Float32Array }> = [];
   for (let i = 0; i < segments.length; i++) {
     const embedding = await getEmbedding(segments[i]);
+    if (!legacyCurrent()) return 0;
     if (!embedding) {
       log.warn(`Embedding failed for segment ${i} of node ${nodeId}`);
-      continue;
+      return 0;
     }
     embeddings.push({ index: i, embedding });
   }
 
-  // 全部 embedding 都失败时,不能走 transaction 的 deleteVector——否则把旧的
-  // 有效向量也抹掉,搜索直接丢失该节点。此时保留旧 vector,让下次重试有机会
-  // 覆盖。调用方看到 0 即 "embedding 不可用,未改动"。
-  if (embeddings.length !== segments.length) {
-    log.warn(`node=${nodeId} 所有 segment embedding 均失败,保留旧 vector`);
-    return 0;
-  }
-
   // 原子写入：删除旧数据 + 插入所有新 segments
   const inserted = db.transaction(() => {
-    if (JSON.stringify(readSnapshot()) !== snapshot) return 0;
+    if (!legacyCurrent() || JSON.stringify(readSnapshot()) !== snapshot) return 0;
     deleteVector(db, nodeId);
     for (const { index, embedding } of embeddings) {
       const segmentId = `${nodeId}#${index}`;
       db.prepare(
         'INSERT OR REPLACE INTO nodes_vec (id, embedding) VALUES (?, ?)',
-      ).run(segmentId, Buffer.from(embedding.buffer));
+      ).run(segmentId, Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength));
       db.prepare(
         'INSERT OR REPLACE INTO node_segments (segment_id, node_id, segment_index) VALUES (?, ?, ?)',
       ).run(segmentId, nodeId, index);
     }
-    db.prepare('INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)').run(`vector.input:${nodeId}`,nodeEmbeddingInputHash(before.content,before.title));
+    db.prepare('INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)').run(`vector.input:${nodeId}`,inputHash);
     return embeddings.length;
   })();
 
@@ -146,6 +145,42 @@ export function getVectorForNode(db: Database.Database, nodeId: string, expected
 
 // ---- 搜索 ----
 
+interface EligibleSegments {
+  revision: string;
+  scope: string;
+  // null only if EVERY physical row passed the existing visibility and input checks.
+  allowed: string | null;
+}
+const eligibleCache = new WeakMap<Database.Database, EligibleSegments>();
+
+/** Build the exact eligibility set before KNN. Never truncate and then filter. */
+function eligibleSegments(db: Database.Database, sql: string, params: unknown[]): string | null {
+  const revision = vectorSnapshotRevision(db);
+  const scope = JSON.stringify([sql, params]);
+  const previous = eligibleCache.get(db);
+  if (previous?.scope === scope && previous.revision === revision) return previous.allowed;
+
+  // Count the ordinary mapping table first to avoid an extra vec0 count when
+  // every mapping qualifies. Equal counts can hide a missing projection and
+  // a stray row, so omitting the filter always requires an exact set check.
+  // Ordering a partial list once speeds up each subsequent IN lookup.
+  const allowed = db.prepare(`
+    WITH eligible AS MATERIALIZED (${sql})
+    SELECT CASE
+      WHEN n=0 THEN '[]'
+      WHEN (n < (SELECT count(*) FROM node_segments) AND n < (SELECT count(*) FROM nodes_vec))
+        OR EXISTS (SELECT id FROM nodes_vec EXCEPT SELECT segment_id FROM eligible)
+        THEN (SELECT json_group_array(segment_id) FROM (SELECT segment_id FROM eligible ORDER BY segment_id))
+    END FROM (SELECT count(*) AS n FROM eligible)
+  `).pluck().get(...params) as string | null;
+  if (!allowed || allowed.length <= 4 * 1024 * 1024) {
+    eligibleCache.set(db, { revision, scope, allowed });
+  } else {
+    eligibleCache.delete(db);
+  }
+  return allowed;
+}
+
 /**
  * KNN 向量搜索（自动按 node_id 去重）
  *
@@ -156,39 +191,68 @@ export function searchVectors(
   db: Database.Database,
   queryEmbedding: Float32Array,
   limit: number = 20,
+  filterBy: SearchFilter = {},
 ): VectorSearchResult[] {
+  if (!Number.isSafeInteger(limit) || limit <= 0) return [];
   try {
-    const runtime=activeVectorRuntime(db);
-    if(!runtime||!vectorQueryCurrent(db,queryEmbedding)||!validUnitVector(queryEmbedding,runtime.selection.profile.dimensions))return [];
-    // 搜更多 segments 以确保去重后有足够节点
-    const rawResults = db.prepare(`
-      SELECT id, distance
-      FROM nodes_vec
-      WHERE embedding MATCH ? AND id IN (${ELIGIBLE_VECTOR_SEGMENTS_SQL})
-      ORDER BY distance
-      LIMIT ?
-    `).all(Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength), runtime.selection.id, Math.min(limit * 3,4096)) as Array<{ id: string; distance: number }>;
-
-    if(!vectorQueryCurrent(db,queryEmbedding))return [];
-    // 按 node_id 去重，保留最佳 distance
-    const bestByNode = new Map<string, number>();
-
-    for (const r of rawResults) {
-      const nodeId = resolveSegmentToNode(db, r.id);
-      if (!nodeId) continue;
-      if (!isNodeVisibleToVectorSearch(db, nodeId)) continue;
-
-      const existing = bestByNode.get(nodeId);
-      if (existing === undefined || r.distance < existing) {
-        bestByNode.set(nodeId, r.distance);
+    const nested = db.inTransaction;
+    const result = db.transaction(() => {
+      const runtime = activeVectorRuntime(db);
+      if (!runtime || !vectorQueryCurrent(db, queryEmbedding)
+        || !validUnitVector(queryEmbedding, runtime.selection.profile.dimensions)) return [];
+      const bytes = Buffer.from(queryEmbedding.buffer, queryEmbedding.byteOffset, queryEmbedding.byteLength);
+      // Caller-owned transactions can roll back after a search. Use the original
+      // live filter for them and never read or update the snapshot cache.
+      const { conditions, params } = nodeFilterSql(db, filterBy, 'n');
+      // Most searches read all active notes (optionally excluding meta). The
+      // heat index visits their text and proofs in heat order, scattering reads.
+      // Keep the planner's index choices for narrower searches and point reads.
+      const broad = conditions.length === 0 || (conditions.length === 1 && filterBy.is_meta === false);
+      const source = broad ? ELIGIBLE_VECTOR_SCAN_SQL : ELIGIBLE_VECTOR_SEGMENTS_SQL;
+      const eligible = source + conditions.map(condition => ' AND ' + condition).join('');
+      const bindings = [runtime.selection.id, ...params];
+      const allowed = nested ? undefined : eligibleSegments(db, eligible, bindings);
+      if (allowed === '[]') return [];
+      const filter = allowed === null ? '' : allowed === undefined
+        ? `AND v.id IN (${eligible})`
+        : 'AND v.id IN (SELECT value FROM json_each(?))';
+      const args = allowed === null ? [] : allowed === undefined ? bindings : [allowed];
+      const nearest = db.prepare(`
+        SELECT id, distance FROM nodes_vec v
+        WHERE embedding MATCH ? ${filter}
+        ORDER BY distance LIMIT ?
+      `);
+      const bestByNode = new Map<string, number>();
+      // Widen only when long notes have occupied every slot. Keep the first
+      // prefix, including its tie order, within this same eligibility snapshot.
+      const maxK = 4096;
+      let k = Math.min(limit * 3, maxK);
+      for (;;) {
+        const rows = nearest.all(bytes, ...args, k) as VectorSearchResult[];
+        for (const row of rows) {
+          // Eligibility verified the exact node_id + '#' + integer mapping.
+          const id = row.id.slice(0, row.id.lastIndexOf('#'));
+          if (!bestByNode.has(id)) bestByNode.set(id, row.distance);
+          if (bestByNode.size === limit) break;
+        }
+        if (bestByNode.size === limit || rows.length < k) break;
+        if (k === maxK) {
+          // vec0 cannot request a larger K. Finish on the remaining eligible
+          // nodes only, with the same L2 metric as MATCH.
+          const rest = db.prepare(`
+            SELECT s.node_id AS id, MIN(vec_distance_L2(v.embedding, ?)) AS distance
+            FROM nodes_vec v JOIN node_segments s ON s.segment_id=v.id
+            WHERE s.node_id NOT IN (SELECT value FROM json_each(?)) ${filter}
+            GROUP BY s.node_id ORDER BY distance, s.node_id LIMIT ?
+          `).all(bytes, JSON.stringify([...bestByNode.keys()]), ...args, limit - bestByNode.size) as VectorSearchResult[];
+          for (const row of rest) bestByNode.set(row.id, row.distance);
+          break;
+        }
+        k = Math.min(k * 8, maxK);
       }
-    }
-
-    // 转换为结果数组，按 distance 排序
-    return [...bestByNode.entries()]
-      .map(([id, distance]) => ({ id, distance }))
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, limit);
+      return Array.from(bestByNode, ([id, distance]) => ({ id, distance }));
+    })();
+    return vectorQueryCurrent(db, queryEmbedding) ? result : [];
   } catch (err) {
     log.error('向量搜索失败:', (err as Error).message);
     return [];
@@ -201,21 +265,15 @@ export function searchVectors(
 export function hasVectors(db: Database.Database): boolean {
   try {
     const runtime=activeVectorRuntime(db);if(!runtime)return false;
-    return !!db.prepare(`SELECT 1 FROM nodes_vec WHERE id IN (${ELIGIBLE_VECTOR_SEGMENTS_SQL}) LIMIT 1`).get(runtime.selection.id);
+    return !!db.prepare(`
+      ${ELIGIBLE_VECTOR_SEGMENTS_SQL}
+      AND EXISTS (SELECT 1 FROM nodes_vec WHERE id=s.segment_id)
+      LIMIT 1
+    `).get(runtime.selection.id);
   }catch{return false;}
 }
 
 // ---- 辅助 ----
-
-/**
- * 从 segment_id 解析出 node_id
- */
-function resolveSegmentToNode(db: Database.Database, segmentId: string): string | null {
-  const row = db.prepare(
-    'SELECT node_id FROM node_segments WHERE segment_id = ?',
-  ).get(segmentId) as { node_id: string } | undefined;
-  return row?.node_id ?? null;
-}
 
 export function isNodeVisibleToVectorSearch(db: Database.Database, nodeId: string): boolean {
   const row = db.prepare(

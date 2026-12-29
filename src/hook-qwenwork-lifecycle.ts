@@ -2,8 +2,7 @@
 
 import { createHash } from 'node:crypto';
 import { fstatSync, readFileSync } from 'node:fs';
-import { loadConfig, ensureDataDirs } from './config.js';
-import { getDb, closeDb } from './db/connection.js';
+import { closeDb } from './db/connection.js';
 import { recordHookActivityEvidence } from './db/agent-host-activity.js';
 import { SqliteRepository } from './db/sqlite-repository.js';
 import {
@@ -16,7 +15,7 @@ import { prepare } from './tools/prepare.js';
 import { getTideMindVersion } from './utils/app-version.js';
 import { createLogger } from './utils/logger.js';
 import { migrateDataDirIfNeeded } from './utils/migrate-data-dir.js';
-import { hookBridgeRejection } from './hook-bridge-guard.js';
+import { getHookDb, hookBridgeRejection } from './hook-bridge-guard.js';
 
 const STDIN_TIMEOUT_MS = 2_000;
 const MAX_STDIN_BYTES = 4 * 1024 * 1024;
@@ -155,13 +154,11 @@ async function buildSessionStartContext(
     };
   }
   try {
-    loadConfig();
-    ensureDataDirs();
-    const result = await prepare(new SqliteRepository(getDb()), {
+    const result = await prepare(new SqliteRepository(getHookDb()), {
       tool: 'qwenwork',
       agent_id: agentId,
       detail_level: 'standard',
-    });
+    }, { scheduleMaintenance: false });
     return {
       context: assembleSessionContext({
         skillContent,
@@ -180,8 +177,6 @@ async function buildSessionStartContext(
       }),
       skillVerified,
     };
-  } finally {
-    try { closeDb(); } catch { /* best effort */ }
   }
 }
 
@@ -193,9 +188,7 @@ function signalFor(event: QwenWorkLifecycleHookEvent): 'session_start' | 'pre_co
 
 function recordActivity(args: QwenWorkHookArgs): void {
   try {
-    loadConfig();
-    ensureDataDirs();
-    const result = recordHookActivityEvidence(getDb(), {
+    const result = recordHookActivityEvidence(getHookDb(), {
       agentId: args.agentId,
       tool: 'qwenwork',
       signalName: signalFor(args.event),
@@ -207,8 +200,6 @@ function recordActivity(args: QwenWorkHookArgs): void {
     }
   } catch (error) {
     process.stderr.write(`[eb:hook-qwenwork-lifecycle] activity evidence unavailable — ${message(error)}\n`);
-  } finally {
-    try { closeDb(); } catch { /* best effort */ }
   }
 }
 
@@ -277,7 +268,7 @@ async function main(): Promise<void> {
   }
 
   if (args.event === 'SessionStart') {
-    if (hookBridgeRejection({ scope: 'hook-qwenwork-lifecycle', agentId: args.agentId, activityGenerationToken: args.activityGenerationToken })) {
+    if (hookBridgeRejection({ scope: 'hook-qwenwork-lifecycle', agentId: args.agentId, activityGenerationToken: args.activityGenerationToken, keepDatabaseOpen: true })) {
       await writeStdout(formatQwenWorkLifecycleHookOutput(args.event))
       return
     }
@@ -306,6 +297,8 @@ main().catch(async (error: unknown) => {
   if (!(error instanceof StdoutDeliveryError)) {
     try { await writeStdout('{}\n'); } catch { /* stdout remains unavailable */ }
   }
+}).finally(() => {
+  try { closeDb(); } catch { /* best effort */ }
 });
 
 function message(error: unknown): string {

@@ -1,4 +1,4 @@
-import { ensureSchema } from '@server/db/schema.js'
+import { ensureCloudUplinkSchema, ensureNotionSyncSchema, ensureReadIndexes, ensureSchema } from '@server/db/schema.js'
 import { openCompatibleDatabase } from '@server/db/schema-compatibility.js'
 import Database from 'better-sqlite3'
 import path from 'node:path'
@@ -90,14 +90,14 @@ function ensureDataDirs(dataDir: string): void {
     path.join(dataDir, 'exports'),
   ]
   for (const dir of dirs) {
-    fs.mkdirSync(dir, { recursive: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   }
 }
 
 /**
  * 从项目 data/ 目录复制默认策略和 Skill 文件
  */
-function copyDefaultFiles(dataDir: string): void {
+function copyDefaultFiles(dataDir: string, openInitializing: typeof openCompatibleDatabase): void {
   // 查找 data/ 源目录（相对于 electron/out/main/）
   const candidates = [
     // Electron 打包后：data/ 位于 Contents/Resources/data/
@@ -158,7 +158,7 @@ function copyDefaultFiles(dataDir: string): void {
   let hashStore: ReturnType<typeof createSyncHashStoreFromDb> | undefined
   try {
     if (fs.existsSync(dbPath)) {
-      skillDb = openCompatibleDatabase(dbPath)
+      skillDb = openInitializing(dbPath)
       skillDb.pragma('journal_mode = WAL')
       skillDb.pragma('busy_timeout = 5000')
       // createSyncHashStoreFromDb 会执行 CREATE TABLE IF NOT EXISTS，
@@ -512,7 +512,7 @@ export function getClientDb(forcedDataDir?: string): Database.Database {
   }
 
   // 复制默认文件
-  copyDefaultFiles(dataDir)
+  copyDefaultFiles(dataDir, openInitializing)
 
   // 确保所有表在已有数据库上也存在（与 daemon SCHEMA_SQL 保持一致）
   const tmpDb = openInitializing(dbPath)
@@ -814,6 +814,9 @@ export function getClientDb(forcedDataDir?: string): Database.Database {
   safeAlterAddColumn(tmpDb, "ALTER TABLE operation_log ADD COLUMN vector_unavailable INTEGER")
   safeAlterAddColumn(tmpDb, "ALTER TABLE pending_digests ADD COLUMN processing_started_at TEXT")
   ensurePendingDigestsV33(tmpDb)
+  ensureCloudUplinkSchema(tmpDb)
+  ensureNotionSyncSchema(tmpDb)
+  ensureReadIndexes(tmpDb)
 
   tmpDb.close()
 
@@ -822,6 +825,7 @@ export function getClientDb(forcedDataDir?: string): Database.Database {
   readyDb.pragma('journal_mode = WAL')
   readyDb.pragma('foreign_keys = ON')
   readyDb.pragma('busy_timeout = 10000')
+  readyDb.pragma('temp_store = MEMORY')
   // The daemon normally owns frequent PASSIVE maintenance so foreground
   // commits do not inherit it. Keep a high, bounded per-connection fallback in
   // case daemon startup/degradation removes that owner while UI writes remain.

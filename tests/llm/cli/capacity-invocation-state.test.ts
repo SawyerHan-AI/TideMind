@@ -38,6 +38,21 @@ function invocation(db: Database.Database, id: string) {
 }
 
 describe('production CLI lease and invocation fencing', () => {
+  it('treats a running owner with inaccessible process status as still alive', () => {
+    const db = database();
+    invocation(db, 'inv_owner');
+    const params = { accountScope: 'codex:test', connectionId: 'mc_12345678', ownerPid: 123, leaseMs: 100 };
+    acquireCliCapacityLease(db, { ...params, invocationId: 'inv_owner', nowMs: 1_000 });
+    const check = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('process status unavailable'), { code: 'EPERM' });
+    });
+    try {
+      expect(() => acquireCliCapacityLease(db, { ...params, invocationId: 'inv_other', nowMs: 2_000 }))
+        .toThrowError(expect.objectContaining({ kind: 'capacity' }));
+      expect(check).toHaveBeenCalledWith(params.ownerPid, 0);
+    } finally { check.mockRestore(); db.close(); }
+  });
+
   it('rejects renewal and prompt commit after the lease has expired', () => {
     const db = database();
     invocation(db, 'inv_expired');

@@ -143,7 +143,6 @@ import {
 } from '../../../src/integrations/logseq/queue.js';
 import {
   ensureSyncSchema,
-  setFileState,
   getFileState,
   isFileChanged,
 } from '../../../src/integrations/logseq/sync-state.js';
@@ -994,4 +993,118 @@ describe('getImportProgress / resetProgress', () => {
     expect(p1).toEqual(p2);
     expect(p1).not.toBe(p2); // 不同对象引用
   });
+});
+
+it('取消发生在消化期间时，刚写入的分段也会退出活跃图谱', async () => {
+  let stopped = false;
+  const module = await import('../../../src/tools/digest.js');
+  const spy = vi.spyOn(module, 'digest').mockImplementationOnce(async (repo, input) => {
+    const node = repo.nodes.createNode({ content: input.content, source_tool: 'logseq' });
+    stopped = true;
+    return { status: 'processed', trace_id: 'fixture', created_nodes: [node] };
+  });
+  try {
+    const file = writePage(tmpDir, 'cancel-case', '- Long enough note content for cancellation.');
+    await processFileChange(db, file, tmpDir, 'fixture', () => stopped);
+    expect(getFileState(db, 'pages/cancel-case.md', 'fixture')).toBeNull();
+    expect(db.prepare("SELECT id FROM nodes WHERE source_tool='logseq' AND is_superseded=0 AND archived=0").all()).toEqual([]);
+  } finally { spy.mockRestore(); }
+});
+
+it('同步状态落库失败时保留旧节点和链接，不产生第二份活跃笔记', async () => {
+  const file = writePage(tmpDir, 'atomic-case', '- Original complete note content for failure test.');
+  await processFileChange(db, file, tmpDir, 'fixture');
+  const old = getFileState(db, 'pages/atomic-case.md', 'fixture')!;
+  db.exec("CREATE TRIGGER fail_sync BEFORE INSERT ON logseq_sync BEGIN SELECT RAISE(ABORT,'fixture'); END");
+  fs.writeFileSync(file, '- Changed complete note content for failure test.');
+  await processFileChange(db, file, tmpDir, 'fixture');
+  expect(getFileState(db, 'pages/atomic-case.md', 'fixture')).toEqual(old);
+  expect(db.prepare("SELECT id FROM nodes WHERE source_tool='logseq' AND is_superseded=0 AND archived=0").pluck().all()).toEqual(old.node_ids);
+  expect(db.prepare('SELECT id FROM links WHERE deleted=0').all()).toHaveLength(0);
+});
+
+it('最后一组处理时取消不报告已完成', async () => {
+  let cancelled = false;
+  const module = await import('../../../src/tools/digest.js');
+  const spy = vi.spyOn(module, 'digest').mockImplementationOnce(async (repo, input) => {
+    const node = repo.nodes.createNode({ content: input.content, source_tool: 'logseq' });
+    cancelled = true;
+    return { status: 'processed', trace_id: 'fixture', created_nodes: [node] };
+  });
+  try {
+    const file = writePage(tmpDir, 'last-group', '- Synthetic note for cancellation at the last batch.');
+    await processFileQueue(db, [file], tmpDir, {}, 'cancelled', () => cancelled);
+    expect(getImportProgress('cancelled').phase).toBe('idle');
+    expect(getFileState(db, 'pages/last-group.md', 'cancelled')).toBeNull();
+  } finally { spy.mockRestore(); }
+});
+
+it('同组一个文件补偿出错也等所有并发文件收尾后才向上抛错', async () => {
+  const files = [
+    writePage(tmpDir, 'first', '- Fails while committing this synthetic file.'),
+    writePage(tmpDir, 'second', '- Other pending synthetic file should finish first.'),
+  ];
+  db.exec(`
+    CREATE TRIGGER fail_sync BEFORE INSERT ON logseq_sync WHEN NEW.file_path='pages/first.md'
+      BEGIN SELECT RAISE(ABORT,'fixture sync'); END;
+    CREATE TRIGGER fail_cleanup BEFORE UPDATE OF is_superseded ON nodes
+      BEGIN SELECT RAISE(ABORT,'fixture cleanup'); END;
+  `);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const module = await import('../../../src/tools/digest.js');
+  const spy = vi.spyOn(module, 'digest').mockImplementation(async (repo, input) => {
+    const node = repo.nodes.createNode({ content: input.content, source_tool: 'logseq' });
+    if (input.content.includes('pending')) await gate;
+    return { status: 'processed', trace_id: 'fixture', created_nodes: [node] };
+  });
+  let settled = false;
+  const work = processFileQueue(db, files, tmpDir, { concurrency: 2 })
+    .catch((err: Error) => err.message).finally(() => { settled = true; });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(settled).toBe(false);
+    release();
+    expect(await work).toContain('fixture cleanup');
+    expect(getFileState(db, 'pages/second.md')?.node_ids).toHaveLength(1);
+    expect(getImportProgress().phase).toBe('idle');
+  } finally {
+    release();
+    await work;
+    spy.mockRestore();
+  }
+});
+
+it('非法循环步长回退到默认值，所有文件恰好处理一次', async () => {
+  const files = [writePage(tmpDir, 'x', '- A synthetic note x.'), writePage(tmpDir, 'y', '- A synthetic note y.')];
+  await processFileQueue(db, files, tmpDir, { batchSize: Number.NaN, concurrency: Number.NaN });
+  expect(getImportProgress()).toMatchObject({ phase: 'done', processedFiles: 2, skippedFiles: 0 });
+});
+
+it('属性变更沿用旧正文节点时，写同步状态失败也不能留下新属性链接', async () => {
+  const body = '- This synthetic body stays identical when the property changes.';
+  const file = writePage(tmpDir, 'stable-segment', 'category:: original-category\n' + body);
+  await processFileChange(db, file, tmpDir, 'tags');
+  const state = getFileState(db, 'pages/stable-segment.md', 'tags')!;
+  const active = () => db.prepare('SELECT id FROM nodes WHERE is_superseded = 0 AND archived = 0 ORDER BY id').pluck().all();
+  const links = () => db.prepare('SELECT id FROM links WHERE deleted = 0 ORDER BY id').pluck().all();
+  const oldNodes = active();
+  const oldLinks = links();
+  expect(oldNodes).toHaveLength(2);
+  expect(oldLinks).toHaveLength(1);
+  fs.writeFileSync(file, 'category:: revised-category\n' + body);
+  db.exec("CREATE TRIGGER fail_tags BEFORE INSERT ON logseq_sync BEGIN SELECT RAISE(ABORT, 'fixture tags'); END");
+  expect(await processFileChange(db, file, tmpDir, 'tags')).toBe(false);
+  expect(getFileState(db, 'pages/stable-segment.md', 'tags')).toEqual(state);
+  expect(active()).toEqual(oldNodes);
+  expect(links()).toEqual(oldLinks);
+  db.exec('DROP TRIGGER fail_tags');
+  expect(await processFileChange(db, file, tmpDir, 'tags')).toBe(true);
+  expect(getFileState(db, 'pages/stable-segment.md', 'tags')?.node_ids).toEqual(state.node_ids);
+  expect(db.prepare(`
+    SELECT links.id FROM links JOIN nodes ON nodes.id = links.to_id
+    WHERE links.from_id = ? AND nodes.content = 'revised-category' AND links.deleted = 0
+      AND nodes.archived = 0 AND nodes.is_superseded = 0
+  `).all(state.node_ids[0])).toHaveLength(1);
 });

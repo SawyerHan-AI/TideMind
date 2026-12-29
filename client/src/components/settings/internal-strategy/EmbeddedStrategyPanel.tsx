@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { CheckCircle, ChevronDown, ChevronRight, History, Loader2, RotateCcw, Save } from 'lucide-react'
+import { checkWrite } from '../useSettingsAutosave'
 import { useFormatters } from '../../../hooks/useFormatters'
 
 // ============================================================
@@ -36,11 +37,14 @@ export function EmbeddedStrategyPanel({ name, type = 'system', locked }: { name:
   const [showVersions, setShowVersions] = useState(false)
   const [promptExpanded, setPromptExpanded] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const [readError, setReadError] = useState(false)
+  const [reload, setReload] = useState(0)
 
   const api = window.api.config
 
   const loadContent = useCallback(async () => {
     const c = isUser ? await api.userPromptContent(name) : await api.strategyContent(name)
+    if (typeof c !== 'string') throw new Error('Invalid prompt content')
     setContent(c)
     setOriginalContent(c)
   }, [name, isUser])
@@ -54,22 +58,24 @@ export function EmbeddedStrategyPanel({ name, type = 'system', locked }: { name:
 
   useEffect(() => {
     setLoaded(false)
-    Promise.all([loadContent(), loadVersions()]).then(() => setLoaded(true)).catch(() => setLoaded(true))
+    setReadError(false)
+    Promise.all([loadContent(), loadVersions()]).then(() => setLoaded(true)).catch(() => setReadError(true))
     setSelectedVersion(null)
     setPromptExpanded(false)
-  }, [name, isUser])
+  }, [loadContent, loadVersions, reload])
 
   const hasChanges = content !== originalContent
 
   const handleSave = async () => {
+    if (saving || !loaded) return
     if (showReason) {
       setSaving(true)
       setSaveError(false)
       try {
         if (isUser) {
-          await api.userPromptUpdate(name, content, reason || undefined)
+          checkWrite(await api.userPromptUpdate(name, content, reason || undefined))
         } else {
-          await api.strategyUpdate(name, content, reason || undefined)
+          checkWrite(await api.strategyUpdate(name, content, reason || undefined))
         }
         setSaved(true)
         setShowReason(false)
@@ -88,20 +94,28 @@ export function EmbeddedStrategyPanel({ name, type = 'system', locked }: { name:
   }
 
   const handleRollback = async (version: number) => {
+    if (saving || !loaded) return
+    setSaving(true)
+    setSaved(false)
+    setSaveError(false)
     try {
       if (isUser) {
-        await api.userPromptRollback(name, version)
+        checkWrite(await api.userPromptRollback(name, version))
       } else {
-        await api.strategyRollback(name, version)
+        checkWrite(await api.strategyRollback(name, version))
       }
       await loadContent()
       await loadVersions()
       setSelectedVersion(null)
-    } catch (err) { console.error('Rollback failed:', err) }
+    } catch {
+      setSaveError(true)
+    } finally {
+      setSaving(false)
+    }
   }
 
   // User Prompt: 文件不存在且无版本历史时隐藏面板
-  if (isUser && loaded && !content && versions.length === 0) return null
+  if (isUser && loaded && !originalContent && versions.length === 0 && !hasChanges) return null
 
   const displayText = selectedVersion
     ? (selectedVersion.content || t('strategy.contentNotRecorded'))
@@ -132,13 +146,19 @@ export function EmbeddedStrategyPanel({ name, type = 'system', locked }: { name:
         </button>
       </div>
 
+      {readError && (
+        <div role="alert" className="flex items-center gap-2 text-xs text-red-400">
+          {t('common:errors.unexpectedError')}
+          <button className="underline" onClick={() => setReload(n => n + 1)}>{t('common:errors.retry')}</button>
+        </div>
+      )}
       {promptExpanded && (
         <div className="flex gap-3">
           <div className="flex-1 min-w-0">
             <textarea
               value={displayText}
-              onChange={e => { if (!selectedVersion) setContent(e.target.value) }}
-              readOnly={!!selectedVersion}
+              onChange={e => { if (!selectedVersion) { setContent(e.target.value); setSaved(false) } }}
+              readOnly={!!selectedVersion || !loaded || saving}
               rows={12}
               placeholder={isUser ? t('strategy.userPromptPlaceholder') : undefined}
               className={`w-full px-4 py-3 bg-white/5 border rounded-xl text-sm text-gray-200 font-mono leading-relaxed resize-y focus:outline-none ${
@@ -166,23 +186,23 @@ export function EmbeddedStrategyPanel({ name, type = 'system', locked }: { name:
                 </div>
               ) : showReason ? (
                 <div className="flex items-center gap-2 flex-1 mr-3">
-                  <input value={reason} onChange={e => setReason(e.target.value)} placeholder={t('strategy.changeReason')}
+                  <input disabled={saving} value={reason} onChange={e => setReason(e.target.value)} placeholder={t('strategy.changeReason')}
                     className="flex-1 px-3 py-1.5 bg-white/5 border border-white/10 rounded-lg text-xs text-gray-200 focus:outline-none focus:border-indigo-400/50"
                     autoFocus onKeyDown={e => { if (e.key === 'Enter') handleSave(); if (e.key === 'Escape') { setShowReason(false); setReason('') } }} />
                 </div>
               ) : <div />}
               <div className="flex items-center gap-2">
-                {saveError && !selectedVersion && (
+                {saveError && (
                   <span className="text-[11px] text-red-400">{t('strategy.saveFailed')}</span>
                 )}
                 {selectedVersion && (
-                  <button onClick={() => handleRollback(selectedVersion.version)}
+                  <button disabled={saving || !loaded} onClick={() => handleRollback(selectedVersion.version)}
                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 rounded-lg transition-colors">
                     <RotateCcw size={12} /> {t('strategy.rollbackToVersion')}
                   </button>
                 )}
                 {!selectedVersion && (
-                  <button onClick={handleSave} disabled={saving || (!hasChanges && !showReason)}
+                  <button onClick={handleSave} disabled={saving || !loaded || (!hasChanges && !showReason)}
                     className="flex items-center gap-2 px-3 py-1.5 bg-indigo-500 hover:bg-indigo-400 rounded-lg text-xs font-medium text-white transition-colors disabled:opacity-50">
                     {saving ? <Loader2 size={12} className="animate-spin" /> : saved ? <CheckCircle size={12} /> : <Save size={12} />}
                     {saved ? t('strategy.saved') : showReason ? t('strategy.confirmSave') : t('strategy.save')}

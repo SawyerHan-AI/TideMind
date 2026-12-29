@@ -1,5 +1,13 @@
 import type { RecallInput } from '../types.js';
 
+// 节点 created 使用 ISO UTC 毫秒时间戳。带时区的输入先归一化，再做字符串范围比较。
+// 保留旧版纯日期和无时区输入的含义。
+function utcBoundary(value?: string): string | undefined {
+  if (!value || !/[T ]\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) return value;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : value;
+}
+
 /**
  * 把 brain_recall 的旧字段 silent 映射到新字段（兼容老 skill / 老 agent）。
  * 设计 doc: docs/design/brain-recall-redesign-2026-05.md §8.1 字段映射表
@@ -67,10 +75,10 @@ export function normalizeRecallInput(
   // PR-4 主调度完整重写前的桥接：避免新字段在 recall.ts 里变成死代码（audit-1 C1/C2 修复）。
   // PR-4 完整重写后，recall.ts 应直接读新字段，此映射可移除。
   if (!input.source_file && input.vault_file) input.source_file = input.vault_file;
-  if (!input.created_after && input.time?.after) input.created_after = input.time.after;
-  if (!input.created_before && input.time?.before) input.created_before = input.time.before;
-  // time.preset → created_after（翻译相对时间）
-  if (!input.created_after && input.time?.preset) {
+  input.created_after = utcBoundary(input.time?.after);
+  input.created_before = utcBoundary(input.time?.before);
+  // preset 和显式范围取交集，不允许较早的 after 放宽预设窗口。
+  if (input.time?.preset) {
     const now = Date.now();
     const presetMap: Record<string, number> = {
       today: 1 * 24 * 60 * 60 * 1000,
@@ -80,7 +88,10 @@ export function normalizeRecallInput(
       recent_3months: 90 * 24 * 60 * 60 * 1000,
     };
     const ms = presetMap[input.time.preset];
-    if (ms) input.created_after = new Date(now - ms).toISOString();
+    if (ms) {
+      const cutoff = new Date(now - ms).toISOString();
+      if (!input.created_after || input.created_after < cutoff) input.created_after = cutoff;
+    }
   }
   // tags → scope (单 tag) — 多 tag AND 留给 PR-4 在 hybrid 里实现，单 tag 用 scope 兼容
   if (!input.scope && input.tags && input.tags.length === 1) {

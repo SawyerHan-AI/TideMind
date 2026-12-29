@@ -41,6 +41,8 @@ on:
       - '!v0.2.103'
       # 0.2.104 is built, signed and published by the Studio two-Mac release flow.
       - '!v0.2.104'
+      # The 0.2.105 artifacts are signed and notarized on the release Mac.
+      - '!v0.2.105'
 
 permissions:
   contents: read

@@ -24,6 +24,39 @@ beforeEach(() => {
 });
 
 describe('supersedeNode', () => {
+  it('does not retire the replacement itself or leave self edges', () => {
+    const old = seedNode(db), next = seedNode(db);
+    supersedeNode(db, old.id, old.id);
+    expect(getNode(db, old.id)?.is_superseded).toBe(0);
+    const link = seedLink(db, old.id, next.id)!;
+    db.prepare('UPDATE links SET to_id = ? WHERE id = ?').run(old.id, link.id);
+    supersedeNode(db, old.id, next.id);
+    expect(getLinksFrom(db, next.id).some(row => row.to_id === next.id)).toBe(false);
+  });
+
+  it.each(['forward', 'reverse'])('keeps one directed version edge despite a %s landing match', direction => {
+    const old = seedNode(db), next = seedNode(db);
+    const [from, to] = direction === 'forward' ? [old, next] : [next, old];
+    seedLink(db, from.id, to.id, { status: 'pending' });
+    supersedeNode(db, old.id, next.id);
+    expect(getLinksForNode(db, old.id)).toMatchObject([{
+      from_id: old.id, to_id: next.id, status: 'confirmed', relation: [{ type: 'updates' }],
+    }]);
+  });
+
+  it('keeps independent relationship types and respects a user-rejected automatic tag', () => {
+    const old = seedNode(db), next = seedNode(db), peer = seedNode(db);
+    const tagged = [{ type: 'tagged' as const, confidence: 0.7 }];
+    const rejected = seedLink(db, old.id, peer.id, { relation: tagged, status: 'rejected_by_user' })!;
+    const manual = seedLink(db, old.id, peer.id, { note: 'manual relation', auto: false })!;
+    seedLink(db, next.id, peer.id, { relation: tagged, status: 'pending' });
+    supersedeNode(db, old.id, next.id);
+    expect(getLinksFrom(db, next.id).map(row => row.id)).toEqual([manual.id]);
+    expect(getLinksFrom(db, next.id, { includeRejected: true })).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: rejected.id, status: 'rejected_by_user' }),
+    ]));
+  });
+
   it('should migrate outgoing links from old node to new node', () => {
     const oldNode = seedNode(db, { content: 'old' });
     const newNode = seedNode(db, { content: 'new' });

@@ -350,12 +350,13 @@ describe('初始化状态分层', () => {
     expect(initialized[0].name).toBe('Done');
     expect(uninitialized).toHaveLength(1);
     expect(uninitialized[0].name).toBe('Partial');
+    expect(uninitialized[0].id).toBe(s2.id);
   });
 
   it('startAllNoteSources 的 SQL 只选 initialized=1 且 archived=0', () => {
     // 模拟 startAllNoteSources 的查询逻辑
     const s1 = createNoteSource(db, { name: 'Ready', toolType: 'logseq', path: '/a' });
-    const s2 = createNoteSource(db, { name: 'Partial', toolType: 'logseq', path: '/b' });
+    createNoteSource(db, { name: 'Partial', toolType: 'logseq', path: '/b' });
     const s3 = createNoteSource(db, { name: 'Archived', toolType: 'logseq', path: '/c' });
     markInitialized(db, s1.id);
     markInitialized(db, s3.id);
@@ -399,4 +400,13 @@ describe('初始化状态分层', () => {
     expect(stats.fileCount).toBe(1);
     expect(stats.nodeCount).toBe(1);
   });
+});
+
+it('统计混合空值、损坏 JSON 和非数组时，文件数仍然完整，只有数组贡献节点数', () => {
+  const src = createNoteSource(db, { name: 'S', toolType: 'logseq', path: '/fixture' });
+  const insert = db.prepare(`INSERT INTO logseq_sync
+    (file_path, content_hash, mtime, size, last_synced, node_ids, source_id)
+    VALUES (?, 'hash', 1, 1, 'today', ?, ?)`);
+  [null, 'bad-json', '{}', 'null', '[]', '["a","b"]'].forEach((ids, i) => insert.run(i + '.md', ids, src.id));
+  expect(getNoteSourceStats(db, src.id)).toEqual({ fileCount: 6, nodeCount: 2, lastSynced: null });
 });

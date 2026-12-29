@@ -41,6 +41,8 @@ describe('refresh stapled DMG update metadata', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tide-dmg-metadata-invalid-'))
     roots.push(root)
     fs.writeFileSync(path.join(root, 'Tide.Mind-0.2.89-x64.dmg'), 'dmg')
+    const previous = path.join(root, 'Tide.Mind-0.2.89-x64.dmg.blockmap')
+    fs.writeFileSync(previous, 'previous')
     fs.writeFileSync(path.join(root, 'latest-mac.yml'), yaml.dump({
       version: '0.2.88',
       files: [{ url: '../Tide.Mind-0.2.89-x64.dmg', size: 3, sha512: 'stale' }],
@@ -53,5 +55,6 @@ describe('refresh stapled DMG update metadata', () => {
     }))
     await expect(refreshMacDmgUpdateMetadata({ releaseDir: root, arch: 'x64', version: '0.2.89' }))
       .rejects.toThrow('expected exactly one')
+    expect(fs.readFileSync(previous, 'utf8')).toBe('previous')
   })
 })

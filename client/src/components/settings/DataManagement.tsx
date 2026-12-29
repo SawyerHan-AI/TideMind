@@ -101,11 +101,24 @@ function ExportSection() {
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [result, setResult] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const busy = exporting || saving
+  const invalidScope = (scope === 'tag' && !selectedTag.trim()) ||
+    (scope === 'date' && ((!dateFrom && !dateTo) || (!!dateFrom && !!dateTo && dateFrom > dateTo)))
 
-  const handleExport = async () => {
-    setExporting(true)
+  const clearExport = () => {
     setResult(null)
     setSaved(false)
+    setError(null)
+  }
+  const showError = (err: unknown) => setError(t('data.export.exportFailed', {
+    message: err instanceof Error ? err.message : t('common:errors.unexpectedError'),
+  }))
+
+  const handleExport = async () => {
+    if (busy || invalidScope) return
+    setExporting(true)
+    clearExport()
     try {
       const scopeParam: { tag?: string; after?: string; before?: string } = {}
       if (scope === 'tag' && selectedTag) scopeParam.tag = selectedTag
@@ -114,36 +127,45 @@ function ExportSection() {
         if (dateTo) scopeParam.before = dateTo
       }
 
-      if (format === 'markdown') {
-        const md = await window.api.export.markdown(scopeParam)
-        setResult(md)
+      const data = await window.api.export[format](scopeParam)
+      // IPC 校验失败会返回错误对象，只有实际导出内容可以进入预览、复制和保存。
+      if (format === 'markdown' && typeof data === 'string') {
+        setResult(data)
+      } else if (format === 'json' && data && typeof data === 'object' &&
+        'nodes' in data && Array.isArray(data.nodes) && 'links' in data && Array.isArray(data.links)) {
+        setResult(JSON.stringify(data, null, 2))
       } else {
-        const json = await window.api.export.json(scopeParam)
-        setResult(JSON.stringify(json, null, 2))
+        showError(data)
       }
     } catch (err) {
-      setResult(t('data.export.exportFailed', { message: (err as Error).message }))
+      showError(err)
     } finally {
       setExporting(false)
     }
   }
 
   const handleSaveFile = async () => {
-    if (!result) return
+    if (!result || busy) return
     setSaving(true)
+    setSaved(false)
+    setError(null)
     try {
       const today = new Date().toISOString().slice(0, 10)
       const ext = format === 'json' ? 'json' : 'md'
       const defaultName = `tidemind-export-${today}.${ext}`
       const res = await window.api.export.saveFile(result, defaultName)
-      if (res?.saved) setSaved(true)
-    } catch { /* ignore */ }
-    finally { setSaving(false) }
+      if (typeof res?.saved === 'boolean') setSaved(res.saved)
+      else showError(res)
+    } catch (err) {
+      showError(err)
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
     <Section title={t('data.export.title')}>
-      <div className="space-y-4">
+      <fieldset className="min-w-0 space-y-4" disabled={busy} onChange={clearExport}>
         {/* Format */}
         <div>
           <label className="text-xs text-gray-400 mb-2 block">{t('data.export.format')}</label>
@@ -213,6 +235,7 @@ function ExportSection() {
               <input
                 type="date"
                 value={dateFrom}
+                max={dateTo || undefined}
                 onChange={e => setDateFrom(e.target.value)}
                 className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-sm text-gray-200 focus:outline-none focus:border-indigo-400/50"
               />
@@ -222,6 +245,7 @@ function ExportSection() {
               <input
                 type="date"
                 value={dateTo}
+                min={dateFrom || undefined}
                 onChange={e => setDateTo(e.target.value)}
                 className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-sm text-gray-200 focus:outline-none focus:border-indigo-400/50"
               />
@@ -231,13 +255,15 @@ function ExportSection() {
 
         <button
           onClick={handleExport}
-          disabled={exporting || (scope === 'tag' && !selectedTag)}
+          disabled={busy || invalidScope}
           className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
           style={{ background: brand.gradient, color: btnText.onBrand }}
         >
           {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
           {exporting ? t('data.export.exporting') : t('common:actions.export')}
         </button>
+
+        {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
 
         {/* Result preview */}
         {result && (
@@ -255,7 +281,8 @@ function ExportSection() {
                 </button>
                 <button
                   onClick={() => {
-                    navigator.clipboard.writeText(result)
+                    setError(null)
+                    void navigator.clipboard.writeText(result).catch(showError)
                   }}
                   className="text-[10px] text-indigo-400 hover:text-indigo-300 transition-colors"
                 >
@@ -269,7 +296,7 @@ function ExportSection() {
             </pre>
           </div>
         )}
-      </div>
+      </fieldset>
     </Section>
   )
 }
@@ -653,7 +680,9 @@ function ArchivedNodes() {
   const { t } = useTranslation('settings')
   const PAGE_SIZE = 20
   const [page, setPage] = useState(0)
-  const [operating, setOperating] = useState<string | null>(null)
+  const [operating, setOperating] = useState<Set<string>>(() => new Set())
+  const [actionFailed, setActionFailed] = useState(false)
+  const [revision, setRevision] = useState(0)
   // 已恢复的节点（本地跟踪，刷新后回归正常池）
   const [restoredNodes, setRestoredNodes] = useState<ArchivedNodeItem[]>([])
 
@@ -661,7 +690,7 @@ function ArchivedNodes() {
     () => window.api.write.listArchived({ limit: PAGE_SIZE, offset: page * PAGE_SIZE }),
     [page],
   )
-  const { data, loading, refetch } = useIPC(fetchArchived)
+  const { data, loading, error } = useIPC(fetchArchived, revision)
 
   const archivedNodes = data?.nodes ?? []
   const total = data?.total ?? 0
@@ -671,34 +700,34 @@ function ArchivedNodes() {
   // totalPages 变 1 但 page 仍是 1),clamp 回有效末页。否则 fetchArchived 取到空列表、
   // Pagination 因 totalPages<=1 隐藏,用户被困在空页且误显示 "allRestored"。
   useEffect(() => {
-    if (page > 0 && page > totalPages - 1) {
+    // useIPC clears data while the next page loads. Only a completed response
+    // can tell us that a restore removed the last page.
+    if (data && page > 0 && page >= totalPages) {
       setPage(Math.max(0, totalPages - 1))
     }
-  }, [page, totalPages])
+  }, [data, page, totalPages])
 
-  const handleRestore = async (node: ArchivedNodeItem) => {
-    setOperating(node.id)
+  const changeArchive = async (node: ArchivedNodeItem, restore: boolean) => {
+    setOperating(prev => new Set(prev).add(node.id))
+    setActionFailed(false)
     try {
-      await window.api.write.unarchiveNode(node.id)
-      setRestoredNodes(prev => [node, ...prev])
-      refetch()
-    } catch (err) {
-      console.error('恢复节点失败:', err)
+      const result = restore
+        ? await window.api.write.unarchiveNode(node.id)
+        : await window.api.write.reArchiveNode(node.id)
+      if (result.success) {
+        setRestoredNodes(prev => restore ? [node, ...prev] : prev.filter(n => n.id !== node.id))
+        setRevision(value => value + 1)
+      } else {
+        setActionFailed(true)
+      }
+    } catch {
+      setActionFailed(true)
     } finally {
-      setOperating(null)
-    }
-  }
-
-  const handleReArchive = async (node: ArchivedNodeItem) => {
-    setOperating(node.id)
-    try {
-      await window.api.write.reArchiveNode(node.id)
-      setRestoredNodes(prev => prev.filter(n => n.id !== node.id))
-      refetch()
-    } catch (err) {
-      console.error('归档节点失败:', err)
-    } finally {
-      setOperating(null)
+      setOperating(prev => {
+        const next = new Set(prev)
+        next.delete(node.id)
+        return next
+      })
     }
   }
 
@@ -714,6 +743,7 @@ function ArchivedNodes() {
 
   return (
     <div className="space-y-6">
+      {(actionFailed || error) && <div role="alert" className="text-xs text-red-400">{t('common:errors.unexpectedError')}</div>}
       {/* 已恢复 */}
       {restoredNodes.length > 0 && (
         <Section title={t('data.archive.restored')}>
@@ -728,8 +758,8 @@ function ArchivedNodes() {
                 actionLabel={t('data.archive.archiveBtn')}
                 actionIcon={<Archive size={10} />}
                 actionCls="text-orange-400 hover:text-orange-300 hover:bg-orange-500/10"
-                operating={operating === node.id}
-                onAction={() => handleReArchive(node)}
+                operating={operating.has(node.id)}
+                onAction={() => changeArchive(node, false)}
               />
             ))}
           </div>
@@ -745,7 +775,7 @@ function ArchivedNodes() {
           {t('data.archive.archivedDesc')}
         </p>
 
-        {archivedNodes.length === 0 && restoredNodes.length === 0 ? (
+        {error && !data ? null : archivedNodes.length === 0 && restoredNodes.length === 0 ? (
           <div className="flex flex-col items-center gap-2 py-8 text-gray-500">
             <Archive size={20} className="text-gray-600" />
             <p className="text-xs">{t('data.archive.noArchived')}</p>
@@ -762,8 +792,8 @@ function ArchivedNodes() {
                   actionLabel={t('data.archive.restore')}
                   actionIcon={<RotateCcw size={10} />}
                   actionCls="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
-                  operating={operating === node.id}
-                  onAction={() => handleRestore(node)}
+                  operating={operating.has(node.id)}
+                  onAction={() => changeArchive(node, true)}
                 />
               ))}
             </div>

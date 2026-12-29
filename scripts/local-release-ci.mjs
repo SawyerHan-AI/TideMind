@@ -81,8 +81,10 @@ export function sealLocalCiOutput(file) {
 
 function validNodeVersion(version) {
   if (!/^\d+\.\d+\.\d+$/u.test(version ?? '')) return false
-  const [major, minor] = version.split('.').map(Number)
-  return major > 22 || (major === 22 && minor >= 13)
+  // node-gyp 13 and its option parser run as part of the client install.
+  const [major, minor, patch] = version.split('.').map(Number)
+  return major >= 26 || (major === 24 && minor >= 15)
+    || (major === 22 && (minor > 22 || (minor === 22 && patch >= 2)))
 }
 
 export function assertNoLocalCiEnvironmentFiles(root) {
@@ -141,7 +143,7 @@ export function validateLocalCiManifest(manifest, expected, readLog) {
   assert.equal(manifest.kind, 'trusted-operator-local-release-ci', 'local evidence kind mismatch')
   assert.deepEqual(manifest.identity, expected, 'local evidence source, version or lock files differ')
   assert.ok(manifest.platform?.os === 'darwin' && manifest.platform.arch === 'arm64'
-    && validNodeVersion(manifest.platform.node), 'local evidence must come from macOS arm64 with Node 22.13+')
+    && validNodeVersion(manifest.platform.node), 'local evidence must come from macOS arm64 with Node ^22.22.2, ^24.15.0 or >=26')
   assert.equal(manifest.platform.linuxMatrix, 'not-run', 'local evidence misstates workflow coverage')
   assert.deepEqual(manifest.checks?.map(step => step.id), checkIds, 'local evidence has missing or unexpected checks')
   assert.deepEqual(Object.keys(manifest.receipts ?? {}).sort(), [...receiptNames].sort(), 'local evidence receipt set differs')
@@ -238,7 +240,7 @@ function verify(root, evidenceDir, sourceCommit, version) {
 
 function collect(root, evidenceDir, sourceCommit, version) {
   assert.ok(process.platform === 'darwin' && process.arch === 'arm64' && validNodeVersion(process.versions.node),
-    'collect requires macOS arm64 with Node 22.13+')
+    'collect requires macOS arm64 with Node ^22.22.2, ^24.15.0 or >=26')
   assertNoLocalCiEnvironmentFiles(root)
   const identity = inputIdentity(root, sourceCommit, version)
   fs.mkdirSync(evidenceDir, { mode: 0o700 })

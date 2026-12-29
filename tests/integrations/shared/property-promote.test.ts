@@ -203,6 +203,35 @@ describe('clearTagNodeCache', () => {
 // ========================================================
 
 describe('getOrCreateTagNode', () => {
+  it('isolates pending and cached tag identities across databases', async () => {
+    const other = setupTestDb();
+    try {
+      const [one, two] = await Promise.all([db, other].map(handle => getOrCreateTagNode(handle, 'Shared name')));
+      expect(one).not.toBe(two);
+      for (const [handle, id] of [[db, one], [other, two]] as const) {
+        expect(getNode(handle, id)).toMatchObject({ is_tag: 1, content: 'Shared name' });
+        expect(await getOrCreateTagNode(handle, 'Shared name')).toBe(id);
+      }
+    } finally { other.close(); }
+  });
+
+  it.each(['AI', '项目', 'C++'])('keeps valid short tag %s without relaxing normal digest validation', async name => {
+    const id = await getOrCreateTagNode(db, name);
+    expect(getNode(db, id)).toMatchObject({ is_tag: 1, content: name });
+  });
+
+  it('does not reuse archived or renamed tags within the same scan', async () => {
+    const name = 'Old label';
+    const original = await getOrCreateTagNode(db, name);
+    db.prepare('UPDATE nodes SET archived = 1 WHERE id = ?').run(original);
+    const replacement = await getOrCreateTagNode(db, name);
+    expect(replacement).not.toBe(original);
+    db.prepare('UPDATE nodes SET content = ?, title = NULL WHERE id = ?').run('Changed', replacement);
+    const next = await getOrCreateTagNode(db, name);
+    expect(next).not.toBe(replacement);
+    expect(getNode(db, next)).toMatchObject({ content: name, archived: 0 });
+  });
+
   it('creates new tag node when none exists', async () => {
     const tagId = await getOrCreateTagNode(db, 'newTag', 'test');
     expect(tagId).toBeTruthy();
@@ -418,6 +447,23 @@ describe('promotePropertyValues', () => {
 
 
 describe('Obsidian tag scope补偿', () => {
+  it('does not expose or keep a new tag linked to a reused segment on rollback', async () => {
+    const existing = seedNode(db, { content: 'Unchanged segment' });
+    const pending: Array<() => void> = [];
+    const scope = createTagNodeScope(db);
+    await promotePropertyValues(db, { owner: 'Team' }, [existing.id], 'obsidian', [], undefined, scope,
+      create => pending.push(create));
+    expect(pending).toHaveLength(1);
+    expect(db.prepare('SELECT COUNT(*) FROM links WHERE deleted = 0').pluck().get()).toBe(0);
+    expect(() => db.transaction(() => {
+      pending[0]();
+      expect(db.prepare('SELECT COUNT(*) FROM links WHERE deleted = 0').pluck().get()).toBe(1);
+      throw new Error('checkpoint failed');
+    })()).toThrow('checkpoint failed');
+    scope.finish();
+    expect(db.prepare('SELECT id FROM nodes WHERE is_superseded = 0').pluck().all()).toEqual([existing.id]);
+  });
+
   it('取消创建的新tag会退役且缓存不会复用它', async () => {
     const scope = createTagNodeScope(db);
     const id = await getOrCreateTagNode(db, 'Fictional orphan', 'obsidian', undefined, scope);
@@ -472,4 +518,39 @@ describe('Obsidian tag scope补偿', () => {
     scope.finish();
     expect(getNode(db, existing)?.is_superseded).toBe(0);
   });
+});
+
+
+it('preserves a tag adopted by a different SQLite connection immediately before cleanup', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const os = await import('node:os');
+  const { default: Sqlite } = await import('better-sqlite3');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scope-writer-'));
+  const file = path.join(root, 'scope.sqlite');
+  fs.writeFileSync(file, db.serialize());
+  db.close();
+  db = new Sqlite(file);
+  mockGetDb.mockReturnValue(db);
+  const other = new Sqlite(file);
+  const scope = createTagNodeScope(db);
+  const tag = await getOrCreateTagNode(db, 'Shared tag', 'fixture', undefined, scope);
+  const note = seedNode(other);
+  const transaction = db.transaction.bind(db);
+  let linkId: string | undefined;
+  const spy = vi.spyOn(db, 'transaction').mockImplementationOnce((fn => {
+    linkId = seedLink(other, note.id, tag, { auto: false })!.id;
+    return transaction(fn);
+  }) as typeof db.transaction);
+  try {
+    scope.finish();
+    expect(linkId).toBeTruthy();
+    expect(getNode(db, tag)?.is_superseded).toBe(0);
+    expect(db.prepare('SELECT deleted FROM links WHERE id=?').pluck().get(linkId)).toBe(0);
+  } finally {
+    spy.mockRestore();
+    other.close();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

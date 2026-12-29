@@ -25,11 +25,15 @@ const GROUP_KEY = `from_id, to_id, COALESCE(CASE WHEN json_valid(relation) THEN 
 
 export function runDuplicateLinkGc(db: Database.Database): { groups: number; deleted: number } {
   // relation 不是合法 JSON 的历史行按“无关系类型”分组（json_valid 保护），不会抛错。
+  // 起终点只出现一次的边不可能重复。先排除这类边，避免为全图解析 JSON、比较长备注。
   const groups = db.prepare(`
     SELECT from_id, to_id,
            COALESCE(CASE WHEN json_valid(relation) THEN json_extract(relation, '$[0].type') END, '') AS relation_type,
            COALESCE(note, '') AS note_key
-    FROM links WHERE deleted = 0
+    FROM links WHERE deleted = 0 AND (from_id, to_id) IN (
+      SELECT from_id, to_id FROM links WHERE deleted = 0
+      GROUP BY from_id, to_id HAVING COUNT(*) > 1
+    )
     GROUP BY ${GROUP_KEY} HAVING COUNT(*) > 1
     LIMIT ?
   `).all(MAX_GROUPS_PER_RUN) as Array<{ from_id: string; to_id: string; relation_type: string; note_key: string }>;

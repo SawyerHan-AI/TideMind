@@ -4,12 +4,15 @@ import { BrowserWindow } from 'electron';
 import WebSocket from 'ws';
 import { createLogger } from '../../../src/utils/logger.js';
 import { CacheManager } from './cache-manager.js';
+import { parseFetchedRows } from './reconciler-utils.js';
 import { parseCloudSyncVersion } from './local-apply.js';
 import { getOutboxItems, removeOutboxItem, markOutboxFailed, deadLetterOutboxItem, getOutboxCount as _getOutboxCount } from './outbox.js';
-import { getCloudAuth, getCloudBaseUrl, refreshTokenIfNeeded, updateCloudAuth } from './auth-client.js';
+import { getCloudBaseUrl, refreshPlanNow, refreshTokenIfNeeded, updateCloudAuth } from './auth-client.js';
 import { getActivityState } from '../activity-state.js';
 import { DesktopVectorSync } from './vector-sync.js';
-import { cancelActiveUplink, pumpUplink } from './uplink.js';
+import { cancelActiveUplink, clearUplinkBackoff, hasPendingUplink, pumpUplink } from './uplink.js';
+import { SyncWatch, WATCH_TIMEOUT_MS } from './sync-watch.js';
+import { SYNC_ANCHOR_HEADER, SYNC_SOURCE_HEADER, SYNC_WATCH_VERSION, SYNC_POLL_MS as POLL_INTERVAL_MS } from '../../../src/utils/sync-watch.js';
 import { isInitialSyncState } from './initial-sync-state.js';
 import { noteUnauthorized, reportUnauthorizedAndWait } from './unauthorized.js';
 import { abortActiveReconcile } from './reconcile-lock.js';
@@ -19,13 +22,20 @@ const DEVICE_LIMIT_RECHECK_INTERVAL_MS = 10 * 60 * 1000;
 const log = createLogger('cloud-sync');
 
 export type SyncStatus = 'idle' | 'syncing' | 'error' | 'offline';
+type SyncChange = Parameters<CacheManager['applyChanges']>[0][number];
 
-/**
- * 轮询兜底间隔(WebSocket 断开时使用)。
- * 注意:activity-state idle 时该 setInterval 会被 stop(start/stopPolling),
- * idle → active 切换时延迟 ACTIVE_RESUME_DELAY_MS 重启,避免回前台瞬间撞 SQL。
- */
-const POLL_INTERVAL_MS = 30_000;
+function completeAnchor(data: Record<string, number> | undefined): data is Record<string, number> {
+  return !!data && Number.isSafeInteger(data.version) && data.version >= 0
+    && Number.isSafeInteger(data.decay_generation) && data.decay_generation >= 0
+    && Number.isFinite(data.decay_base) && Number.isFinite(data.decay_damping);
+}
+
+interface SyncRound {
+  watch: SyncWatch | null;
+  revision: number;
+  requestAnchor: boolean;
+  anchor?: Record<string, number>;
+}
 
 /** 实时上行 pump 间隔(M6):脏集空时 pump 快速返回,开销小。本地写后最多此间隔即上行。 */
 const UPLINK_INTERVAL_MS = 3_000;
@@ -43,9 +53,8 @@ const WS_RECONNECT_MAX_MS = 30_000;
 const SYNC_FETCH_TIMEOUT_MS = 15_000;
 
 /**
- * start() 首次 syncOnce 瞬态失败后的重试延迟。首次 syncOnce 在 try 之外 throw
- * (refreshTokenIfNeeded 对网络错误/5xx 是 throw),若放任 reject 整条 start()
- * 中止,本会话云同步永久死亡。改为捕获 + 调度一次延迟重试,并照常建 WS/轮询/activity。
+ * 首次令牌刷新遇到网络错误或 5xx 会抛出异常。启动仍建立连接和活动订阅，
+ * 轮询暂停期间用同样的间隔重试。
  */
 const FIRST_SYNC_RETRY_MS = 30_000;
 
@@ -73,17 +82,26 @@ export class CloudSyncClient {
   private uplinkTimer: ReturnType<typeof setInterval> | null = null;
   private roleRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private deviceLimitRetryTimer: ReturnType<typeof setInterval> | null = null;
-  /** 上一次 maybeTriggerReconcile 是否真的改动了数据(有上传或下载)。 */
-  private reconcileChangedData = false;
   private wsEverAuthed = false;
+  private watch: SyncWatch | null = null;
+  private watchTimer: ReturnType<typeof setTimeout> | null = null;
+  private roleCheck: 'ready' | 'pending' | 'retry' = 'ready';
+  private roleAttempt = 0;
+  private catchupPending = false;
+  private planAttempt = 0;
+  private planRetryAt = Infinity;
+  private planReviewAt = Infinity;
   private status: SyncStatus = 'idle';
   private pullDrained = false;
+  private appliedChanges = false;
+  private vectorRescanPending = false;
 
   // WebSocket 相关
   private ws: WebSocket | null = null;
   private wsReconnectAttempts = 0;
   private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
+  private readonly isStopped = () => this.stopped;
 
   /**
    * connectWebSocket in-flight 互斥(镜像 syncInFlight 模式)。connectWebSocket 里
@@ -145,23 +163,24 @@ export class CloudSyncClient {
   async start(): Promise<void> {
     log.info('starting sync client');
     this.stopped = false;
-    if (this.stopped) return;
 
     // 注册/刷新设备并取回本机角色(是否主设备)。先于首次上行完成:主设备的整理结果要带着
     // 已注册的身份上传。失败不阻塞同步(保持已写入的角色),之后每 24 小时刷新一次。
     try {
       const role = await import('./primary-device.js');
+      if (this.stopped) return;
       role.evaluateLocalRole(this.db);
-      await role.syncRoleWithServer(this.db, { force: true });
+      const refresh = { force: true, cancelled: this.isStopped };
+      await role.syncRoleWithServer(this.db, refresh);
       if (this.stopped) return;
       this.roleRefreshTimer = setInterval(() => {
-        void role.syncRoleWithServer(this.db, { force: true });
+        void role.syncRoleWithServer(this.db, refresh);
       }, ROLE_REFRESH_INTERVAL_MS);
       this.roleRefreshTimer.unref?.();
       // 设备数超限时每 10 分钟复核一次:用户升级计划后不必打开账号页,本机也会自动加入。
       this.deviceLimitRetryTimer = setInterval(() => {
         if (getLastRegistrationOutcome()?.status !== 'device_limit') return;
-        void role.syncRoleOutcome(this.db, { force: true })
+        void role.syncRoleOutcome(this.db, refresh)
           .then((outcome) => { if (!this.stopped && outcome.status === 'registered') this.emitDataChanged(false); })
           .catch(() => undefined);
       }, DEVICE_LIMIT_RECHECK_INTERVAL_MS);
@@ -169,6 +188,7 @@ export class CloudSyncClient {
     } catch (e) {
       log.warn('device role sync failed:', (e as Error).message);
     }
+    if (this.stopped) return;
 
     // 首次同步 / 距上次 > 7 天 → 触发 reconcile。
     // 即使 buildLocalManifest 已优化(2026-05-20 PERF fix),其 SQL 仍是 better-sqlite3
@@ -176,11 +196,13 @@ export class CloudSyncClient {
     // 拉到首屏数据后再跑 reconcile;reconcile 是兜底对齐机制,延迟 10s 完全可接受。
     this.reconcileTimer = setTimeout(() => {
       this.reconcileTimer = null;
-      if (this.stopped) return;
-      this.maybeTriggerReconcile().catch(e => log.warn('reconcile trigger failed:', (e as Error).message));
+      if (this.stopped || this.slowRetryTimer) return;
+      this.maybeTriggerReconcile().then(({ changed }) => {
+        if (changed) this.notifyReconcileChanges();
+      }).catch(e => log.warn('reconcile trigger failed:', (e as Error).message));
     }, RECONCILE_TRIGGER_DELAY_MS);
 
-    // 首次 syncOnce 的 refreshTokenIfNeeded 在 _doSyncOnce 的 try 之外:网络错误 /
+    // 首次 syncOnce 的 refreshTokenIfNeeded 遇到网络错误 /
     // 5xx 是 throw 而非返回 null(auth-client),典型场景是断网/captive portal 下开机
     // 自启动且 access token 已过期(TTL 1h,隔夜唤醒必过期)。若任 reject 穿透 start(),
     // 后面的 WS / 轮询 / activity 订阅全部建不起来,本会话云同步永久死亡,直到用户
@@ -195,51 +217,37 @@ export class CloudSyncClient {
 
     if (this.stopped) return;
 
-    // 启动 WebSocket 实时通知
-    // P2-NEW-G: connectWebSocket 是 async，裸调用丢 Promise 会在上游触发
-    // unhandledRejection。加 .catch 兜底：记日志，并若未 stop 则进入退避重连。
-    this.connectWebSocket().catch(e => {
-      log.warn(`initial ws connect failed: ${(e as Error).message}`);
-      if (!this.stopped) this.scheduleReconnect();
-    });
-
-    // 保留轮询作为兜底（WebSocket 断开时仍能同步）。idle 状态下先不起,
-    // activity-state 切到 active 时再起;避免 idle 期间被 Chromium throttle 后,
-    // 切回前台时 timer queue 一次性 fire 多个 syncOnce()。
     const activity = getActivityState();
-    if (activity.getState() === 'active') {
-      this.startPolling();
-    }
+    this.startLiveSync();
 
-    // 订阅活动状态。idle → 停 30s 轮询、清 resume timer; active → 错峰恢复:
-    // 等 ACTIVE_RESUME_DELAY_MS 让 renderer 把 visibilitychange handler(3 个 IPC)
-    // 先跑完,再 syncOnce + restart 轮询,IPC 通道不被 SQL 卡。
+    // 系统唤醒与窗口重新显示都要补拉。连续收到恢复信号时只排一次，
+    // 让首屏 IPC 先跑完，再从本次补拉起算下一轮。
     this.unsubscribeActivity = activity.onChange((state) => {
-      if (state === 'idle') {
+      if (state === 'idle' || this.stopped || this.slowRetryTimer) {
         this.stopPolling();
         this.clearResumeTimer();
-      } else {
-        this.clearResumeTimer();
-        this.resumeTimer = setTimeout(() => {
-          this.resumeTimer = null;
-          if (this.stopped) return;
-          this.syncOnce().catch(e => log.error('resume sync error:', (e as Error).message));
-          this.startPolling();
-        }, ACTIVE_RESUME_DELAY_MS);
+        return;
       }
-    });
+      if (this.resumeTimer) return;
+      this.clearPollInterval();
+      this.resumeTimer = setTimeout(() => {
+        this.resumeTimer = null;
+        if (this.stopped || this.slowRetryTimer) return;
+        this.syncOnce().catch(e => log.error('resume sync error:', (e as Error).message));
+        this.startPolling();
+      }, ACTIVE_RESUME_DELAY_MS);
+    }, { includeWindowVisibility: true });
   }
 
   /**
-   * 首次 syncOnce 瞬态失败后,延迟重试一次。重试本身仍可能失败(再 throw),
-   * 但 _doSyncOnce 健康路径已被它内部 try/catch 兜住——这里只兜首次那次
-   * refreshTokenIfNeeded 在 try 之外的 throw。重试成功即正常,失败再排一次。
+   * 首次刷新令牌失败后延迟重试。后续令牌刷新仍失败时再排一次。
    */
   private scheduleFirstSyncRetry(): void {
-    if (this.stopped || this.firstSyncRetryTimer) return;
+    if (this.stopped || this.slowRetryTimer || this.firstSyncRetryTimer) return;
     this.firstSyncRetryTimer = setTimeout(() => {
       this.firstSyncRetryTimer = null;
-      if (this.stopped) return;
+      // 仅当 30 秒轮询确实会拉取时，才可由它接替启动重试。
+      if (this.stopped || this.slowRetryTimer || (this.intervalId && this.shouldPoll())) return;
       this.syncOnce().catch(e => {
         log.warn(`first-sync retry failed: ${(e as Error).message}`);
         this.scheduleFirstSyncRetry();
@@ -247,25 +255,67 @@ export class CloudSyncClient {
     }, FIRST_SYNC_RETRY_MS);
   }
 
+  /** 启动和慢重试恢复共用同一入口。慢重试期间不重建实时连接或高频轮询。 */
+  private startLiveSync(): void {
+    if (this.stopped || this.slowRetryTimer) return;
+    this.connectWebSocket().catch(e => {
+      log.warn(`ws connect failed: ${(e as Error).message}`);
+      this.scheduleReconnect();
+    });
+    if (getActivityState().getState() === 'active') this.startPolling();
+  }
+
+  private shouldPoll(): boolean {
+    // 隐藏窗口在系统唤醒后只追赶未完成的工作。手动对账已提交的
+    // 变更也要完成基础同步后才能触发向量重扫。
+    return !getActivityState().windowHidden || this.status !== 'idle' || this.vectorRescanPending;
+  }
+
+  private settled(): boolean {
+    return this.status === 'idle' && this.pullDrained && !this.vectorRescanPending
+      && !hasPendingUplink(this.db) && this.reconcileState().current
+      && !this.db.prepare('SELECT 1 FROM cloud_sync_dead_letters LIMIT 1').get();
+  }
+
+  private async pollOnce(): Promise<void> {
+    // Quota-blocked uploads can keep sync unsettled. They particularly need
+    // a fresh plan. Credential renewal already checks it after subscribing.
+    if (this.watch?.current() && !this.watch.renewalDue() && Date.now() + POLL_INTERVAL_MS > this.planReviewAt) {
+      this.checkWatchPlan(this.watch);
+    }
+    if (this.syncInFlight) return this.syncInFlight;
+    if (this.watch && this.roleCheck === 'retry') this.refreshWatchRole(this.watch);
+    const idle = this.settled();
+    if (idle && this.roleCheck === 'ready' && this.watch?.canSkip()) {
+      // Preserve account-page freshness, without advancing lastSyncedAt.
+      this.emitDataChanged(false);
+      return;
+    }
+    await this.syncOnce(idle);
+  }
+
   private startPolling(): void {
-    if (this.intervalId) return;
-    this.intervalId = setInterval(
-      () => this.syncOnce().catch(e => log.error('sync error:', (e as Error).message)),
-      POLL_INTERVAL_MS,
-    );
-    // M6 实时上行:短 interval pump 本地脏集(空时快速返回)。跟随 polling 生命周期 + activity-state,
-    // idle 时随 stopPolling 一起停,避免后台空转。
-    this.uplinkTimer = setInterval(
-      () => { void pumpUplink(this.db, () => this.stopped); },
+    if (this.intervalId || this.stopped || this.slowRetryTimer) return;
+    this.intervalId = setInterval(() => {
+      if (!this.shouldPoll()) return;
+      this.pollOnce().catch(e => log.error('sync error:', (e as Error).message));
+    }, POLL_INTERVAL_MS);
+    // 系统唤醒后后台仍可能有真实写入，切回前台时沿用已有的上行计时。
+    this.uplinkTimer ??= setInterval(
+      () => { void pumpUplink(this.db, this.isStopped); },
       UPLINK_INTERVAL_MS,
     );
   }
 
-  private stopPolling(): void {
+  private clearPollInterval(): void {
     if (this.intervalId) {
       clearInterval(this.intervalId);
       this.intervalId = null;
     }
+  }
+
+  private stopPolling(): void {
+    this.clearPollInterval();
     if (this.uplinkTimer) {
       clearInterval(this.uplinkTimer);
       this.uplinkTimer = null;
@@ -286,8 +336,7 @@ export class CloudSyncClient {
    * 只检查 nodes 是个老 bug — 如果 nodes 跑完但 links 失败,下次不会重试 links,
    * 用户数据永远对不齐。
    */
-  private async maybeTriggerReconcile(force = false): Promise<boolean> {
-    this.reconcileChangedData = false;
+  private reconcileState() {
     const lastNodes = this.readMetadata('cloud.last_reconcile_at_nodes');
     const lastLinks = this.readMetadata('cloud.last_reconcile_at_links');
 
@@ -298,7 +347,15 @@ export class CloudSyncClient {
       return Date.now() - t > 7 * 24 * 60 * 60 * 1000;
     };
 
-    if (!force && this.readMetadata('cloud.last_reconcile_status') === 'ok' && !stale(lastNodes) && !stale(lastLinks)) return true; // 两张表都新,跳过
+    const nodesStale = stale(lastNodes);
+    const linksStale = stale(lastLinks);
+    const current = !nodesStale && !linksStale && this.readMetadata('cloud.last_reconcile_status') === 'ok';
+    return { current, nodesStale, linksStale };
+  }
+
+  private async maybeTriggerReconcile(force = false): Promise<{ complete: boolean; changed: boolean }> {
+    const { current, nodesStale, linksStale } = this.reconcileState();
+    if (!force && current) return { complete: true, changed: false };
 
     // 上一次没有对齐完(配额不足、有记录被云端暂时拒收等)时不要每轮同步都全量重跑:
     // 自动对账至少间隔 10 分钟。手动强制对齐与失败记录恢复(force)不受限。
@@ -306,17 +363,17 @@ export class CloudSyncClient {
     // 只看上次尝试的时间:被取消的对账不写状态,不能因此每轮同步都重跑。
     if (!force && lastAttempt
       && Date.now() - new Date(lastAttempt).getTime() < RECONCILE_RETRY_MIN_INTERVAL_MS) {
-      return false;
+      return { complete: false, changed: false };
     }
 
     const isInitial = isInitialSyncState(this.db); // 只有"两个都从未跑过"才算首次
 
-    log.info(`triggering reconcile (isInitial=${isInitial}, nodes_stale=${stale(lastNodes)}, links_stale=${stale(lastLinks)})`);
+    log.info(`triggering reconcile (isInitial=${isInitial}, nodes_stale=${nodesStale}, links_stale=${linksStale})`);
     // 走全局互斥:与手动 force-reconcile 共享同一把锁,避免两个 reconciler 并发
     // 交错写同一组 metadata / 同一进度 channel;abort 也能命中本自动实例。
     const { runExclusive } = await import('./reconcile-lock.js');
     const { Reconciler } = await import('./reconciler.js');
-    if (this.stopped) return false;
+    if (this.stopped) return { complete: false, changed: false };
     try {
       this.db.prepare('INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
         .run('cloud.last_reconcile_attempt_at', new Date().toISOString());
@@ -328,13 +385,15 @@ export class CloudSyncClient {
     });
     if (!outcome.ok) {
       log.info('auto reconcile skipped: another reconcile already running');
-      return false;
+      return { complete: false, changed: false };
     }
-    this.reconcileChangedData = outcome.value.some(r => r.uploaded > 0 || r.downloaded > 0);
     for (const r of outcome.value) {
       log.info(`reconcile ${r.table}: uploaded=${r.uploaded} downloaded=${r.downloaded} conflicts=${r.conflicts} errors=${r.errors.length}`);
     }
-    return !this.stopped && outcome.value.length === 2 && outcome.value.every(r => r.errors.length === 0 && r.skipped === 0);
+    return {
+      complete: !this.stopped && outcome.value.length === 2 && outcome.value.every(r => r.errors.length === 0 && r.skipped === 0),
+      changed: outcome.value.some(r => r.uploaded > 0 || r.downloaded > 0),
+    };
   }
 
   private readMetadata(key: string): string | null {
@@ -350,6 +409,7 @@ export class CloudSyncClient {
 
   stop(): void {
     this.stopped = true;
+    this.catchupPending = false;
     if (this.roleRefreshTimer) {
       clearInterval(this.roleRefreshTimer);
       this.roleRefreshTimer = null;
@@ -391,10 +451,88 @@ export class CloudSyncClient {
    * 状态机:
    *   connecting → open → (send auth) → (recv auth_ok) → ready
    *                              → (recv auth_fail)      → close
-   *                              → 3s no ack             → close
+   *                              → auth ack timeout      → close
    */
   private wsAuthTimer: ReturnType<typeof setTimeout> | null = null;
   private wsAuthed = false;
+
+  private requestCatchup(): void {
+    if (this.stopped || this.slowRetryTimer) return;
+    if (this.syncInFlight) {
+      this.catchupPending = true;
+      return;
+    }
+    this.syncOnce().catch(e => log.error('sync catch-up failed:', (e as Error).message));
+  }
+
+  private clearWatch(): void {
+    if (this.watchTimer) clearTimeout(this.watchTimer);
+    this.watchTimer = null;
+    if (this.watch) this.vectorSync?.setAvailabilityWatch(false);
+    this.watch = null;
+    this.roleCheck = 'ready';
+  }
+
+  private armWatchTimeout(watch: SyncWatch): void {
+    if (this.watchTimer) clearTimeout(this.watchTimer);
+    this.watchTimer = setTimeout(() => {
+      if (this.watch !== watch) return;
+      this.disconnectWebSocket('sync watch timeout');
+      this.scheduleReconnect();
+      if (this.intervalId && this.shouldPoll()) this.requestCatchup();
+    }, WATCH_TIMEOUT_MS);
+    this.watchTimer.unref?.();
+  }
+
+  private updateVectorWatch(watch: SyncWatch): void {
+    if (this.watch === watch) this.vectorSync?.setAvailabilityWatch(this.roleCheck === 'ready' && watch.canSkip());
+  }
+
+  private refreshWatchRole(watch: SyncWatch): void {
+    // The startup registration predates the subscription. GET the current
+    // role without claiming a vacancy or refreshing last_seen by accident.
+    const attempt = ++this.roleAttempt;
+    this.roleCheck = 'pending';
+    this.updateVectorWatch(watch);
+    const cancelled = () => this.stopped || this.watch !== watch || attempt !== this.roleAttempt || !watch.current();
+    void import('./primary-device.js').then(async role => {
+      if (cancelled()) return;
+      const result = await role.fetchDeviceList(this.db, { automatic: true, cancelled });
+      if (cancelled()) return;
+      this.roleCheck = result.cloudNotUpgraded || result.registration === 'unavailable' ? 'retry' : 'ready';
+      this.updateVectorWatch(watch);
+    }).catch(() => { if (!cancelled()) this.roleCheck = 'retry'; });
+  }
+
+  private checkWatchPlan(watch: SyncWatch): void {
+    const attempt = ++this.planAttempt;
+    this.planRetryAt = Infinity;
+    this.planReviewAt = Infinity;
+    void refreshPlanNow('verify').catch(() => null).then(plan => {
+      if (this.watch !== watch || attempt !== this.planAttempt || this.stopped) return;
+      // A missed read does not consume the only notification of a new plan.
+      if (plan) this.planReviewAt = watch.nextReview();
+      else this.planRetryAt = Date.now() + POLL_INTERVAL_MS;
+    });
+  }
+
+  private receivePulse(frame: Record<string, unknown>): void {
+    const watch = this.watch;
+    if (!watch) return;
+    const changes = watch.pulse(frame);
+    if (!changes) {
+      this.clearWatch();
+      this.requestCatchup();
+      return;
+    }
+    this.armWatchTimeout(watch);
+    if (changes.vectors) this.vectorSync?.notifyAvailable();
+    if (changes.plan || Date.now() >= this.planRetryAt) this.checkWatchPlan(watch);
+    if (changes.data) {
+      this.refreshWatchRole(watch);
+      this.requestCatchup();
+    }
+  }
 
   private async connectWebSocket(): Promise<void> {
     // 互斥:并发调用(start / slowRetry / 手动 trigger)可能同时进入,会让 this.ws
@@ -402,33 +540,16 @@ export class CloudSyncClient {
     // (MAX_CONNECTIONS_PER_TOKEN=3),导致用户在快速重试场景下被服务端拒绝(4002)。
     // wsConnecting 守卫确保只有一条线能跨过下面 `await refreshTokenIfNeeded()` 的挂起点
     // 进入 new WebSocket;第二个并发进入直接早退,不会覆盖 this.ws。
+    if (this.stopped || this.slowRetryTimer) return;
     if (this.wsConnecting) {
       log.debug('ws connect already in flight, skipping concurrent entry');
       return;
     }
     this.wsConnecting = true;
     try {
-      // 先彻底解绑/关闭旧连接,再开新的。
-      // 竞态修复:旧实现只处理 OPEN/CONNECTING、且不清 wsAuthTimer——CLOSING 态的
-      // 旧 socket 保留全部 listener,其迟到的 close 事件会执行 `this.ws = null` +
-      // scheduleReconnect,把刚建好的新 socket 引用清掉、触发多余重连,产生孤儿
-      // socket(占用 MAX_CONNECTIONS_PER_TOKEN=3 配额 → 4002)。统一处理:无论旧
-      // socket 处于何种 readyState,一律先 removeAllListeners(切断它对 this 的影响)、
-      // 再 close、清 this.ws,并清掉它可能 armed 的 wsAuthTimer。
-      if (this.ws) {
-        log.debug('ws present before reconnect, detaching old socket');
-        const old = this.ws;
-        old.removeAllListeners();
-        try { old.close(1000, 'reconnect'); } catch { /* ignore */ }
-        this.ws = null;
-      }
-      if (this.wsAuthTimer) {
-        clearTimeout(this.wsAuthTimer);
-        this.wsAuthTimer = null;
-      }
-
+      this.disconnectWebSocket('reconnect');
       const token = await refreshTokenIfNeeded();
-      if (this.stopped) return;
+      if (this.stopped || this.slowRetryTimer) return;
       if (!token) {
         log.info('no token available, skipping ws connect');
         return;
@@ -454,24 +575,21 @@ export class CloudSyncClient {
         socket.on('open', () => {
           if (this.ws !== socket) return; // 旧 socket 的迟到 open,忽略
           log.info('ws opened, sending auth handshake');
-          // 立即发 auth message;服务端收到后应在 3 秒内回 auth_ok/auth_fail。
+          // 服务端要求 3 秒内收到首帧。收到后还要等待数据库完成撤销校验。
           try {
             let installationId: string | undefined;
             try { installationId = getInstallationId(this.db); } catch { /* 在线状态可缺省 */ }
-            socket.send(JSON.stringify({ type: 'auth', token, installation_id: installationId }));
+            socket.send(JSON.stringify({ type: 'auth', token, installation_id: installationId, sync_watch: SYNC_WATCH_VERSION }));
           } catch (e) {
             log.warn(`ws send auth failed: ${(e as Error).message}`);
           }
-          // 3 秒内没收到 auth_ok 就认为对端不支持新协议或卡死,close 重连。
-          // 服务端 handshake timeout 也是 3s,客户端给稍微长一点的容忍(3500ms)
-          // 避免两边同时 timeout 抢着 close。timer 闭包再次比对 socket 身份,
-          // 避免旧 socket armed 的 timer 在新 socket 尚未 auth 的窗口里 close 掉新连接。
+          // 只给已发出的认证请求留出一次冷启动时间，期间常规 HTTP 同步照常执行。
           this.wsAuthTimer = setTimeout(() => {
             if (this.ws === socket && !this.wsAuthed) {
               log.warn('ws auth ack timeout, closing');
               socket.close(4003, 'Auth ack timeout');
             }
-          }, 3_500);
+          }, SYNC_FETCH_TIMEOUT_MS);
         });
 
         socket.on('message', (data) => {
@@ -482,23 +600,33 @@ export class CloudSyncClient {
               // auth_ok = 新协议服务端; connected = 老协议服务端(legacy ?token=)。
               // 按当前我们不再传 query token,正常情况下应该看到 auth_ok。
               // 保留 connected 以防 roll-forward 时某些节点用旧服务端代码。
+              if (this.wsAuthed) return;
               this.wsAuthed = true;
               if (this.wsAuthTimer) {
                 clearTimeout(this.wsAuthTimer);
                 this.wsAuthTimer = null;
               }
               log.info(`ws authed (server msg=${msg.type})`);
-              this.wsReconnectAttempts = 0; // 重置退避
-              // 重连后主动取回主设备状态:断线期间的 primary_device_changed 通知已丢失。
-              // 首次连上时若启动阶段的注册失败过(离线启动)，这里补上；已注册则直接用缓存。
-              {
-                const force = this.wsEverAuthed;
+              const reconnect = this.wsEverAuthed || this.wsReconnectAttempts > 0;
+              this.wsReconnectAttempts = 0;
+              this.wsEverAuthed = true;
+              this.watch = msg.type === 'auth_ok' ? SyncWatch.accept(msg, baseUrl, token) : null;
+              if (this.watch) {
+                this.armWatchTimeout(this.watch);
+                this.refreshWatchRole(this.watch);
+                this.vectorSync?.notifyAvailable();
+                this.checkWatchPlan(this.watch);
+              } else {
                 void import('./primary-device.js')
-                  .then(role => role.syncRoleWithServer(this.db, { force }))
+                  .then(role => this.ws === socket ? role.syncRoleWithServer(this.db, { force: reconnect, cancelled: this.isStopped }) : undefined)
                   .catch(() => undefined);
               }
-              this.wsEverAuthed = true;
+              // Never rely on a snapshot taken before subscription.
+              if (reconnect || this.watch) this.requestCatchup();
+            } else if (msg.type === 'sync_watch') {
+              if (this.wsAuthed) this.receivePulse(msg);
             } else if (msg.type === 'auth_fail') {
+              this.clearWatch();
               log.warn(`ws auth_fail: reason=${msg.reason}`);
               // rate_limited(同 token 连接超限 MAX_CONNECTIONS_PER_TOKEN)不是凭据问题,
               // 用 1013(try again later)区分,close handler 走退避而不清零 attempts,
@@ -507,12 +635,13 @@ export class CloudSyncClient {
               socket.close(closeCode, 'auth_fail');
             } else if (msg.type === 'primary_device_changed') {
               if (!this.wsAuthed || typeof msg.primary_device_revision !== 'number') return;
+              this.receiveRevision(msg.watch_revision);
               const state = {
                 primaryDeviceId: typeof msg.primary_device_id === 'string' ? msg.primary_device_id : null,
                 revision: msg.primary_device_revision as number,
               };
               void import('./primary-device.js')
-                .then(role => role.applyPrimaryState(this.db, state))
+                .then(role => { if (this.ws === socket) role.applyPrimaryState(this.db, state, this.isStopped); })
                 .catch(e => log.warn('primary device update failed:', (e as Error).message));
             } else if (msg.type === 'changes_available') {
               if (!this.wsAuthed) {
@@ -521,10 +650,14 @@ export class CloudSyncClient {
                 return;
               }
               log.info(`ws: changes_available since_version=${msg.since_version}`);
-              // 收到通知，立即拉取
-              this.syncOnce().catch(e => log.error('ws-triggered sync error:', (e as Error).message));
+              this.receiveRevision(msg.watch_revision);
+              this.requestCatchup();
             }
           } catch (e) {
+            if (this.watch) {
+              this.clearWatch();
+              this.requestCatchup();
+            }
             log.warn('ws: failed to parse message', (e as Error).message);
           }
         });
@@ -538,6 +671,7 @@ export class CloudSyncClient {
           }
           this.ws = null;
           this.wsAuthed = false;
+          this.clearWatch();
           if (this.stopped) return;
           // 修复(2026-05-20 Audit F-6):任何 auth-related close 都尝试 refresh 一次。
           // - code 4401(服务端自定义)= token 过期,显式刷新后立即重连。
@@ -562,6 +696,7 @@ export class CloudSyncClient {
 
         socket.on('error', (err) => {
           if (this.ws !== socket) return;
+          this.clearWatch();
           log.warn(`ws error: ${err.message}`);
           // error 事件后会触发 close，由 close 处理重连
         });
@@ -578,8 +713,15 @@ export class CloudSyncClient {
     }
   }
 
+  private receiveRevision(revision: unknown): void {
+    if (!this.watch) return;
+    const result = this.watch.change(revision);
+    if (!result) this.clearWatch();
+    else if (result === 'gap') this.refreshWatchRole(this.watch);
+  }
+
   private scheduleReconnect(): void {
-    if (this.stopped || this.wsReconnectTimer) return;
+    if (this.stopped || this.slowRetryTimer || this.wsReconnectTimer) return;
 
     const delay = Math.min(
       WS_RECONNECT_BASE_MS * Math.pow(2, this.wsReconnectAttempts),
@@ -602,7 +744,8 @@ export class CloudSyncClient {
     }, delay);
   }
 
-  private disconnectWebSocket(): void {
+  private disconnectWebSocket(reason?: string): void {
+    this.clearWatch();
     if (this.wsReconnectTimer) {
       clearTimeout(this.wsReconnectTimer);
       this.wsReconnectTimer = null;
@@ -612,13 +755,14 @@ export class CloudSyncClient {
       this.wsAuthTimer = null;
     }
     if (this.ws) {
-      // F2 修复:必须先 removeAllListeners 再 close。
-      // close 会触发 'close' 事件 → 默认 close handler 调 scheduleReconnect,
-      // 让"我们主动断"被当成"非预期断"重连。startSlowRetry 路径下这会导致慢重试
-      // 和 ws 重连并行,持续拒绝刷日志(同上方 startSlowRetry 注释中描述的 M29 场景)。
-      this.ws.removeAllListeners();
-      this.ws.close();
+      const old = this.ws;
       this.ws = null;
+      // 主动断开不能触发重连。ws 在握手期间 close 会在下个 tick 发送 error，
+      // 解绑业务回调后仍需接住这个事件，否则 EventEmitter 会抛到主进程。
+      old.removeAllListeners();
+      old.on('error', (error) => log.debug(`detached ws: ${error.message}`));
+      if (reason) old.close(1000, reason);
+      else old.close();
     }
     this.wsAuthed = false;
   }
@@ -634,7 +778,7 @@ export class CloudSyncClient {
    * 还是正确的(都 await 同一个底层),但引用比较失败,而且每个 caller 都多一个 microtask
    * tick。直接 return 原 Promise 引用更省、更可断言。
    */
-  syncOnce(): Promise<void> {
+  syncOnce(requestAnchor = false): Promise<void> {
     if (this.syncInFlight) return this.syncInFlight;
     // F16 (audit-7) 防御式写法:先拿到 chained promise → 立刻赋给 syncInFlight,
     // 再 return。原写法 `const p = ...finally(); this.syncInFlight = p` 看似等价
@@ -642,79 +786,109 @@ export class CloudSyncClient {
     // 取决于读者脑补 microtask 顺序。这里改成"先创建 chained promise,赋给 field,
     // 同一个 chained promise 返回",finally 闭包通过引用 promise 自己比对 (而不是
     // 闭包外的 p) 让代码读起来意图更明确。
-    const promise: Promise<void> = this._doSyncOnce().finally(() => {
-      if (this.syncInFlight === promise) this.syncInFlight = null;
+    const promise: Promise<void> = this._doSyncOnce(requestAnchor).finally(() => {
+      if (this.syncInFlight !== promise) return;
+      this.syncInFlight = null;
+      if (this.catchupPending) {
+        this.catchupPending = false;
+        this.requestCatchup();
+      }
     });
     this.syncInFlight = promise;
     return promise;
   }
 
-  private async _doSyncOnce(): Promise<void> {
-    // stop check 三处:入口 / token refresh 后 / pushOutbox 之后。
-    // before-quit 流程是同步的,但 in-flight await 的 promise 还在 event loop
-    // 队列里;进程退出前会 drain 一次,如果不挡 stopped 就会继续往 closeClientDb
-    // 之后的 db 写,日志爆"database is closed"。
+  private async _doSyncOnce(requestAnchor: boolean): Promise<void> {
+    // 退出时仍可能有网络请求未完成。每个异步阶段结束后先检查 stopped，
+    // 防止访问已经关闭的数据库或给新账号发送上一会话的通知。
     if (this.stopped) return;
-    const token = await refreshTokenIfNeeded();
+    const round: SyncRound = { watch: this.watch, revision: this.watch?.revision ?? 0, requestAnchor };
+    round.watch?.invalidate();
+    let token: string | null;
+    try {
+      token = await refreshTokenIfNeeded();
+    } catch (error) {
+      if (this.stopped) return;
+      // 仍向调用方抛出以触发启动重试，避免 IPC 把首次刷新失败看成 idle。
+      this.status = 'error';
+      this.syncNotReady = false;
+      this.lastErrorMessage = error instanceof Error ? error.message : String(error);
+      this.emitDataChanged(false);
+      throw error;
+    }
     if (this.stopped) return;
     if (!token) { this.status = 'offline'; return; }
+    if (this.watch && !this.watch.current()) {
+      this.disconnectWebSocket('session changed');
+      this.scheduleReconnect();
+    }
 
     this.status = 'syncing';
+    this.appliedChanges = false;
     try {
       // M9:outbox 上行死链已断 —— enqueueOutbox 自 M0 删 mcp-router 后无任何调用,
       // local_outbox 永空、pushOutbox 永远空跑。实时上行走 M6 uplink(脏集)。
       // outbox.ts/pushOutbox/server /outbox 物理删除 + UI 切 cloud_dirty 见 backlog。
       // M6:pull 前先把本地脏集实时上行,确保 pull 拿到的是上行后状态(也兜底 uplinkTimer)。
-      const uplinked = await pumpUplink(this.db, () => this.stopped);
+      const uplinked = await pumpUplink(this.db, this.isStopped);
       if (this.stopped) return;
-      const pulled = await this.pullChanges(token);
+      this.appliedChanges = uplinked > 0;
+      round.requestAnchor &&= !this.appliedChanges && !this.catchupPending;
+      await this.pullChanges(token, round);
       if (this.stopped) return;
-      // M8.5:pull 后拉云端 generation 锚点,本地 lazy 重算 A 类代谢(heat/maturity)到 G。
-
-      if (this.stopped) return;
-      if (!this.pullDrained) { this.status = 'syncing'; this.emitDataChanged(uplinked > 0 || pulled > 0); return; }
+      // 一次合法下拉已证明账号可用。超过单轮上限时也要恢复正常轮询，
+      // 避免等到一小时后的下次探测才能继续拉取。
+      this.syncNotReady = false;
+      this.cloudNotAvailable = false;
+      this.lastErrorMessage = null;
+      if (this.slowRetryTimer) {
+        clearInterval(this.slowRetryTimer);
+        this.slowRetryTimer = null;
+        this.startLiveSync();
+      }
+      if (!this.pullDrained) { this.reportSyncChanges(); return; }
       await this.retryDeadLetters(token);
       if (this.stopped) return;
       const pendingBefore = this.db.prepare('SELECT count(*) AS n FROM cloud_sync_dead_letters').get() as { n: number };
       // Recovery is allowed before the completion gate, including missing parents.
-      const reconciled = await this.maybeTriggerReconcile(pendingBefore.n > 0);
+      const reconciliation = await this.maybeTriggerReconcile(pendingBefore.n > 0);
       if (this.stopped) return;
+      this.appliedChanges ||= reconciliation.changed;
       if (pendingBefore.n > 0) await this.retryDeadLetters(token);
       if (this.stopped) return;
       const pending = this.db.prepare('SELECT count(*) AS n FROM cloud_sync_dead_letters').get() as { n: number };
-      const target = await this.refreshGenerationAnchor(token);
+      // Reuse only a proven empty snapshot. Recovery, reconciliation and
+      // concurrent changes still require an independent, newer target.
+      const target = round.anchor && !this.catchupPending && !this.appliedChanges
+        && pendingBefore.n === 0 && pending.n === 0 && reconciliation.complete
+        && !this.vectorRescanPending && !hasPendingUplink(this.db)
+        ? this.applyGenerationAnchor(round.anchor)
+        : await this.refreshGenerationAnchor(token, round);
       if (this.stopped) return;
-      if (!reconciled || pending.n > 0 || this.cacheManager.getLastSyncedVersion() < target.version) {
+      if (!reconciliation.complete || pending.n > 0 || this.cacheManager.getLastSyncedVersion() < target.version) {
         this.status = pending.n > 0 ? 'error' : 'syncing';
         this.lastErrorMessage = pending.n > 0 ? `${pending.n} sync rows await recovery` : null;
-        // 没对齐完不等于数据变了:只有本轮确实上传、下载或恢复了记录,才让界面重拉数据。
-        // 否则长期对不齐的账号(配额不足、有记录被云端暂时拒收)会每 30 秒全量刷新一次。
-        this.emitDataChanged(uplinked > 0 || pulled > 0 || this.reconcileChangedData || pending.n !== pendingBefore.n);
+        this.reportSyncChanges();
         return;
       }
       this.status = 'idle';
-      // 同步成功 → 重置错误标志（可能是之前的瞬时故障）
-      this.syncNotReady = false;
-      this.cloudNotAvailable = false;
-      this.lastErrorMessage = null;
-
       // Audit-3 F8 修复:不再直接修改 getCloudAuth() 返回的对象(现在是 clone,改了也不持久化)。
       // 走 updateCloudAuth → 内部走 saveAuthToDisk,保证内存与 keychain 一致。
       updateCloudAuth({ lastSyncedAt: new Date().toISOString() });
 
-      // 只在真有 uplink/pull 变更时才追加 'nodes'/'links' scope。0 变更的 30s 轮询
-      // (active 云用户每 30s 必发)只刷 'cloud' 状态条,不触发 renderer 全量重拉
-      // (nodes:list / nodes:graph)——后者在 8w+ links 库上是周期性主线程 SQL 压力 +
-      // 图谱力导向每 30s 抖动一次的来源。
-      this.emitDataChanged(uplinked > 0 || pulled > 0);
+      this.reportSyncChanges();
 
-      // Basic sync is complete: independently transfer compatible client-generated vectors.
-      // Bootstrap only restores cache; background generation follows the local device role.
+      // 未完成的轮次也可能已经提交数据，完成基础同步后再统一重扫向量。
       this.vectorSync ??= new DesktopVectorSync(this.db);
-      this.vectorSync.kick(uplinked > 0 || pulled > 0);
+      this.vectorSync.kick(this.vectorRescanPending);
+      this.vectorRescanPending = false;
+      if (round.watch && this.watch === round.watch && !this.catchupPending && this.settled()) {
+        round.watch.confirm(round.revision);
+        this.updateVectorWatch(round.watch);
+      }
     } catch (e) {
       if (this.stopped) return;
-      const msg = (e as Error).message;
+      const msg = e instanceof Error ? e.message : String(e);
       this.lastErrorMessage = msg;
       // Audit-3 F13 修复:catch 入口先清 syncNotReady。之前只在 404 分支 set true,
       // 不在其他分支 set false → 一旦命中 404,后续即便服务端恢复 + 网络抖了一下进了
@@ -733,11 +907,20 @@ export class CloudSyncClient {
         this.status = 'error';
       }
       log.error('sync failed:', msg);
-      // 失败路径也需要通知 UI(状态条),否则 renderer 只能看到 syncClient 被创建时的
-      // 'idle' 初始值,误以为 sync 已成功开启(尤其是 start() fire-and-forget 之后)。
-      // 但失败时没有数据变更,只刷 'cloud' scope,不触发全量重拉。
-      this.emitDataChanged(false);
+      this.reportSyncChanges();
     }
+  }
+
+  /** 延时和手动对账独立于当前轮次。先通知界面，待本客户端确认基础同步完成后再重扫向量。 */
+  notifyReconcileChanges(): void {
+    if (!this.stopped) this.reportSyncChanges(true);
+  }
+
+  // 一轮中较早的短事务可能已经提交，即使下一页或版本查询随后失败。
+  // 空轮询只刷新云端状态，避免触发图谱全量重拉。
+  private reportSyncChanges(changed = this.appliedChanges): void {
+    this.vectorRescanPending ||= changed;
+    this.emitDataChanged(changed);
   }
 
   /**
@@ -757,34 +940,40 @@ export class CloudSyncClient {
     this.slowRetryTimer = setInterval(() => {
       if (this.stopped) return;
       log.info('cloud_not_available slow-retry: probing...');
-      this.syncOnce().then(() => {
-        if (this.stopped) return;
-        // 如果这次成功(cloudNotAvailable 被置 false),恢复正常轮询
-        if (!this.cloudNotAvailable) {
-          if (this.slowRetryTimer) {
-            clearInterval(this.slowRetryTimer);
-            this.slowRetryTimer = null;
-          }
-          // 仅在 active 时恢复轮询;idle 时由 activity-state 'became-active' 路径接管。
-          if (getActivityState().getState() === 'active') {
-            this.startPolling();
-          }
-          // 修复 M29(2026-05-09):startSlowRetry 进入时调用了 disconnectWebSocket,
-          // 历史上恢复后**不重连 ws**,UI 显示 offline 长达 1 小时(到下次 slow
-          // retry 前)。这里探测成功后立刻重连 ws,与 syncOnce 的健康路径一致。
-          // 失败时续上退避重连链(不能只记日志):否则恢复瞬间 token 又抖一下就让 ws
-          // 永久死亡,只剩轮询。
-          this.connectWebSocket().catch(e => {
-            log.warn(`ws reconnect after slow-retry recovery failed: ${(e as Error).message}`);
-            if (!this.stopped) this.scheduleReconnect();
-          });
-          log.info('cloud_not_available recovered, resumed normal sync + ws');
-        }
-      }).catch((e) => log.warn(`slow-retry probe failed: ${(e as Error).message}`));
+      this.syncOnce().catch((e) => log.warn(`slow-retry probe failed: ${(e as Error).message}`));
     }, ONE_HOUR);
   }
 
-  async pullChanges(token: string): Promise<number> {
+  /** 同一页分批提交。普通下拉把失败交给持久化重试队列，恢复时遇到失败则留到下轮。 */
+  private async applyPage(changes: SyncChange[], token: string, recovery = false): Promise<boolean> {
+    const pending = recovery ? this.db.prepare(
+      'SELECT sync_version FROM cloud_sync_dead_letters WHERE resource_table=? AND resource_id=?',
+    ).pluck() : null;
+    for (let offset = 0; offset < changes.length; offset += 25) {
+      if (this.stopped) return false;
+      let items = changes.slice(offset, offset + 25);
+      if (pending) {
+        // 批量请求期间对账可能已完成，或失败记录已更新。不要再写陈旧响应。
+        items = items.filter(change => {
+          const version = pending.get(change.table, change.data.id);
+          return typeof version === 'number' && change.sync_version >= version;
+        });
+        if (!items.length) continue;
+      }
+      const applied = await this.cacheManager.applyChanges(items, token, false);
+      this.appliedChanges ||= applied > 0;
+      if (recovery && applied < items.length) return false;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return !this.stopped;
+  }
+
+  private verifySyncSource(response: Response, round?: SyncRound): void {
+    if (!round?.watch || this.watch !== round.watch) return;
+    if (response.headers?.get(SYNC_SOURCE_HEADER) !== round.watch.source) this.clearWatch();
+  }
+
+  async pullChanges(token: string, round?: SyncRound): Promise<number> {
     this.pullDrained = false;
     // 修复 (2026-05-19): 必须 loop 直到 has_more=false。
     // 原实现单次 fetch limit=100 后直接 return 丢弃 has_more,服务端一次截 100 条剩余
@@ -809,78 +998,97 @@ export class CloudSyncClient {
       // AbortSignal.timeout:undici 默认 ~300s,黑洞网络下单页 fetch 会挂死整条
       // syncInFlight(trigger-sync / set-sync-enabled IPC 一起卡)。15s 超时后归
       // transient,下一轮轮询重试。
+      const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+      const requestAnchor = round?.requestAnchor && pages === 1;
+      if (requestAnchor) headers[SYNC_ANCHOR_HEADER] = '1';
       const res = await fetch(`${base}/api/v1/sync/pull?since_version=${sinceVersion}&limit=${limit}`, {
-        headers: { 'Authorization': `Bearer ${token}` },
+        headers,
         signal: AbortSignal.timeout(SYNC_FETCH_TIMEOUT_MS),
       });
       if (this.stopped) break;
       if (!res.ok) {
         if (res.status === 403) {
           const body = await res.json().catch(() => ({}));
-          if (body.error === 'cloud_not_available') {
+          if (this.stopped) break;
+          if (body?.error === 'cloud_not_available') {
             throw new Error('cloud_not_available');
           }
         }
         noteUnauthorized(res.status);
         throw new Error(`Pull failed: ${res.status}`);
       }
+      this.verifySyncSource(res, round);
       const data = await res.json();
       if (this.stopped) break;
-      if (!Array.isArray(data.changes) || data.changes.length > limit || typeof data.has_more !== 'boolean') {
+      if (!Array.isArray(data?.changes) || data.changes.length > limit || typeof data.has_more !== 'boolean'
+        || (data.has_more && !data.changes.length)) {
         throw new Error('Invalid sync pull page');
       }
-      type PullChange = Parameters<CacheManager['applyChanges']>[0][number];
-      const changes: PullChange[] = data.changes.map((change: Omit<PullChange, 'sync_version'> & { sync_version: unknown }) => {
+      const anchor = data.anchor;
+      if (round && requestAnchor && data.changes.length === 0
+        && completeAnchor(anchor) && anchor.version <= sinceVersion) {
+        round.anchor = anchor;
+      }
+      const changes: SyncChange[] = data.changes.map((change: Omit<SyncChange, 'sync_version'> & { sync_version: unknown }) => {
         const version = parseCloudSyncVersion(change.sync_version);
-        if (version === null) throw new Error('Invalid sync row version');
-        return { ...change, sync_version: version };
-      }).sort((a: PullChange, b: PullChange) => a.sync_version - b.sync_version);
-      if (changes.length > 0) {
-        for (let offset = 0; offset < changes.length; offset += 25) {
-          if (this.stopped) return totalPulled;
-          await this.cacheManager.applyChanges(changes.slice(offset, offset + 25), token, false);
-          await new Promise<void>(resolve => setImmediate(resolve));
-          if (this.stopped) return totalPulled;
+        if (version === null || version <= sinceVersion
+          || (change.data?.sync_version !== undefined && parseCloudSyncVersion(change.data.sync_version) !== version)) {
+          throw new Error('Invalid sync row version');
         }
-        this.cacheManager.setLastSyncedVersion(Math.max(sinceVersion, ...changes.map(change => change.sync_version)));
+        return { ...change, sync_version: version };
+      }).sort((a: SyncChange, b: SyncChange) => a.sync_version - b.sync_version);
+      if (changes.length > 0) {
+        if (!(await this.applyPage(changes, token)) || this.stopped) return totalPulled;
+        this.cacheManager.setLastSyncedVersion(changes[changes.length - 1].sync_version);
         totalPulled += changes.length;
       }
-      // 修复(2026-05-20 Audit F-1):
-      // 原条件 `!data.has_more || data.changes.length === 0` 在服务端意外返回
-      // `{changes:[], has_more:true}` 时会让客户端永远卡住(cursor 不推进 + 不再轮询)。
-      // 实际服务端走 slice(0,limit) 保证 has_more=true 时 changes 非空,但靠不变量
-      // 不如靠 has_more 单一信号。
-      // 单独退出条件:`!data.has_more` — has_more=true && 0 changes 的边界状态
-      // 让 MAX_PAGES 兜底(下一轮 fetch 会再发,sinceVersion 不变,服务端继续返回相同
-      // 空页 → MAX_PAGES 退出,避免死循环)。
       if (!data.has_more) { this.pullDrained = true; break; }
-      // 若 has_more=true 但 cursor 未推进(应用层没改 sinceVersion),也及时退出
-      // 防御无限循环;下次 syncOnce 重试。
-      if (data.changes.length === 0) {
-        log.warn(`pullChanges: server returned has_more=true with 0 changes (sinceVersion=${sinceVersion}); breaking to avoid stall`);
-        break;
-      }
     }
     if (totalPulled > 0) log.info(`pulled ${totalPulled} changes across ${pages} page(s)`);
     return totalPulled;
   }
 
-  private async refreshGenerationAnchor(token: string): Promise<{version:number}> {
-    const response = await fetch(`${getCloudBaseUrl()}/api/v1/sync/version`,{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(SYNC_FETCH_TIMEOUT_MS)});
-    if (!response.ok) { noteUnauthorized(response.status); throw new Error(`Sync version failed: ${response.status}`); }
+  private async refreshGenerationAnchor(token: string, round: SyncRound): Promise<{ version: number }> {
+    const response = await fetch(`${getCloudBaseUrl()}/api/v1/sync/version`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(SYNC_FETCH_TIMEOUT_MS),
+    });
+    if (this.stopped) return { version: 0 };
+    if (!response.ok) {
+      noteUnauthorized(response.status);
+      throw new Error(`Sync version failed: ${response.status}`);
+    }
+    this.verifySyncSource(response, round);
     const data = await response.json();
-    if (this.stopped) return {version:0};
-    if (!Number.isSafeInteger(data.version) || data.version < 0) throw new Error('Invalid sync version');
+    if (this.stopped) return { version: 0 };
+    if (round.watch && this.watch === round.watch && !completeAnchor(data)) this.clearWatch();
+    return this.applyGenerationAnchor(data);
+  }
+
+  private applyGenerationAnchor(data: Record<string, number>): { version: number } {
+    if (!Number.isSafeInteger(data?.version) || data.version < 0) throw new Error('Invalid sync version');
+
+    // A no-op poll must not write WAL frames or invalidate the desktop's read caches.
     this.db.transaction(() => {
-      const generation = Number(data.decay_generation);
-      if (Number.isSafeInteger(generation) && generation >= 0) {
-        const previous = Number(this.readMetadata('cloud.decay_generation') ?? 0);
-        this.db.prepare('INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)').run('cloud.decay_generation',String(Math.max(previous,generation)));
+      const current = new Map(this.db.prepare(`
+        SELECT key, value FROM metadata
+        WHERE key IN ('cloud.decay_generation', 'cloud.decay_base', 'cloud.decay_damping')
+      `).raw().all() as Array<[string, string]>);
+      const save = (key: string, value: number) => {
+        if (current.get(key) !== String(value)) {
+          this.db.prepare('INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)').run(key, String(value));
+        }
+      };
+      const generation = parseCloudSyncVersion(data.decay_generation);
+      if (generation !== null) {
+        const previous = parseCloudSyncVersion(current.get('cloud.decay_generation')) ?? 0;
+        save('cloud.decay_generation', Math.max(previous, generation));
       }
-      for (const name of ['decay_base','decay_damping']) if (typeof data[name] === 'number' && Number.isFinite(data[name]))
-        this.db.prepare('INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)').run(`cloud.${name}`,String(data[name]));
+      for (const name of ['decay_base', 'decay_damping']) {
+        if (Number.isFinite(data[name])) save(`cloud.${name}`, data[name]);
+      }
     })();
-    return {version:data.version};
+    return { version: data.version };
   }
 
   private async retryDeadLetters(token: string): Promise<void> {
@@ -890,25 +1098,20 @@ export class CloudSyncClient {
       for (let offset = 0; offset < ids.length; offset += 200) {
         if (this.stopped) return;
         const url = new URL(`${getCloudBaseUrl()}/api/v1/sync/bulk-fetch`);
-        url.searchParams.set('table',table); url.searchParams.set('ids',ids.slice(offset, offset + 200).join(','));
+        const batch = ids.slice(offset, offset + 200);
+        url.searchParams.set('table', table);
+        url.searchParams.set('ids', batch.join(','));
         const response = await fetch(url,{headers:{Authorization:`Bearer ${token}`},signal:AbortSignal.timeout(SYNC_FETCH_TIMEOUT_MS)});
         if (this.stopped) return;
         if (!response.ok) { noteUnauthorized(response.status); throw new Error(`Dead-letter fetch failed: ${response.status}`); }
         const data = await response.json();
         if (this.stopped) return;
-        if (!Array.isArray(data.items)) throw new Error('Invalid dead-letter recovery response');
-        const changes = data.items.map((row: Record<string, unknown>) => {
+        const changes = parseFetchedRows(data?.items, batch).map(row => {
           const version = parseCloudSyncVersion(row.sync_version);
           if (version === null) throw new Error('Invalid sync row version');
           return { table, action: 'upsert', data: row, sync_version: version };
         });
-        for (let itemOffset = 0; itemOffset < changes.length; itemOffset += 25) {
-          if (this.stopped) return;
-          const items = changes.slice(itemOffset, itemOffset + 25);
-          const applied = await this.cacheManager.applyChanges(items,token,false);
-          if (applied < items.length) return;
-          await new Promise<void>(resolve => setImmediate(resolve));
-        }
+        if (!(await this.applyPage(changes, token, true))) return;
       }
     }
   }
@@ -970,15 +1173,33 @@ export class CloudSyncClient {
     }
 
     // 解析服务端 per-item 结果。旧版服务端只返 { processed },新版还返 results。
-    // 没有 results 字段时回退为"全部删除"(旧行为) —— 服务端升级后自动启用精确删除。
+    // 旧版只有 processed 与本批条数完全一致才算成功。先校验每项，避免部分删队后才发现回执损坏。
     //
     // v0.2.25 新增 'quota_exhausted':item 保留在 outbox 但**不增加 retry_count**。
     // 避免配额耗尽的合法记忆在 5 次推送后被 dead-letter。用户升级 Pro 后
     // 这些 items 仍可被重新推上去。
     type ItemResult = { index: number; status: 'ok' | 'skipped' | 'failed' | 'quota_exhausted'; error?: string };
-    const data = await res.json().catch(() => ({ processed: 0 })) as { processed: number; results?: ItemResult[] };
+    const data = await res.json().catch(() => null) as { processed: number; results?: ItemResult[] } | null;
 
     if (this.stopped) return 0;
+    if (!data || !Number.isSafeInteger(data.processed) || data.processed < 0) {
+      throw new Error('Invalid outbox acknowledgement');
+    }
+    if (data.results === undefined) {
+      if (data.processed !== validItems.length) throw new Error('Incomplete outbox acknowledgement');
+    } else {
+      const seen = new Set<number>();
+      if (!Array.isArray(data.results) || data.results.length !== validItems.length
+        || data.results.some(r => {
+          if (!r || !Number.isSafeInteger(r.index) || r.index < 0 || r.index >= validItems.length || seen.has(r.index)
+            || !['ok', 'skipped', 'failed', 'quota_exhausted'].includes(r.status)
+            || (r.error !== undefined && typeof r.error !== 'string')) return true;
+          seen.add(r.index);
+          return false;
+        }) || data.results.filter(r => r.status === 'ok').length !== data.processed) {
+        throw new Error('Invalid per-item outbox acknowledgement');
+      }
+    }
 
     let removed = 0;
     let failed = 0;
@@ -1004,7 +1225,7 @@ export class CloudSyncClient {
         }
       }
     } else {
-      // 老服务端:假设全部成功,保持原行为(只对发出去的 validItems 删除)
+      // 老服务端已确认本批全部成功。
       for (const item of validItems) {
         removeOutboxItem(this.db, item.id);
         removed++;
@@ -1014,12 +1235,6 @@ export class CloudSyncClient {
     log.info(`pushed ${validItems.length} outbox items: removed=${removed} failed=${failed} deadLettered=${deadLettered + corruptedIds.length} quotaExhausted=${quotaExhausted}`);
     return removed;
   }
-
-  /**
-   * M8.5:拉云端 generation 锚点(/sync/version 的 decay_generation),本地把 active 节点
-   * heat/maturity lazy 重算到 G。withApplyGuard 抑制上行(派生衰减非用户写,不进 cloud_dirty)。
-   * 失败静默,下次 sync 重试。
-   */
 
   /**
    * 广播 data-changed。dataChanged=true 时附 'nodes'/'links' scope 触发 renderer
@@ -1056,6 +1271,9 @@ export function destroySyncClient(): void {
     instance.stop();
     instance = null;
     log.info('sync client destroyed');
+  } else {
+    // 设置页可单独启动手动对账。登出、切换账号、退出时仍需阻止迟到的下载。
+    abortActiveReconcile();
   }
 }
 
@@ -1073,9 +1291,10 @@ export async function triggerSync(): Promise<{ success: boolean; error?: string;
   // 则返 destroyed_during_sync 让 caller 知道是中途取消而非真失败。
   const inst = instance;
   if (!inst) return { success: false, error: 'not_initialized' };
+  clearUplinkBackoff(inst.getDb());
   await inst.syncOnce();
 
-  if (!instance) {
+  if (instance !== inst) {
     return { success: false, error: 'destroyed_during_sync' };
   }
   if (inst.cloudNotAvailable) {

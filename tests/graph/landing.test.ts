@@ -20,23 +20,24 @@ vi.mock('../../src/llm/link-judge.js', () => ({
   refineLinkTypeAsync: vi.fn().mockResolvedValue(undefined),
 }));
 
-vi.mock('../../src/graph/maturity.js', () => ({
-  updateConnectivity: vi.fn(),
-  computeMaturityScore: vi.fn().mockReturnValue(0.5),
-  refreshMaturityScore: vi.fn(),
-}));
+vi.mock('../../src/graph/maturity.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/graph/maturity.js')>();
+  return { ...actual, updateConnectivity: vi.fn(actual.updateConnectivity) };
+});
 
 import type Database from 'better-sqlite3';
 import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js';
 import { findLandingConnections } from '../../src/graph/landing.js';
+import { updateConnectivity } from '../../src/graph/maturity.js';
 import { searchVectors } from '../../src/db/vectors.js';
-import { l2DistanceToSimilarity } from '../../src/utils/similarity.js';
+import { getNode } from '../../src/db/nodes.js';
 
 let db: Database.Database;
 
 beforeEach(() => {
   db = setupTestDb();
   vi.mocked(searchVectors).mockReturnValue([]);
+  vi.mocked(updateConnectivity).mockClear();
 });
 
 // ===== 基本行为 =====
@@ -79,6 +80,14 @@ describe('findLandingConnections', () => {
     expect(result.action).toBe('merge');
     expect(result.mergeTarget).toBe(existing.id);
     expect(result.confirmedLinks).toHaveLength(0);
+  });
+
+  it('自定义去重门槛低于待确认门槛时，仍优先检查合并', () => {
+    const source = seedNode(db);
+    const target = seedNode(db);
+    vi.mocked(searchVectors).mockReturnValueOnce([{ id: target.id, distance: 1 }]);
+    const result = findLandingConnections(db, source.id, new Float32Array(3072), { dedupThreshold: 0.45 });
+    expect(result).toMatchObject({ action: 'merge', mergeTarget: target.id });
   });
 
   it('should create confirmed links for candidates above landing threshold (0.80)', () => {
@@ -168,6 +177,7 @@ describe('findLandingConnections', () => {
     const result = findLandingConnections(db, node.id, new Float32Array(3072));
     expect(result.confirmedLinks).toHaveLength(0);
     expect(result.pendingLinks).toHaveLength(1);
+    expect(updateConnectivity).not.toHaveBeenCalled();
   });
 
   it('should lower pending threshold for low-actuality (-0.05 → 0.55)', () => {
@@ -215,7 +225,7 @@ describe('findLandingConnections', () => {
     const target = seedNode(db, { content: 'target' });
 
     // Pre-create a link
-    seedLink(db, node.id, target.id, { relation: 'supports' });
+    seedLink(db, node.id, target.id);
 
     const d = Math.sqrt(2 * (1 - 0.88));
     vi.mocked(searchVectors).mockReturnValue([
@@ -239,6 +249,62 @@ describe('findLandingConnections', () => {
     expect(result.action).toBe('new');
     expect(result.confirmedLinks).toHaveLength(0);
     expect(result.pendingLinks).toHaveLength(0);
+  });
+
+  it('向量搜索结束后来源失效，不再建链或返回合并目标', () => {
+    const source = seedNode(db);
+    const target = seedNode(db);
+    vi.mocked(searchVectors).mockImplementationOnce(() => {
+      db.prepare('UPDATE nodes SET archived = 1 WHERE id = ?').run(source.id);
+      return [{ id: target.id, distance: 0.1 }];
+    });
+    const embedding = new Float32Array(3072);
+    expect(findLandingConnections(db, source.id, embedding)).toEqual({
+      action: 'new', confirmedLinks: [], pendingLinks: [],
+    });
+    vi.mocked(searchVectors).mockReturnValueOnce([{ id: target.id, distance: 0.1 }]);
+    expect(findLandingConnections(db, source.id, embedding, { skipDedupMerge: true }).confirmedLinks).toEqual([]);
+  });
+
+  it('已失效的搜索结果不参与合并，也不占用建链名额', () => {
+    const source = seedNode(db);
+    const retired = seedNode(db);
+    const cold = seedNode(db, { heat: 0.01 });
+    const active = seedNode(db);
+    db.prepare('UPDATE nodes SET is_superseded = 1 WHERE id = ?').run(retired.id);
+    vi.mocked(searchVectors).mockReturnValue([
+      { id: retired.id, distance: 0.1 }, { id: 'gone', distance: 0.2 },
+      { id: cold.id, distance: 0.45 }, { id: active.id, distance: 0.5 },
+    ]);
+    const result = findLandingConnections(db, source.id, new Float32Array(3072), { topK: 1 });
+    expect(result.action).toBe('new');
+    expect(result.confirmedLinks.map(l => l.to_id)).toEqual([active.id]);
+    expect(result.pendingLinks).toEqual([]);
+  });
+
+  it('更新连通度失败时回滚本次所有已确认和待确认边，重试仍可完整建链', () => {
+    const source = seedNode(db);
+    const first = seedNode(db);
+    const second = seedNode(db);
+    vi.mocked(searchVectors).mockReturnValue([
+      { id: first.id, distance: 0.5 }, { id: second.id, distance: 0.75 },
+    ]);
+    // 起点重算后让目标写入失败，确认之前的节点更新也随两条边一起回滚。
+    db.exec(`CREATE TRIGGER fail_target BEFORE UPDATE OF connectivity ON nodes
+      WHEN NEW.id IN (SELECT to_id FROM links)
+      BEGIN SELECT RAISE(ABORT, 'connectivity write failed'); END`);
+    const land = () => findLandingConnections(db, source.id, new Float32Array(3072));
+    expect(land).toThrow('connectivity write failed');
+    expect(db.prepare('SELECT COUNT(*) FROM links').pluck().get()).toBe(0);
+    expect(getNode(db, source.id)).toEqual(source);
+
+    db.exec('DROP TRIGGER fail_target');
+    const retry = land();
+    expect(retry.confirmedLinks.map(l => l.to_id)).toEqual([first.id]);
+    expect(retry.pendingLinks.map(l => l.to_id)).toEqual([second.id]);
+    expect(getNode(db, source.id)?.connectivity).toBeCloseTo(0.875 / 5);
+    expect(getNode(db, first.id)?.connectivity).toBeCloseTo(0.875 / 5);
+    expect(getNode(db, second.id)).toEqual(second);
   });
 
   // ===== pending links upper bound (pendingTopK = topK * 3) =====
@@ -270,10 +336,7 @@ describe('findLandingConnections', () => {
     expect(result.pendingLinks).toHaveLength(0);
   });
 
-  it('should call updateConnectivity for confirmed links but not pending', async () => {
-    const { updateConnectivity } = await import('../../src/graph/maturity.js');
-    vi.mocked(updateConnectivity).mockClear();
-
+  it('should call updateConnectivity for confirmed links but not pending', () => {
     const node = seedNode(db, { content: 'source' });
     const t1 = seedNode(db, { content: 'target 1' });
     const t2 = seedNode(db, { content: 'pending target' });

@@ -61,6 +61,7 @@ let unbindRuntimeMutation: (() => void) | null = null
 let runtimeSourceWatcher: MetabolismWorkerExternalRuntimeSourceWatcher | null = null
 let workerDegradedReason: string | null = null
 let noteSourcesOwned = false
+let noteSourcesDrain: Promise<void> | null = null
 let structureWorkerOwned = false
 let activeSchedulerPasses = 0
 let maxConcurrentSchedulerPasses = 0
@@ -167,10 +168,7 @@ async function startDaemonInternal(generation: number): Promise<void> {
   } catch (error) {
     log.error('笔记源启动失败:', (error as Error).message)
   }
-  if (stopping || lifecycleGeneration !== generation) {
-    await stopAllNoteSourcesAsync()
-    return
-  }
+  if (stopping || lifecycleGeneration !== generation) return
 
   const schedulerMode = getSchedulerExecutionMode()
   lastSchedulerMode = schedulerMode.getMode()
@@ -229,38 +227,35 @@ async function startDaemonInternal(generation: number): Promise<void> {
   manager.on('degraded', reason => {
     publishWorkerDegraded(db, reason, '代谢Worker不可用，已停止后台调度且不会回退main')
   })
-  const invalidateRuntimeRevision = (): void => {
-    // Synchronous DB invalidation fences stdin commits before asynchronous drain delivery.
-    db.prepare("INSERT INTO metadata (key, value) VALUES ('metabolism_worker_runtime_revision', 'invalid') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
+  const restartRuntime = async (acknowledgeSource: boolean): Promise<void> => {
+    try {
+      // Synchronous DB invalidation fences stdin commits before asynchronous drain delivery.
+      db.prepare("INSERT INTO metadata (key, value) VALUES ('metabolism_worker_runtime_revision', 'invalid') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run()
+      if (acknowledgeSource) runtimeSourceWatcher?.acknowledgeCurrent()
+    } finally {
+      // The mutation has already happened. Even a failed fence or observation
+      // must drain the stale generation and require a fresh checked handoff.
+      await manager.requestRestart()
+    }
   }
   unbindRuntimeMutation = bindMetabolismWorkerRuntimeMutationRestart(
-    async () => {
-      invalidateRuntimeRevision()
-      runtimeSourceWatcher?.acknowledgeCurrent()
-      await manager.requestRestart()
-    },
+    () => restartRuntime(true),
     error => {
       publishWorkerDegraded(db, error, '代谢Worker runtime重建失败')
     },
   )
   runtimeSourceWatcher = watchMetabolismWorkerExternalRuntimeSources(getDataDir(), () => {
-    invalidateRuntimeRevision()
-    void manager.requestRestart().catch(error => {
+    void restartRuntime(false).catch(error => {
       publishWorkerDegraded(db, error, '代谢Worker外部runtime source换代失败')
     })
   })
-  await manager.start()
-  if (stopping || lifecycleGeneration !== generation) {
-    await manager.shutdown()
-    handoffIssuer.invalidate()
-    return
-  }
-
+  // The controller can dispatch its initial tick as soon as ready arrives.
+  // Subscribe before awaiting it so that a suspend during boot also applies.
   unsubscribeActivity = getActivityState().onChange((state) => {
+    manager.setScheduleContext(schedulerMode.getMode(), state)
     if (state === 'active' && schedulerMode.getMode() !== 'paused') {
       manager.trigger('resume')
     }
-    manager.setScheduleContext(schedulerMode.getMode(), state)
   })
   unsubscribeSchedulerMode = schedulerMode.onChange((mode) => {
     const previous = lastSchedulerMode
@@ -268,6 +263,8 @@ async function startDaemonInternal(generation: number): Promise<void> {
     manager.setScheduleContext(mode, getActivityState().getState())
     if (previous === 'paused' && mode !== 'paused' && running && !stopping) manager.trigger('resume')
   })
+  await manager.start()
+  if (stopping || lifecycleGeneration !== generation) return
 
   logTimelineEvent(getDb(), {
     type: 'memory',
@@ -279,6 +276,8 @@ async function startDaemonInternal(generation: number): Promise<void> {
 
   log.info(`守护进程已启动。scheduler=Worker Thread，active=${ACTIVE_TICK_MS / 1000}s / idle=${IDLE_TICK_MS / 1000}s tick。`)
   } catch (error) {
+    // A concurrent stop owns rollback and must wait for main LLM work before closing SQLite.
+    if (stopping || lifecycleGeneration !== generation) throw error
     unbindRuntimeMutation?.()
     unbindRuntimeMutation = null
     runtimeSourceWatcher?.close()
@@ -321,7 +320,7 @@ async function startDaemonInternal(generation: number): Promise<void> {
     } catch (cleanupError) {
       log.error(`笔记源启动回滚失败: ${(cleanupError as Error).message}`)
     }
-    if (workerExitConfirmed && structureExitConfirmed && noteDrainConfirmed) closeDb()
+    if (lifecycleGeneration === generation && workerExitConfirmed && structureExitConfirmed && noteDrainConfirmed) closeDb()
     throw error
   }
 }
@@ -359,7 +358,24 @@ export function expediteDaemonShutdown(): void {
   workerManager?.expediteShutdown()
 }
 
-export async function stopDaemon(): Promise<void> {
+async function stopWorkerAfterStartup(): Promise<void> {
+  const pendingStartup = startupPromise
+  if (pendingStartup) {
+    // Suppress the initial tick while awaiting the boot barrier.
+    workerManager?.setScheduleContext('paused', 'idle')
+    try {
+      await pendingStartup
+    } catch (err) {
+      log.warn(`daemon startup failed while shutdown was waiting: ${(err as Error).message}`)
+    }
+  }
+  if (workerManager) {
+    await workerManager.shutdown()
+    workerManager = null
+  }
+}
+
+export async function stopDaemon(mainLLMShutdown?: Promise<void>): Promise<void> {
   if (
     !running
     && !startupPromise
@@ -369,7 +385,7 @@ export async function stopDaemon(): Promise<void> {
     && !unbindRuntimeMutation
     && !noteSourcesOwned
     && !structureWorkerOwned
-  ) return
+  ) return mainLLMShutdown
   stopping = true
   lifecycleGeneration++
   if (unbindRuntimeMutation) {
@@ -387,30 +403,17 @@ export async function stopDaemon(): Promise<void> {
     unsubscribeSchedulerMode = null
   }
 
-  // 摘掉main isolate健康度hook；Worker isolate由generation manager在自己的shutdown中清理。
-  // 防 shutdown race:closeDb() 之后若 hook 仍被 in-flight 的 LLM/embedding 回调触发,
-  // 会访问已关闭的 DB。worker 强杀避免线程泄漏(worker 自己开的连接由它自己 close)。
+  // Start both grace periods together. Even on failure, wait for both owners
+  // before allowing a retry, and leave SQLite open if either drain failed.
+  const drains = await Promise.allSettled([stopWorkerAfterStartup(), mainLLMShutdown])
+  for (const result of drains) {
+    if (result.status === 'rejected') throw result.reason
+  }
+  // Keep health hooks through the main LLM grace, then detach before closeDb.
   setLLMSuccessHook(null)
   setLLMFailureHook(null)
   setEmbeddingSuccessHook(null)
   setEmbeddingFailureHook(null)
-
-  // 等待已进入 initVec/startAllNoteSources 的在途启动观察 generation 失效并退出。
-  // 它未完成前绝不能 closeDb，否则旧启动会在关库后继续安装hook/watcher/Worker。
-  const pendingStartup = startupPromise
-  if (pendingStartup) {
-    try {
-      await pendingStartup
-    } catch (err) {
-      log.warn(`daemon startup failed while shutdown was waiting: ${(err as Error).message}`)
-    }
-  }
-
-  const manager = workerManager
-  if (manager) {
-    await manager.shutdown()
-    workerManager = null
-  }
   workerHandoffIssuer?.invalidate()
   workerHandoffIssuer = null
   setStructureHolesRunner(null)
@@ -434,8 +437,11 @@ export async function stopDaemon(): Promise<void> {
   // 退出失败并保留 DB；否则 watcher 仍可能在 closeDb 后写入。
   let drainTimeout: ReturnType<typeof setTimeout> | null = null
   try {
+    // A timed-out source may already have unregistered its watcher. A retry
+    // must wait for that original work even when the registry is now empty.
+    noteSourcesDrain ??= stopAllNoteSourcesAsync().finally(() => { noteSourcesDrain = null })
     await Promise.race([
-      stopAllNoteSourcesAsync(),
+      noteSourcesDrain,
       new Promise<never>((_, reject) => {
         drainTimeout = setTimeout(
           () => reject(new Error('note source shutdown timed out after 10s')),

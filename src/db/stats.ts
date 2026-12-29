@@ -6,8 +6,7 @@ import { getRecallCount } from './log.js';
 import { getConfig } from '../config.js';
 import { getParam } from '../strategy/loader.js';
 
-let cachedGates: GateStatus | null = null;
-let cacheTime = 0;
+let gateCache = new WeakMap<Database.Database, { value: GateStatus; time: number }>();
 const CACHE_TTL_MS = 60_000; // 60 秒缓存
 
 /**
@@ -18,17 +17,15 @@ function getGateThreshold(strategyName: string, paramName: string, configFallbac
 }
 
 export function getGateStatus(db: Database.Database): GateStatus {
-  const elapsed = Date.now() - cacheTime;
-  if (cachedGates && elapsed < CACHE_TTL_MS) {
-    return cachedGates;
-  }
+  const cached = gateCache.get(db);
+  if (cached && Date.now() - cached.time < CACHE_TTL_MS) return cached.value;
 
   const config = getConfig();
   const nodeCount = getNodeCount(db, false);
   const linkCount = getLinkCount(db);
   const recallCount = getRecallCount(db);
 
-  cachedGates = {
+  const gates: GateStatus = {
     node_count: nodeCount,
     link_count: linkCount,
     recall_count: recallCount,
@@ -42,16 +39,13 @@ export function getGateStatus(db: Database.Database): GateStatus {
       divergent_scan: nodeCount >= getGateThreshold('scan-divergent', 'gate_min_nodes', config.gates.divergent_scan),
     },
   };
-  cacheTime = Date.now();
-
-  return cachedGates;
+  gateCache.set(db, { value: gates, time: Date.now() });
+  return gates;
 }
 
 export function invalidateGateCache(): void {
-  cachedGates = null;
-  cacheTime = 0;
-  cachedVocab = null;
-  vocabCacheTime = 0;
+  gateCache = new WeakMap();
+  vocabCache = new WeakMap();
 }
 
 // ============================================================
@@ -67,28 +61,25 @@ export interface GraphVocabulary {
   crystalSummaries: string[];
 }
 
-let cachedVocab: GraphVocabulary | null = null;
-let vocabCacheTime = 0;
+let vocabCache = new WeakMap<Database.Database, { value: GraphVocabulary; time: number }>();
 const VOCAB_CACHE_TTL_MS = 120_000; // 2 分钟缓存
 
 export function getGraphVocabulary(db: Database.Database): GraphVocabulary {
-  const elapsed = Date.now() - vocabCacheTime;
-  if (cachedVocab && elapsed < VOCAB_CACHE_TTL_MS) return cachedVocab;
+  const cached = vocabCache.get(db);
+  if (cached && Date.now() - cached.time < VOCAB_CACHE_TTL_MS) return cached.value;
 
   // 核心标签（is_tag=1 的活跃节点）
-  const coreTags = (db.prepare(`
-    SELECT content FROM nodes WHERE is_tag = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0
-  `).all() as Array<{ content: string }>).map(r => r.content);
+  const coreTags = db.prepare(`
+    SELECT content FROM nodes INDEXED BY idx_nodes_is_tag WHERE is_tag = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0 ORDER BY heat DESC
+  `).pluck().all() as string[];
 
-  // 高频标签（解析 JSON 数组后统计）
-  // Note: SQLite json_each would be more efficient but requires SQLite 3.38+.
-  // Using JS-side aggregation for compatibility.
+  // 单列直接读取字符串，保留原查询的遍历顺序，供同频标签稳定排序。
   const tagRows = db.prepare(`
     SELECT tags FROM nodes WHERE tags IS NOT NULL AND heat > 0.01 AND is_superseded = 0 AND archived = 0
-  `).all() as Array<{ tags: string }>;
+  `).pluck().all() as string[];
   const tagCounter = new Map<string, number>();
-  for (const row of tagRows) {
-    for (const tag of parseTags(row.tags)) {
+  for (const raw of tagRows) {
+    for (const tag of parseTags(raw)) {
       tagCounter.set(tag, (tagCounter.get(tag) ?? 0) + 1);
     }
   }
@@ -99,10 +90,10 @@ export function getGraphVocabulary(db: Database.Database): GraphVocabulary {
 
   // 已有结晶摘要
   const crystalSummaries = (db.prepare(`
-    SELECT content FROM nodes WHERE is_crystal = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0 ORDER BY heat DESC LIMIT 10
-  `).all() as Array<{ content: string }>).map(r => r.content.slice(0, 120));
+    SELECT content FROM nodes INDEXED BY idx_nodes_is_crystal WHERE is_crystal = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0 ORDER BY heat DESC LIMIT 10
+  `).pluck().all() as string[]).map(content => content.slice(0, 120));
 
-  cachedVocab = { coreTags, tags, crystalSummaries };
-  vocabCacheTime = Date.now();
-  return cachedVocab;
+  const vocabulary = { coreTags, tags, crystalSummaries };
+  vocabCache.set(db, { value: vocabulary, time: Date.now() });
+  return vocabulary;
 }

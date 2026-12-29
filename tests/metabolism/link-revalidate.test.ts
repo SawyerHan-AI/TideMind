@@ -68,8 +68,9 @@ vi.mock('../../src/utils/logger.js', () => ({
 
 import type Database from 'better-sqlite3';
 import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js';
-import { runLinkRevalidateFollowup, selectLinksToRevalidate, type RevalidateContext } from '../../src/metabolism/link-revalidate.js';
+import { revalidateOneLink, runLinkRevalidateFollowup, selectLinksToRevalidate, type RevalidateContext } from '../../src/metabolism/link-revalidate.js';
 import { enqueueRecallFollowup } from '../../src/db/recall-followups.js';
+import { parseLLMJson } from '../../src/llm/json-parse.js';
 import { callLLM, LLMServiceError } from '../../src/llm/client.js';
 
 let db: Database.Database;
@@ -116,6 +117,25 @@ describe('selectLinksToRevalidate', () => {
     expect(selectLinksToRevalidate(db, [nodeA.id], new Set(), 1)).toHaveLength(1);
     expect(selectLinksToRevalidate(db, [nodeA.id], new Set([all[0].linkId]), 10).map(l => l.linkId)).toEqual([all[1].linkId]);
     expect(selectLinksToRevalidate(db, [], new Set(), 10)).toHaveLength(0);
+  });
+});
+
+describe('revalidateOneLink', () => {
+  it.each(['invalid', 'changed', 'rejected', 'archived'])('ignores %s model work', async action => {
+    const a = seedNode(db), b = seedNode(db);
+    const link = seedLink(db, a.id, b.id, { strength: 0.4 })!;
+    age();
+    const [candidate] = selectLinksToRevalidate(db, [a.id], new Set(), 1);
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      expect(db.inTransaction).toBe(false);
+      if (action === 'changed') db.prepare('UPDATE links SET strength = 0.9 WHERE id = ?').run(link.id);
+      if (action === 'rejected') db.prepare("UPDATE links SET status='rejected_by_user' WHERE id = ?").run(link.id);
+      if (action === 'archived') db.prepare('UPDATE nodes SET archived=1 WHERE id=?').run(a.id);
+      return '{}';
+    });
+    vi.mocked(parseLLMJson).mockReturnValueOnce(action === 'invalid' ? {} : { still_valid: false });
+    expect(await revalidateOneLink(db, candidate, baseContext)).toBe('skipped');
+    expect(db.prepare('SELECT strength FROM links WHERE id=?').pluck().get(link.id)).toBe(action === 'changed' ? 0.9 : 0.4);
   });
 });
 

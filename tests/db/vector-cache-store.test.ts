@@ -160,3 +160,64 @@ describe('atomic local vector cache publication',()=>{
   }finally{db.close();}
  });
 });
+
+it('rebuilds a missing segment mapping without losing its prior vector bytes or pending payload', () => {
+  const { db, state } = setup();
+  try {
+    const bundle = make();
+    expect(commitVectorBundle(db, bundle, state, true)).toBe(true);
+    db.exec('DELETE FROM node_segments');
+    const orphan = Buffer.from(new Float32Array([0, -0, 1]).buffer);
+    db.prepare('UPDATE nodes_vec SET embedding=? WHERE id=?').run(orphan, node.id + '#0');
+    db.prepare('INSERT INTO nodes_vec(id,embedding) VALUES (?,?)').run('unrelated#0', orphan);
+    db.exec("CREATE TRIGGER fail_preserve BEFORE INSERT ON vector_legacy_archive BEGIN SELECT RAISE(ABORT,'fixture abort'); END");
+    expect(() => commitVectorBundle(db, bundle, state, false)).toThrow('fixture abort');
+    const read = db.prepare('SELECT embedding FROM nodes_vec WHERE id=?').pluck();
+    expect(read.get(node.id + '#0')).toEqual(orphan);
+    db.exec('DROP TRIGGER fail_preserve');
+    expect(commitVectorBundle(db, bundle, state, false)).toBe(true);
+    expect(count(db, 'vector_legacy_archive')).toBe(1);
+    expect(db.prepare('SELECT embedding FROM vector_legacy_archive').pluck().get()).toEqual(orphan);
+    expect(read.get('unrelated#0')).toEqual(orphan);
+    expect(read.get(node.id + '#0')).toEqual(Buffer.from(bundle.segments[0].vector, 'base64'));
+    expect(db.prepare('SELECT segment_id FROM node_segments').pluck().get()).toBe(node.id + '#0');
+    expect(db.prepare('SELECT checksum FROM vector_upload_queue').pluck().get()).toBe(bundle.checksum);
+  } finally { db.close(); }
+});
+
+it.each(['missing table', 'changed dimensions', 'stale dimension metadata'])('restores the active profile after interrupted projection replacement (%s)', mode => {
+  const { db, state } = setup();
+  try {
+    const bundle = make();
+    expect(commitVectorBundle(db, bundle, state, true)).toBe(true);
+    db.exec('DROP TABLE nodes_vec');
+    if (mode !== 'missing table') {
+      db.exec('CREATE VIRTUAL TABLE nodes_vec USING vec0(id TEXT PRIMARY KEY,embedding float[4])');
+      if (mode === 'changed dimensions') db.exec("UPDATE metadata SET value='4' WHERE key='vector_dimensions'");
+    }
+    const next = activateVectorRuntime(db, state);
+    expect(next.epoch).not.toBe(state.epoch);
+    expect(commitVectorBundle(db, bundle, state, false)).toBe(false);
+    expect(readCompatibleVectorBundle(db, node.id, next)).toEqual(bundle);
+    expect(commitVectorBundle(db, bundle, next, false)).toBe(true);
+    expect(count(db, 'nodes_vec')).toBe(1);
+    expect(count(db, 'vector_upload_queue')).toBe(1);
+  } finally { db.close(); }
+});
+
+it('restores the exact local projection offline without overwriting an older queued upload', () => {
+  const { db, state } = setup();
+  try {
+    const old = make();
+    expect(commitVectorBundle(db, old, state, true)).toBe(true);
+    const offline = activateVectorRuntime(db, { ...state, syncEnabled: false });
+    db.exec("UPDATE nodes SET content='edited offline'");
+    const replacement = make(p, 'edited offline');
+    expect(commitVectorBundle(db, replacement, offline, true)).toBe(true);
+    db.exec('DELETE FROM nodes_vec');
+    expect(commitVectorBundle(db, replacement, offline, false)).toBe(true);
+    expect(count(db, 'nodes_vec')).toBe(1);
+    expect(db.prepare('SELECT checksum FROM vector_upload_queue').pluck().get()).toBe(old.checksum);
+    expect(readCompatibleVectorBundle(db, node.id, offline)).toEqual(replacement);
+  } finally { db.close(); }
+});

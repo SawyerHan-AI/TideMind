@@ -7,7 +7,9 @@
  */
 
 import type Database from 'better-sqlite3';
-import { createNode } from '../db/nodes.js';
+import { createNode, getNodesByIds, isCurrentModelInput } from '../db/nodes.js';
+import type { BrainNode } from '../types.js';
+import { daysAgo } from '../utils/time.js';
 import { createLogger } from '../utils/logger.js';
 import { callLLM } from '../llm/client.js';
 import { isLlmConfigured } from '../config.js';
@@ -19,6 +21,8 @@ import { parseProfileResponse, sanitizeProfileContent } from './profile-parse.js
 const log = createLogger('profile-synthesize');
 
 const STRATEGY_NAME = 'profile-synthesize';
+
+type ProfileInput = Pick<BrainNode, 'id' | 'content' | 'title'>;
 
 const FALLBACK_SYSTEM = `你是一个用户画像综合器。从结晶洞察、用户偏好和知识标签中，综合生成一段全面的用户画像。
 
@@ -33,12 +37,12 @@ const FALLBACK_SYSTEM = `你是一个用户画像综合器。从结晶洞察、�
 只输出 JSON，不要其他内容。`;
 
 /** 查找当前有效的画像节点 */
-function findCurrentProfile(db: Database.Database): { id: string; content: string; created: string } | null {
+function findCurrentProfile(db: Database.Database): BrainNode | null {
   const row = db.prepare(
-    `SELECT id, content, created FROM nodes
+    `SELECT * FROM nodes
      WHERE type = 'meta' AND title = 'user-profile' AND is_superseded = 0 AND archived = 0
-     ORDER BY created DESC LIMIT 1`,
-  ).get() as { id: string; content: string; created: string } | undefined;
+     ORDER BY julianday(created) DESC, rowid DESC LIMIT 1`,
+  ).get() as BrainNode | undefined;
   return row ?? null;
 }
 
@@ -48,7 +52,7 @@ function countNewNodesSince(
   since: string,
   filter: { type?: string; is_crystal?: number },
 ): number {
-  const conditions = ['created > ?', 'is_superseded = 0', 'archived = 0'];
+  const conditions = ['julianday(created) > julianday(?)', 'is_superseded = 0', 'archived = 0'];
   const params: unknown[] = [since];
 
   if (filter.type) {
@@ -67,9 +71,7 @@ function countNewNodesSince(
 }
 
 /** 检查是否应该触发画像生成 */
-function shouldRun(db: Database.Database): boolean {
-  const current = findCurrentProfile(db);
-
+function shouldRun(db: Database.Database, current: BrainNode | null): boolean {
   // 从未生成过画像——必须跑
   if (!current) return true;
 
@@ -93,7 +95,7 @@ function shouldRun(db: Database.Database): boolean {
   }
 
   // 兜底：超过最大天数
-  const daysSince = (Date.now() - new Date(since).getTime()) / (1000 * 60 * 60 * 24);
+  const daysSince = daysAgo(since);
   if (daysSince >= triggerMaxDays) {
     log.info(`触发：距上次生成已 ${daysSince.toFixed(1)} 天 >= ${triggerMaxDays}`);
     return true;
@@ -108,13 +110,10 @@ function getPreferencesLinkedToCrystals(db: Database.Database): Set<string> {
   const rows = db.prepare(`
     SELECT DISTINCT n.id
     FROM nodes n
-    JOIN links l ON (l.from_id = n.id OR l.to_id = n.id) AND l.deleted = 0
-    JOIN nodes c ON (
-      (l.from_id = c.id AND l.to_id = n.id)
-      OR (l.to_id = c.id AND l.from_id = n.id)
-    )
+    JOIN links l ON (l.from_id = n.id OR l.to_id = n.id) AND l.deleted = 0 AND l.status != 'rejected_by_user'
+    JOIN nodes c ON c.id = CASE WHEN l.from_id = n.id THEN l.to_id ELSE l.from_id END
     WHERE n.type = 'preference' AND n.is_superseded = 0 AND n.archived = 0
-      AND c.is_crystal = 1 AND c.is_superseded = 0 AND c.archived = 0
+      AND c.is_crystal = 1 AND c.is_superseded = 0 AND c.archived = 0 AND c.heat > 0.01
   `).all() as Array<{ id: string }>;
   return new Set(rows.map(r => r.id));
 }
@@ -150,7 +149,8 @@ export async function runProfileSynthesize(db: Database.Database): Promise<void>
     log.debug('LLM 未配置，跳过');
     return;
   }
-  if (!shouldRun(db)) return;
+  const currentProfile = findCurrentProfile(db);
+  if (!shouldRun(db, currentProfile)) return;
 
   const inputMaxTokens = getParam(STRATEGY_NAME, 'input_max_tokens', 15000);
 
@@ -158,7 +158,6 @@ export async function runProfileSynthesize(db: Database.Database): Promise<void>
   //    F3 基线净化:若上一版节点是历史污染的 raw JSON,直接喂回 prompt 会诱导 LLM
   //    继续输出脏格式(自我延续,见 design §2.3)。先 sanitize——可提取则用干净文本做基线,
   //    不可提取则视为无上一版(不喂脏样本)。supersede 目标仍用 currentProfile.id,不受影响。
-  const currentProfile = findCurrentProfile(db);
   const previousProfileText = currentProfile
     ? sanitizeProfileContent(currentProfile.content)?.profileText ?? null
     : null;
@@ -168,10 +167,10 @@ export async function runProfileSynthesize(db: Database.Database): Promise<void>
 
   // 2. Crystal 节点
   const crystals = db.prepare(`
-    SELECT id, content, title, maturity_score FROM nodes
+    SELECT id, content, title FROM nodes
     WHERE is_crystal = 1 AND is_superseded = 0 AND archived = 0 AND heat > 0.01
     ORDER BY maturity_score DESC
-  `).all() as Array<{ id: string; content: string; title: string | null; maturity_score: number }>;
+  `);
 
   // 3. Preference 节点（去重）
   const linkedPrefIds = getPreferencesLinkedToCrystals(db);
@@ -179,35 +178,35 @@ export async function runProfileSynthesize(db: Database.Database): Promise<void>
     SELECT id, content, title FROM nodes
     WHERE type = 'preference' AND is_superseded = 0 AND archived = 0 AND heat > 0.01
     ORDER BY maturity_score DESC
-  `).all() as Array<{ id: string; content: string; title: string | null }>;
+  `).all() as ProfileInput[];
   const preferences = allPreferences.filter(p => !linkedPrefIds.has(p.id));
 
   // 4. 核心 Tags
   const tags = db.prepare(`
-    SELECT n.title, COUNT(l.id) as link_count FROM nodes n
-    LEFT JOIN links l ON (l.from_id = n.id OR l.to_id = n.id) AND l.deleted = 0
+    SELECT n.id, COALESCE(n.title, n.content) AS title, COUNT(l.id) as link_count FROM nodes n
+    LEFT JOIN links l ON (l.from_id = n.id OR l.to_id = n.id) AND l.deleted = 0 AND l.status != 'rejected_by_user'
     WHERE n.is_tag = 1 AND n.is_superseded = 0 AND n.archived = 0 AND n.heat > 0.01
     GROUP BY n.id
     ORDER BY link_count DESC
     LIMIT 30
-  `).all() as Array<{ title: string; link_count: number }>;
+  `).all() as Array<{ id: string; title: string; link_count: number }>;
 
-  // 5. Token 预算控制——从低 maturity_score 的 crystal 开始截断
-  const crystalTexts = crystals.map(c => {
-    const title = c.title ? `**${c.title}**\n` : '';
-    return `${title}${c.content}`;
-  });
-
-  // 估算总 token 并截断
+  // 5. 只取预算内按成熟度降序的连续前缀。与逐个从尾部截断等价，
+  // 无需每删一条就重新扫描所有结晶文本。
   const baseTokens = estimateTokens(previousProfileSection)
     + estimateTokens(preferences.map(p => p.content).join('\n'))
     + estimateTokens(tags.map(t => t.title).join(', '))
     + 500; // system prompt + fields 等固定开销
 
-  let crystalTokens = crystalTexts.reduce((sum, t) => sum + estimateTokens(t), 0);
-  while (crystalTexts.length > 0 && baseTokens + crystalTokens > inputMaxTokens) {
-    crystalTexts.pop(); // 从末尾（最低 maturity_score）开始截断
-    crystalTokens = crystalTexts.reduce((sum, t) => sum + estimateTokens(t), 0);
+  const selected: ProfileInput[] = [];
+  const crystalTexts: string[] = [];
+  let tokens = baseTokens;
+  for (const c of crystals.iterate() as Iterable<ProfileInput>) {
+    const text = c.title ? `**${c.title}**\n${c.content}` : c.content;
+    tokens += estimateTokens(text);
+    if (tokens > inputMaxTokens) break;
+    selected.push(c);
+    crystalTexts.push(text);
   }
 
   const crystalsText = crystalTexts.length > 0
@@ -273,33 +272,53 @@ export async function runProfileSynthesize(db: Database.Database): Promise<void>
   }
   const finalContent = contentParts.join('');
 
-  // 11. 创建新节点并 supersede 旧节点
-  const newNode = createNode(db, {
-    type: 'meta',
-    content: finalContent,
-    title: 'user-profile',
-    is_meta: 1,
-    source_tool: 'profile-synthesize',
-    tags: ['user-profile'],
-    heat: 1.0,
-    refinement: 0.8,
-    independence: 1.0,
-  });
+  // 等待模型时，另一轮可能已生成画像，或输入已被用户修改、撤回。
+  // 只核对实际送入模型的内容。热度和连接数的正常变动不应废弃本次结果。
+  db.transaction(() => {
+    const latest = findCurrentProfile(db);
+    if (latest?.id !== currentProfile?.id || (currentProfile && !isCurrentModelInput(db, currentProfile))) return;
+    const inputs = getNodesByIds(db, [...selected, ...preferences, ...tags].map(n => n.id));
+    for (const original of selected) {
+      const n = inputs.get(original.id);
+      if (!n?.is_crystal || n.archived || n.is_superseded || n.content !== original.content || n.title !== original.title) return;
+    }
+    for (const original of preferences) {
+      const n = inputs.get(original.id);
+      if (n?.type !== 'preference' || n.archived || n.is_superseded || n.content !== original.content) return;
+    }
+    for (const original of tags) {
+      const n = inputs.get(original.id);
+      if (!n?.is_tag || n.archived || n.is_superseded || (n.title ?? n.content) !== original.title) return;
+    }
 
-  if (currentProfile) {
-    supersedeNodeWithLinks(db, currentProfile.id, newNode.id);
-    log.info(`画像更新：${currentProfile.id} → ${newNode.id}`);
-  } else {
-    log.info(`首次画像生成：${newNode.id}`);
-  }
+    // 11. 创建新节点并 supersede 旧节点
+    const newNode = createNode(db, {
+      type: 'meta',
+      content: finalContent,
+      title: 'user-profile',
+      is_meta: 1,
+      source_tool: 'profile-synthesize',
+      tags: ['user-profile'],
+      heat: 1.0,
+      refinement: 0.8,
+      independence: 1.0,
+    });
 
-  // 12. 记录时间线事件
-  logTimelineEvent(db, {
-    type: 'think_emerge',
-    subtype: 'profile_synthesize',
-    title: JSON.stringify({ key: 'profile_synthesized', params: { crystals: crystalTexts.length, preferences: preferences.length } }),
-    detail: { node_id: newNode.id, is_update: !!currentProfile },
-    node_ids: [newNode.id],
-    important: 1,
-  });
+    if (currentProfile) {
+      supersedeNodeWithLinks(db, currentProfile.id, newNode.id);
+      log.info(`画像更新：${currentProfile.id} → ${newNode.id}`);
+    } else {
+      log.info(`首次画像生成：${newNode.id}`);
+    }
+
+    // 12. 记录时间线事件
+    logTimelineEvent(db, {
+      type: 'think_emerge',
+      subtype: 'profile_synthesize',
+      title: JSON.stringify({ key: 'profile_synthesized', params: { crystals: crystalTexts.length, preferences: preferences.length } }),
+      detail: { node_id: newNode.id, is_update: !!currentProfile },
+      node_ids: [newNode.id],
+      important: 1,
+    });
+  }).immediate();
 }

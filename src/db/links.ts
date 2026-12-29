@@ -64,6 +64,9 @@ function hydrateLink(row: RawLinkRow): BrainLink {
   };
 }
 
+// 连接级复用参数化写语句，不能跨库共享 statement。
+const insertLinkStatements = new WeakMap<Database.Database, Database.Statement>();
+
 export function createLink(
   db: Database.Database,
   params: {
@@ -87,18 +90,20 @@ export function createLink(
   // INSERT 显式写 updated = created。否则新链接 updated=NULL，reconcile-policy 的
   // parseSyncDate(null) 回落到 epoch 1970 → 永远输给云端任何时间戳 →
   // 跨设备同步丢失新建链接，直到下次启动 v17 backfill 兜底。
-  db.prepare(`
-    INSERT INTO links (id, from_id, to_id, relation, strength, note, auto, status, created, updated)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id, params.from_id, params.to_id,
-    JSON.stringify(params.relation),
-    params.strength ?? 0.5,
-    params.note ?? null, params.auto !== false ? 1 : 0,
+  let insert = insertLinkStatements.get(db);
+  if (!insert) {
+    insert = db.prepare(`
+      INSERT INTO links (id, from_id, to_id, relation, strength, note, auto, status, created, updated)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING id, from_id, to_id, relation, strength, note, auto, status, created
+    `);
+    insertLinkStatements.set(db, insert);
+  }
+  const row = insert.get(
+    id, params.from_id, params.to_id, JSON.stringify(params.relation),
+    params.strength ?? 0.5, params.note ?? null, params.auto !== false ? 1 : 0,
     params.status ?? 'confirmed', created, created,
-  );
-
-  const row = db.prepare('SELECT * FROM links WHERE id = ?').get(id) as RawLinkRow | undefined;
+  ) as RawLinkRow | undefined;
   if (row) {
     log.debug(`链接创建 ${id} ${params.from_id.slice(0, 8)}→${params.to_id.slice(0, 8)}`);
   }
@@ -159,16 +164,47 @@ export function getLinksForNodes(
     return results.filter(r => { if (seen.has(r.id)) return false; seen.add(r.id); return true; });
   }
   const placeholders = nodeIds.map(() => '?').join(',');
+  // status 的选择性很低。先按两个端点索引取 rowid，再去重并按原行序返回。
   const rows = db.prepare(`
     SELECT * FROM links
-    WHERE (from_id IN (${placeholders}) OR to_id IN (${placeholders}))
-      AND strength >= ? AND status = ? AND deleted = 0
+    WHERE rowid IN (
+      SELECT rowid FROM links WHERE from_id IN (${placeholders})
+      UNION ALL
+      SELECT rowid FROM links WHERE to_id IN (${placeholders})
+    ) AND strength >= ? AND +status = ? AND deleted = 0
+    ORDER BY rowid
   `).all(...nodeIds, ...nodeIds, minStrength, status) as RawLinkRow[];
   return rows.map(hydrateLink);
 }
 
 // UPDATE links 必须显式 bump updated，否则 cloud reconcile manifest 看不到本地
 // link 变化（manifest LWW 比 updated）；客户端 SQLite 无触发器自动维护 updated。
+/** A model verdict is valid for exactly the live relation it evaluated. */
+export interface LinkSnapshot {
+  id: string;
+  from_id: string;
+  to_id: string;
+  status: LinkStatus;
+  relation: string;
+  strength: number;
+  edit_seq: number;
+}
+
+export function getLinkSnapshot(db: Database.Database, id: string): LinkSnapshot | undefined {
+  return db.prepare(`
+    SELECT id, from_id, to_id, status, relation, strength, edit_seq FROM links
+    WHERE id = ? AND deleted = 0
+  `).get(id) as LinkSnapshot | undefined;
+}
+
+/** Check within the transaction that applies the model response. */
+export function isCurrentModelLink(db: Database.Database, expected: LinkSnapshot): boolean {
+  const row = getLinkSnapshot(db, expected.id);
+  return !!row && row.from_id === expected.from_id && row.to_id === expected.to_id
+    && row.edit_seq === expected.edit_seq && row.status === expected.status
+    && row.relation === expected.relation && row.strength === expected.strength;
+}
+
 export function updateLinkStatus(db: Database.Database, id: string, status: LinkStatus): void {
   db.prepare('UPDATE links SET status = ?, updated = ?, edit_seq = edit_seq + 1 WHERE id = ?').run(status, now(), id);
 }

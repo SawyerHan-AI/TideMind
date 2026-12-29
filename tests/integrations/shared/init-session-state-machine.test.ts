@@ -508,3 +508,85 @@ describe('InitSessionManager — InitAbortError', () => {
     expect(e.reason).toBe(r);
   });
 });
+
+describe('InitSessionManager 同步启动边界', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('首个同步进度事件已占有初始化互斥锁，监听器不能重入启动第二个来源', async () => {
+    const mgr = makeManager();
+    const statuses: string[] = [];
+    let admitted: boolean | undefined;
+    mgr.on('transition', snap => {
+      if (snap.sourceId !== 'first') return;
+      statuses.push(snap.status);
+      if (admitted === undefined && snap.progress.phase === 0) {
+        admitted = mgr.start({ sourceId: 'other', toolType: 'logseq', runner: async () => ({}) }).ok;
+      }
+    });
+    mgr.start({
+      sourceId: 'first', toolType: 'notion',
+      runner: async ctx => { ctx.reportPhase(0, 'scan', 1); return {}; },
+    });
+    await new Promise(setImmediate);
+    expect(admitted).toBe(false);
+    expect(statuses[0]).toBe('running');
+    expect(statuses.at(-1)).toBe('done');
+  });
+
+  it('真正同步抛错的 runner 不遗留 stuck 定时器', async () => {
+    vi.useFakeTimers();
+    const mgr = makeManager();
+    const before = vi.getTimerCount();
+    mgr.start({ sourceId: 'sync', toolType: 'logseq', runner: () => { throw new Error('sync error'); } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mgr.snapshot('sync')).toMatchObject({ status: 'error', error: 'sync error' });
+    expect(vi.getTimerCount()).toBe(before);
+  });
+});
+
+it('10 秒后反馈 aborted，原任务真正收尾前不得删除数据或启动下一次导入', async () => {
+  vi.useFakeTimers();
+  const mgr = makeManager();
+  const { runner, resolve } = deferredRunner();
+  try {
+    mgr.start({ sourceId: 'slow', toolType: 'logseq', runner });
+    const interrupted = mgr.abort('slow', 'user');
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(await interrupted).toMatchObject({ status: 'aborted', canStart: false, canDiscard: false });
+    expect(() => mgr.discard('slow')).toThrow();
+    expect(mgr.start({ sourceId: 'slow', toolType: 'logseq', runner })).toMatchObject({ ok: false });
+    expect(mgr.getActiveSourceId()).toBe('slow');
+
+    resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mgr.snapshot('slow')).toMatchObject({ status: 'aborted', canStart: true, canDiscard: true });
+    expect(mgr.hasActive()).toBe(false);
+    mgr.discard('slow');
+    expect(mgr.snapshot('slow')).toBeNull();
+  } finally {
+    resolve({});
+    vi.useRealTimers();
+  }
+});
+
+it.each([[1, 60], [2, 700], [3, 700], [5, 1300]])(
+  'Apple Notes phase %i 按实际阶段等待 %i 秒才判定卡住',
+  async (phase, seconds) => {
+    vi.useFakeTimers();
+    const mgr = makeManager();
+    const { runner, resolve, getCtx } = deferredRunner();
+    try {
+      mgr.start({ sourceId: 'apple', toolType: 'apple-notes', runner });
+      getCtx()!.reportPhase(phase, 'fixture', 1);
+      await vi.advanceTimersByTimeAsync(seconds * 1000);
+      expect(getCtx()!.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(getCtx()!.signal.aborted).toBe(true);
+      expect(mgr.snapshot('apple')?.abortReason).toBe('stuck');
+    } finally {
+      resolve({});
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+    }
+  },
+);

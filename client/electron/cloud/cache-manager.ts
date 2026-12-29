@@ -1,7 +1,9 @@
 import type Database from 'better-sqlite3';
 import { noteUnauthorized } from './unauthorized.js';
 import { createLogger } from '../../../src/utils/logger.js';
-import { applyCloudLinkRow, applyCloudNodeRow, withApplyGuard } from './local-apply.js';
+import {
+  applyCloudLinkRow, applyCloudNodeRow, applyCloudRows, parseCloudSyncVersion, prepareDeadLetterAck, withApplyGuard,
+} from './local-apply.js';
 
 const log = createLogger('cloud-cache');
 
@@ -13,11 +15,13 @@ interface CloudChange {
 }
 
 export class CacheManager {
+  private applyNode?: Database.Transaction<typeof applyCloudNodeRow>;
+
   constructor(private db: Database.Database, private baseUrl: string) {}
 
   getLastSyncedVersion(): number {
     const row = this.db.prepare("SELECT value FROM metadata WHERE key = 'cloud_last_synced_version'").get() as { value: string } | undefined;
-    return row ? parseInt(row.value, 10) : 0;
+    return parseCloudSyncVersion(row?.value) ?? 0;
   }
 
   setLastSyncedVersion(version: number): void {
@@ -52,59 +56,41 @@ export class CacheManager {
       );
       log.warn(`dead-letter: ${change.table}#${resourceId} sync_version=${change.sync_version}: ${error.message}`);
     } catch (e) {
-      // 入 dead-letter 都失败(极不应该) → 仅 log,不抛,因为 caller 已经在
-      // 处理失败 case。否则会"修复 cursor 卡死"的 bug 反过来让 cursor 卡死。
+      // 没有持久化的重试记录就不能确认该页。回滚本批，下一轮使用原游标重拉。
       log.error(`failed to record dead-letter for ${change.table}#${resourceId}: ${(e as Error).message}`);
+      throw e;
     }
   }
 
   async applyChanges(changes: CloudChange[], _token: string, advanceCursor = true): Promise<number> {
-    const hasDeadLetters = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_sync_dead_letters'").get();
+    if (!changes.length) return 0;
+    const acknowledge = prepareDeadLetterAck(this.db);
     let applied = 0;
     let deadLettered = 0;
-    let safeSyncedVersion: number | null = null;
     const orderedChanges = [...changes].sort((a, b) => Number(a.sync_version) - Number(b.sync_version));
-    let currentVersion: number | null = null;
-
-    const txn = this.db.transaction(() => {
+    // A node write may delete multiple vector segments. Only those multi-statement
+    // operations need savepoints. Link changes are single, atomic SQL statements.
+    const applyNode = this.applyNode ??= this.db.transaction(applyCloudNodeRow);
+    withApplyGuard(this.db, () => {
       for (const change of orderedChanges) {
-        const version = Number(change.sync_version);
-        if (currentVersion !== null && version !== currentVersion) {
-          // 组关闭:推进 safeSyncedVersion 到 currentVersion(无条件,因为失败项已入 dead-letter)
-          safeSyncedVersion = currentVersion;
-        }
-        currentVersion = version;
-
+        const version = parseCloudSyncVersion(change.sync_version);
+        if (version === null) throw new Error('Invalid sync row version');
         try {
-          if (change.table === 'nodes') {
-            applyCloudNodeRow(this.db, change.data);
-            if (hasDeadLetters) this.db.prepare('DELETE FROM cloud_sync_dead_letters WHERE resource_table=? AND resource_id=? AND sync_version<=?').run(change.table, String(change.data.id), version);
-            applied++;
-          } else if (change.table === 'links') {
-            applyCloudLinkRow(this.db, change.data);
-            if (hasDeadLetters) this.db.prepare('DELETE FROM cloud_sync_dead_letters WHERE resource_table=? AND resource_id=? AND sync_version<=?').run(change.table, String(change.data.id), version);
-            applied++;
-          } else {
-            log.warn(`unsupported cloud sync table: ${change.table}`);
-            this.recordDeadLetter(change, new Error(`unsupported table: ${change.table}`));
-            deadLettered++;
-          }
+          if (change.table === 'nodes') applyNode(this.db, change.data);
+          else if (change.table === 'links') applyCloudLinkRow(this.db, change.data);
+          else throw new Error(`unsupported table: ${change.table}`);
         } catch (e) {
-          // 失败 → 入 dead-letter,继续推进 cursor
+          if (!this.db.inTransaction) throw e;
           this.recordDeadLetter(change, e as Error);
           deadLettered++;
+          continue;
         }
+        acknowledge?.run(change.table, String(change.data.id), version);
+        applied++;
       }
-      // 最后一组也要推进 cursor
-      if (currentVersion !== null) {
-        safeSyncedVersion = currentVersion;
-      }
+      const last = orderedChanges[orderedChanges.length - 1].sync_version;
+      if (advanceCursor) this.setLastSyncedVersion(Math.max(this.getLastSyncedVersion(), last));
     });
-    // M6 回声抑制:下行 apply 期间不记脏集(否则下行写又被触发器记入 cloud_dirty 上行,成环)
-    withApplyGuard(this.db, () => txn());
-    if (advanceCursor && safeSyncedVersion !== null) {
-      this.setLastSyncedVersion(safeSyncedVersion);
-    }
     if (deadLettered > 0) {
       log.warn(`applied ${applied}/${changes.length} changes (${deadLettered} dead-lettered)`);
     } else {
@@ -115,47 +101,45 @@ export class CacheManager {
 
   async fullSync(token: string): Promise<void> {
     log.info('starting full sync...');
-    for (const table of ['nodes', 'links']) {
+    const get = async (url: URL) => {
+      const response = await fetch(url.toString(), {
+        headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) {
+        noteUnauthorized(response.status);
+        throw new Error(`Full sync failed for ${url.pathname}: ${response.status}`);
+      }
+      return response.json();
+    };
+    // Snapshot the lower bound BEFORE paging. A later version may include
+    // concurrent edits to a page we have already read.
+    const anchor = parseCloudSyncVersion((await get(new URL(`${this.baseUrl}/api/v1/sync/version`))).version);
+    if (anchor === null) throw new Error('Invalid sync version');
+    for (const table of ['nodes', 'links'] as const) {
+      const seen = new Set<string>();
       let cursor: string | undefined;
-      let hasMore = true;
       let total = 0;
-      while (hasMore) {
+      for (;;) {
         const url = new URL(`${this.baseUrl}/api/v1/sync/full`);
         url.searchParams.set('table', table);
         if (cursor) url.searchParams.set('cursor', cursor);
         url.searchParams.set('limit', '500');
-
-        const res = await fetch(url.toString(), {
-          headers: { 'Authorization': `Bearer ${token}` },
-        });
-        if (!res.ok) { noteUnauthorized(res.status); throw new Error(`Full sync failed for ${table}: ${res.status}`); }
-        const data = await res.json();
-
-        // Apply rows
-        const txn = this.db.transaction(() => {
-          for (const row of data.rows) {
-            if (table === 'nodes') applyCloudNodeRow(this.db, row);
-            else if (table === 'links') applyCloudLinkRow(this.db, row);
-          }
-        });
-        txn();
-
+        const data = await get(url);
+        if (!Array.isArray(data?.rows) || typeof data.has_more !== 'boolean'
+          || (data.has_more && (!data.rows.length || typeof data.next_cursor !== 'string'
+            || !data.next_cursor || seen.has(data.next_cursor)))) throw new Error('Invalid full sync page');
+        for (let offset = 0; offset < data.rows.length; offset += 25) {
+          applyCloudRows(this.db, table, data.rows.slice(offset, offset + 25));
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
         total += data.rows.length;
+        if (!data.has_more) break;
+        seen.add(data.next_cursor);
         cursor = data.next_cursor;
-        hasMore = data.has_more;
       }
       log.info(`full sync ${table}: ${total} rows`);
     }
-
-    // Get current version
-    const verRes = await fetch(`${this.baseUrl}/api/v1/sync/version`, {
-      headers: { 'Authorization': `Bearer ${token}` },
-    });
-    noteUnauthorized(verRes.status);
-    if (verRes.ok) {
-      const { version } = await verRes.json();
-      this.setLastSyncedVersion(version);
-    }
+    this.setLastSyncedVersion(anchor);
     log.info('full sync complete');
   }
 }

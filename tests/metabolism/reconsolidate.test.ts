@@ -16,6 +16,8 @@ vi.mock('../../src/strategy/loader.js', () => ({
     return overrides[param] ?? fallback;
   },
   getPrompt: () => '',
+  getLLMOptions: () => ({}),
+  renderUserPrompt: (_name: string, _vars: unknown, fallback: string) => fallback,
   loadStrategies: () => {},
   getStrategy: () => null,
 }));
@@ -38,6 +40,12 @@ vi.mock('../../src/graph/maturity.js', () => ({
 
 vi.mock('../../src/llm/client.js', () => ({
   callLLM: vi.fn().mockResolvedValue('{"needs_update": false}'),
+  LLMServiceError: class extends Error {},
+}));
+
+vi.mock('../../src/llm/route.js', () => ({
+  resolveLLMRoute: () => ({ scopeId: 'fixture' }),
+  assertRouteCallable: () => {},
 }));
 
 vi.mock('../../src/config.js', () => ({
@@ -54,7 +62,7 @@ vi.mock('../../src/config.js', () => ({
     metabolism: {},
   }),
   getDataDir: () => '/tmp/test-eb',
-  isLlmConfigured: () => false,
+  isLlmConfigured: vi.fn(() => false),
 }));
 
 vi.mock('../../src/llm/prompts.js', () => ({
@@ -77,6 +85,9 @@ import { enqueueRecallFollowup } from '../../src/db/recall-followups.js';
 import { detectConflictSignals } from '../../src/metabolism/conflict-heuristics.js';
 import { isVecLoaded } from '../../src/db/connection.js';
 import { linkExists } from '../../src/db/links.js';
+import { isLlmConfigured } from '../../src/config.js';
+import { callLLM } from '../../src/llm/client.js';
+import { getNode, updateNode } from '../../src/db/nodes.js';
 import type { BrainNode } from '../../src/types.js';
 
 let db: Database.Database;
@@ -219,6 +230,104 @@ function ageNode(id: string, days = 10) {
 }
 
 describe('planReconsolidateItems - deep reconsolidate', () => {
+  it('跨节点冲突首次明确失败时保留重试机会，成功后才创建一条 pending 关联', async () => {
+    const a = seedNode(db, { refinement: 0.4 });
+    const b = seedNode(db, { refinement: 0.4 });
+    enqueueRecallFollowup(db, { kind: 'reconsolidate', nodeIds: [a.id, b.id] });
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    vi.mocked(detectConflictSignals).mockReturnValue([
+      { type: 'cross_node', nodeA: a.id, nodeB: b.id, confidence: 0.5, reason: 'fixture' },
+    ]);
+    try {
+      vi.mocked(callLLM).mockClear().mockRejectedValueOnce(new Error('retryable'));
+      await runReconsolidateFollowup(db);
+      expect(db.prepare('SELECT status,handled_json FROM recall_followups').get()).toEqual({ status: 'pending', handled_json: '[]' });
+      expect(linkExists(db, a.id, b.id)).toBe(false);
+      db.prepare('UPDATE recall_followups SET not_before=NULL').run();
+      await runReconsolidateFollowup(db);
+      expect(callLLM).toHaveBeenCalledTimes(2);
+      expect(getNode(db, a.id)?.last_reconsolidated).toBeTruthy();
+      expect(db.prepare('SELECT status,strength FROM links').all()).toEqual([{ status: 'pending', strength: 0.5 }]);
+      expect(db.prepare('SELECT * FROM recall_followups').all()).toEqual([]);
+    } finally {
+      vi.mocked(detectConflictSignals).mockReturnValue([]);
+      vi.mocked(isLlmConfigured).mockReturnValue(false);
+    }
+  });
+
+  it('对话期间用户创建的关系不被冲突推断替换或重复创建', async () => {
+    const a = seedNode(db, { refinement: 0.4 });
+    const b = seedNode(db, { refinement: 0.4 });
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    vi.mocked(detectConflictSignals).mockReturnValueOnce([
+      { type: 'cross_node', nodeA: a.id, nodeB: b.id, confidence: 0.5, reason: 'fixture' },
+    ]);
+    try {
+      vi.mocked(callLLM).mockImplementationOnce(async () => {
+        seedLink(db, b.id, a.id, { auto: false, status: 'confirmed' });
+        return '{"conflict_detected":true,"conflict_with_index":1}';
+      });
+      await planItems(db, row([a.id, b.id]))[0].run();
+      expect(db.prepare('SELECT from_id,status,auto FROM links').all()).toEqual([{ from_id: b.id, status: 'confirmed', auto: 0 }]);
+    } finally {
+      vi.mocked(isLlmConfigured).mockReturnValue(false);
+    }
+  });
+
+  it('非模型降级也不应回写计划制定后已经归档的节点', async () => {
+    const node = seedNode(db, { refinement: 0.4 });
+    ageNode(node.id);
+    const [item] = planItems(db, row([node.id]));
+    updateNode(db, node.id, { archived: 1 });
+    await item.run();
+    expect(getNode(db, node.id)).toMatchObject({ refinement: 0.4, last_reconsolidated: null });
+  });
+
+  it.each(['context', 'booleans', 'independence'])('再巩固只依据仍然有效的输入和明确的更新指令 %s', async (reason) => {
+    const target = seedNode(db, { content: '原文', refinement: 0.4, independence: 0.5 });
+    const ref = seedNode(db, { content: '参考信息' });
+    ageNode(target.id);
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    try {
+      vi.mocked(callLLM).mockImplementationOnce(async () => {
+        expect(db.inTransaction).toBe(false);
+        if (reason === 'independence') {
+          updateNode(db, target.id, { independence: 0.8 });
+          return '{"needs_update":false}';
+        }
+        if (reason === 'context') updateNode(db, ref.id, { content: '用户纠正' });
+        const flag = reason === 'context' ? true : 'false';
+        return JSON.stringify({ needs_update: flag, updated_content: '错误改写', conflict_detected: flag, conflict_with_index: 1 });
+      });
+      await planItems(db, row([target.id, ref.id]))[0].run();
+      expect(getNode(db, target.id)).toMatchObject({
+        content: '原文', version: 1, independence: reason === 'independence' ? 0.8 : 0.5,
+      });
+      expect(linkExists(db, target.id, ref.id)).toBe(false);
+      expect(db.prepare('SELECT * FROM node_versions WHERE node_id=?').all(target.id)).toEqual([]);
+    } finally {
+      vi.mocked(isLlmConfigured).mockReturnValue(false);
+    }
+  });
+
+  it('同一批前一项已修改上下文，下一项用最新内容判断并保留对话上下文序号偏移', async () => {
+    const a = seedNode(db, { content: '原文 A', refinement: 0.4 });
+    const b = seedNode(db, { content: '原文 B', refinement: 0.4 });
+    ageNode(a.id); ageNode(b.id);
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    try {
+      vi.mocked(callLLM)
+        .mockResolvedValueOnce('{"needs_update":true,"updated_content":"更新 A"}')
+        .mockResolvedValueOnce('{"needs_update":true,"updated_content":"更新 B","conflict_detected":true,"conflict_with_index":2}');
+      for (const item of planItems(db, row([a.id, b.id], [], '对话'))) await item.run();
+      expect(getNode(db, a.id)).toMatchObject({ content: '更新 A', version: 2 });
+      expect(getNode(db, b.id)).toMatchObject({ content: '更新 B', version: 2 });
+      expect(linkExists(db, a.id, b.id)).toBe(true);
+    } finally {
+      vi.mocked(isLlmConfigured).mockReturnValue(false);
+    }
+  });
+
   it('plans a deep read for old version-1 nodes only', () => {
     const old = seedNode(db, { content: 'old node' });
     const revised = seedNode(db, { content: 'revised node' });
@@ -305,4 +414,22 @@ describe('perceptualReadOnRecall - search score quality gate', () => {
     if (linkExists(db, nodes[1].id, nodes[2].id)) linkCount++;
     expect(linkCount).toBeGreaterThan(0);
   });
+});
+
+it('迟到的深度再巩固不得覆盖用户纠正或加热归档记录', async () => {
+  const node = seedNode(db, { content: 'before', refinement: 0.4 });
+  ageNode(node.id);
+  vi.mocked(isLlmConfigured).mockReturnValue(true);
+  try {
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      expect(db.inTransaction).toBe(false);
+      updateNode(db, node.id, { content: 'user edit' });
+      return JSON.stringify({ needs_update: true, updated_content: 'stale' });
+    });
+    await planItems(db, row([node.id]))[0].run();
+    expect(callLLM).toHaveBeenCalled();
+    expect(getNode(db, node.id)).toMatchObject({ content: 'user edit', version: 2, refinement: 0.4, last_reconsolidated: null });
+  } finally {
+    vi.mocked(isLlmConfigured).mockReturnValue(false);
+  }
 });

@@ -61,16 +61,21 @@ export async function getQueryEmbedding(db: Database.Database,text:string,option
   }catch{return null;}
 }
 /** Reused by every semantic consumer; eligibility is evaluated BEFORE KNN truncation. */
-export const ELIGIBLE_VECTOR_SEGMENTS_SQL = `
+const eligibleVectorSegmentsSql = (nodeAccess: '' | 'NOT INDEXED') => `
   SELECT s.segment_id FROM node_segments s
-  JOIN nodes n ON n.id=s.node_id
+  JOIN nodes n ${nodeAccess} ON n.id=s.node_id
   JOIN vector_bundles b ON b.node_id=n.id AND b.profile_id=?
   JOIN metadata p ON p.key='vector.profile:' || n.id AND p.value=b.profile_id
   JOIN metadata h ON h.key='vector.input:' || n.id AND h.value=b.input_hash
   JOIN metadata c ON c.key='vector.projection_checksum:' || n.id AND c.value=b.checksum
   WHERE n.archived=0 AND n.is_superseded=0 AND n.heat>0.01
+    AND typeof(s.segment_index)='integer' AND s.segment_index>=0
+    AND s.segment_id=s.node_id || '#' || s.segment_index
     AND b.input_hash=tidemind_embedding_input_hash(n.content,n.title)
 `;
+export const ELIGIBLE_VECTOR_SEGMENTS_SQL = eligibleVectorSegmentsSql('');
+export const ELIGIBLE_VECTOR_SCAN_SQL = eligibleVectorSegmentsSql('NOT INDEXED');
+
 export function activeVectorRuntime(db: Database.Database):VectorRuntimeState|null {
   registerVectorInputFunction(db);return readVectorRuntime(db);
 }

@@ -10,11 +10,27 @@
  * - 链接正确迁移到新节点
  * - 只改 title 或只改 content 都走同一条路径
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const { handlers, electron, vectors } = vi.hoisted(() => {
+  const handlers = new Map<string, (...args: unknown[]) => Promise<{ success: boolean; newNodeId?: string; error?: string }>>();
+  const electron = { ipcMain: { handle: (key: string, fn: (...args: unknown[]) => Promise<{ success: boolean }>) => handlers.set(key, fn) } };
+  return { handlers, electron, vectors: { enabled: false, insert: vi.fn(), nearest: vi.fn() } };
+});
+vi.mock('electron', () => electron);
+vi.mock('../../client/node_modules/electron/index.js', () => electron);
+vi.mock('../../src/db/vectors.js', async importActual => ({
+  ...await importActual<typeof import('../../src/db/vectors.js')>(),
+  insertSegmentVectors: vectors.insert,
+  getVectorForNode: () => new Float32Array([1, 0, 0]),
+  searchVectors: vectors.nearest,
+}));
 
 vi.mock('../../src/strategy/loader.js', () => ({
   getParam: (_strategy: string, _param: string, fallback: number) => fallback,
   getPrompt: () => '',
+  getLLMOptions: () => ({}),
+  renderUserPrompt: () => 'test',
   loadStrategies: () => {},
   getStrategy: () => null,
 }));
@@ -41,10 +57,9 @@ vi.mock('../../src/config.js', () => ({
   isLlmConfigured: () => true,
 }));
 
-const mockGetDb = vi.fn();
 vi.mock('../../src/db/connection.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/db/connection.js')>();
-  return { ...actual, isVecLoaded: () => false, getDb: () => mockGetDb() };
+  return { ...actual, isVecLoaded: () => vectors.enabled };
 });
 
 vi.mock('../../src/llm/client.js', () => ({
@@ -57,49 +72,24 @@ vi.mock('../../src/utils/logger.js', () => ({
 
 import type Database from 'better-sqlite3';
 import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js';
-import { digest } from '../../src/tools/digest.js';
+import { registerWriteHandlers } from '../../client/electron/ipc/write.js';
+import { callLLM } from '../../src/llm/client.js';
+import { appendToStream } from '../../src/stream/writer.js';
 import { getNode } from '../../src/db/nodes.js';
 import { getLinksFrom, getLinksTo } from '../../src/db/links.js';
-import { supersedeNode } from '../../src/integrations/shared/version.js';
-import { SqliteRepository } from '../../src/db/sqlite-repository.js';
-
 let db: Database.Database;
-let repo: InstanceType<typeof SqliteRepository>;
-
 beforeEach(() => {
   vi.clearAllMocks();
+  vectors.enabled = false;
+  vectors.insert.mockReset().mockResolvedValue(1);
+  vectors.nearest.mockReset().mockReturnValue([]);
   db = setupTestDb();
-  repo = new SqliteRepository(db);
-  mockGetDb.mockReturnValue(db);
+  registerWriteHandlers(db);
 });
+afterEach(() => db.close());
 
-/**
- * 模拟 `write:editNode` IPC 的内部流程。
- * 参数、顺序都与 `client/electron/ipc/write.ts` 保持一致。
- */
-async function simulateEditNode(
-  nodeId: string,
-  newContent: string,
-  newTitle: string | null,
-  reason: string,
-): Promise<{ success: boolean; newNodeId?: string; error?: string }> {
-  const oldNode = getNode(db, nodeId);
-  if (!oldNode) return { success: false, error: `节点 ${nodeId} 不存在` };
-
-  const result = await digest(repo, {
-    content: newContent,
-    title: newTitle ?? undefined,
-    source: { tool: 'client' },
-    context: reason,
-    tags: oldNode.tags ? JSON.parse(oldNode.tags) : undefined,
-    async: false,
-  });
-
-  const newNodeId = result.created_nodes?.[0]?.id;
-  if (!newNodeId) return { success: false, error: '新节点创建失败' };
-
-  supersedeNode(db, nodeId, newNodeId);
-  return { success: true, newNodeId };
+function editNode(...args: unknown[]) {
+  return handlers.get('write:editNode')!(null, ...args);
 }
 
 describe('editNode flow (digest + supersede with title)', () => {
@@ -109,7 +99,7 @@ describe('editNode flow (digest + supersede with title)', () => {
       content: '旧的正文内容，足够长以通过质量门控',
     });
 
-    const res = await simulateEditNode(
+    const res = await editNode(
       oldNode.id,
       '新的正文内容，也是足够长的',
       '新标题',
@@ -134,7 +124,7 @@ describe('editNode flow (digest + supersede with title)', () => {
       content: '这段正文保持不变，长度足够通过质量门控',
     });
 
-    const res = await simulateEditNode(
+    const res = await editNode(
       oldNode.id,
       oldNode.content,
       '修改后的标题',
@@ -157,7 +147,7 @@ describe('editNode flow (digest + supersede with title)', () => {
       content: '旧正文内容，足够长通过门控',
     });
 
-    const res = await simulateEditNode(
+    const res = await editNode(
       oldNode.id,
       '全新的正文内容，同样足够长',
       '固定标题',
@@ -184,7 +174,7 @@ describe('editNode flow (digest + supersede with title)', () => {
     // other → old (incoming)
     seedLink(db, other.id, oldNode.id);
 
-    const res = await simulateEditNode(
+    const res = await editNode(
       oldNode.id,
       '节点A的新正文内容',
       '节点A改名',
@@ -208,7 +198,7 @@ describe('editNode flow (digest + supersede with title)', () => {
     });
     expect(oldNode.title).toBeNull();
 
-    const res = await simulateEditNode(
+    const res = await editNode(
       oldNode.id,
       oldNode.content,
       '补上的新标题',
@@ -221,7 +211,7 @@ describe('editNode flow (digest + supersede with title)', () => {
   });
 
   it('编辑不存在的节点 ID 返回错误，不创建新节点', async () => {
-    const res = await simulateEditNode(
+    const res = await editNode(
       'nonexistent-id',
       '新内容足够长足够长',
       '新标题',
@@ -230,5 +220,78 @@ describe('editNode flow (digest + supersede with title)', () => {
 
     expect(res.success).toBe(false);
     expect(res.error).toContain('不存在');
+  });
+});
+
+describe('桌面写入必须遵守用户选中的版本和对象', () => {
+  it('即使旧节点是相似度最高的候选，也保留原文和一个可见的新版本', async () => {
+    const old = seedNode(db, { title: '旧标题', content: '原文中的长期计划和下一个目标' });
+    vectors.enabled = true;
+    vectors.nearest.mockReturnValue([{ id: old.id, distance: 0 }]);
+    vi.mocked(callLLM).mockResolvedValue('错误覆盖旧稿的自动合并内容，原文中的计划');
+    const saved = await editNode(old.id, '原文中的长期计划和下一个目标', '新标题', '改标题');
+    expect(saved.success).toBe(true);
+    expect(callLLM).not.toHaveBeenCalled();
+    expect(getNode(db, old.id)).toMatchObject({ content: old.content, title: old.title, is_superseded: 1 });
+    expect(getNode(db, saved.newNodeId!)).toMatchObject({ title: '新标题', archived: 0, is_superseded: 0 });
+    expect(db.prepare('SELECT id FROM nodes WHERE archived=0 AND is_superseded=0').pluck().all()).toEqual([saved.newNodeId]);
+  });
+
+  it('保存时原文已改变或已被其他窗口替换，拒绝创建分叉', async () => {
+    const old = seedNode(db, { content: '原始版本内容' });
+    vi.mocked(appendToStream).mockImplementationOnce(async () => {
+      db.prepare("UPDATE nodes SET content='并发更新保留',version=version+1 WHERE id=?").run(old.id);
+      return 'stream:fixture';
+    });
+    expect((await editNode(old.id, '编辑器的旧稿', '修改', '')).success).toBe(false);
+    expect(getNode(db, old.id)?.content).toBe('并发更新保留');
+    expect(db.prepare('SELECT COUNT(*) FROM nodes').pluck().get()).toBe(1);
+    const result = await editNode(old.id, '新的编辑版本', '修改', '');
+    expect(result.success).toBe(true);
+    expect((await editNode(old.id, '又一个旧稿', '旧窗口', '')).success).toBe(false);
+    expect(db.prepare('SELECT COUNT(*) FROM nodes').pluck().get()).toBe(2);
+  });
+
+  it('窗口已经过时的保存请求不会追加原始记录或改写节点', async () => {
+    const old = seedNode(db, { title: 'Before' });
+    const edit = [old.id, 'Draft content', 'After', 'reason'];
+    expect(old.edit_seq).toBeDefined();
+    for (const [version, seq] of [[old.version + 1, old.edit_seq], [old.version, old.edit_seq! + 1]]) {
+      expect(await editNode(...edit, version, seq)).toMatchObject({ success: false, error: 'edit_conflict' });
+    }
+    expect(appendToStream).not.toHaveBeenCalled();
+    expect(getNode(db, old.id)).toMatchObject({ title: 'Before', is_superseded: 0 });
+  });
+
+  it.each(['is_tag', 'is_crystal', 'is_meta', 'is_keystone'])('手动编辑保留节点的 %s 身份', async role => {
+    const old = seedNode(db, { title: 'Before' });
+    db.prepare(`UPDATE nodes SET ${role} = 1 WHERE id = ?`).run(old.id);
+    const saved = await editNode(old.id, 'Edited body', 'Edited title', 'reason', old.version, old.edit_seq);
+    expect(saved.success).toBe(true);
+    expect(getNode(db, saved.newNodeId!)).toMatchObject({ [role]: 1, is_superseded: 0 });
+  });
+
+  it('迁移失败时不遗留未关联的新版本', async () => {
+    const old = seedNode(db);
+    db.exec("CREATE TRIGGER fail_replace BEFORE UPDATE OF is_superseded ON nodes BEGIN SELECT RAISE(ABORT,'fixture'); END");
+    const saved = await editNode(old.id, '这个版本不应残留', '标题', '失败演练');
+    expect(saved.success).toBe(false);
+    expect(db.prepare('SELECT id FROM nodes').pluck().all()).toEqual([old.id]);
+    expect(db.prepare('SELECT COUNT(*) FROM links').pluck().get()).toBe(0);
+    expect(getNode(db, old.id)?.is_superseded).toBe(0);
+  });
+
+  it('归档操作返回实际状态，删除链接只影响所选链接', async () => {
+    const a = seedNode(db), b = seedNode(db);
+    const selected = seedLink(db, a.id, b.id)!;
+    const kept = seedLink(db, b.id, a.id)!;
+    const remove = handlers.get('write:deleteLink')!;
+    expect(await remove(null, selected.id)).toMatchObject({ success: true });
+    expect(getLinksFrom(db, b.id).map(x => x.id)).toEqual([kept.id]);
+    expect(await remove(null, selected.id)).toMatchObject({ success: false });
+    const archive = handlers.get('write:archiveNode')!;
+    expect(await archive(null, a.id)).toMatchObject({ success: true });
+    expect(await archive(null, a.id)).toMatchObject({ success: false });
+    expect(await archive(null, 'missing')).toMatchObject({ success: false });
   });
 });

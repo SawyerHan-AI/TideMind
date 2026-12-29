@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ChevronDown,
@@ -365,7 +365,9 @@ export function AgentIntegration() {
   const { timeAgo } = useFormatters()
   const [searchParams, setSearchParams] = useSearchParams()
   const fetchSnapshot = useCallback(() => agentIntegrationsApi().snapshot(), [])
-  const { data: snapshot, loading, error, refetch } = useIPC(fetchSnapshot)
+  // React batches the page and dialog notifications for a single task update.
+  const [snapshotRevision, refetch] = useReducer((revision: number) => revision + 1, 0)
+  const { data: snapshot, loading, error } = useIPC(fetchSnapshot, snapshotRevision)
   const [scanning, setScanning] = useState(false)
   const [scanAnnouncement, setScanAnnouncement] = useState('')
   const [scanError, setScanError] = useState<string | null>(null)
@@ -414,8 +416,14 @@ export function AgentIntegration() {
 
   const scanRunning = scanning || snapshot?.scanProgress?.phase === 'discovery' || snapshot?.scanProgress?.phase === 'maintenance'
   const summary = snapshot ? summarizeSnapshot(snapshot) : null
-  const selectedFamily = snapshot ? connectionFamilies(snapshot).find(family => family.id === selectedFamilyId)
-    ?? (selectedFamilyId && selectedInstallationId ? connectionFamilies(snapshot).find(family => family.installationIds.includes(selectedInstallationId)) : null) ?? null : null
+  const selectedFamily = useMemo(() => {
+    // A custom recovery can be selected before its connection reaches the page.
+    if (!snapshot || (!selectedFamilyId && !selectedInstallationId)) return null
+    const families = connectionFamilies(snapshot)
+    return families.find(family => family.id === selectedFamilyId)
+      ?? (selectedInstallationId ? families.find(family => family.installationIds.includes(selectedInstallationId)) : null)
+      ?? null
+  }, [snapshot, selectedFamilyId, selectedInstallationId])
   useEffect(() => {
     if (!selectedFamily || selectedFamily.id === selectedFamilyId) return
     setSelectedFamilyId(selectedFamily.id)
@@ -656,6 +664,7 @@ export function AgentIntegration() {
                   onCloseMobile={() => {
                     restoreDetailFocusRef.current = true
                     setSelectedFamilyId(null)
+                    setSelectedInstallationId(null)
                   }}
                   onChanged={refetch}
                   onReconnect={installationId => openBatch([installationId])}
@@ -789,7 +798,7 @@ export function AgentIntegration() {
           requestedInstallationIds={requestedInstallationIds}
           onClose={() => setBatchOpen(false)}
           onComplete={refetch}
-          onTaskUpdate={() => refetch()}
+          onTaskUpdate={refetch}
           fallbackFocusRef={localAgentsHeadingRef}
         />
       )}
@@ -813,10 +822,9 @@ export function AgentIntegration() {
           onClose={() => setCustomAgentOpen(false)}
           onComplete={refetch}
           onReviewResult={installationId => {
-            const installation = snapshot.installations.find(item => item.id === installationId)
             setCustomAgentOpen(false)
             setSelectedHistoryInstallationId(null)
-            setSelectedFamilyId(snapshot && installation ? connectionIdForInstallation(snapshot, installation.id) : null)
+            setSelectedFamilyId(connectionIdForInstallation(snapshot, installationId))
             setSelectedInstallationId(installationId)
             requestAnimationFrame(() => localAgentsHeadingRef.current?.focus())
           }}

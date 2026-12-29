@@ -1,11 +1,11 @@
 import { ipcMain, dialog } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
 import { getClientDb } from '../db.js'
 import { createNode } from '@server/db/nodes.js'
-import { loadConfig, reloadConfig } from '@server/config.js'
+import { ConfigParseError, getConfigSourcePath, loadConfig, persistConfigPatch } from '@server/config.js'
 import { createLogger } from '@server/utils/logger.js'
+import { writeFileAtomic } from './agent-plugins/fs-utils.js'
 
 const log = createLogger('ipc-config')
 import {
@@ -24,7 +24,7 @@ import { refreshDesktopVectorRuntime } from '../cloud/vector-runtime.js'
 import { notifyMetabolismWorkerRuntimeMutation } from '../workers/metabolism-worker-runtime-mutations.js'
 
 export function registerConfigHandlers(dataDir: string): void {
-  const configPath = path.join(dataDir, 'config.toml')
+  const configPath = getConfigSourcePath()
   const strategiesDir = path.join(dataDir, 'strategies')
   const skillDir = path.join(dataDir, 'skill')
   const mcpDescPath = path.join(dataDir, 'mcp-descriptions.json')
@@ -38,8 +38,7 @@ export function registerConfigHandlers(dataDir: string): void {
 
   ipcMain.handle('config:get', () => {
     try {
-      reloadConfig()
-      return loadConfig(configPath)
+      return loadConfig(configPath, true)
     } catch {
       return {}
     }
@@ -49,24 +48,13 @@ export function registerConfigHandlers(dataDir: string): void {
     const parsedPatch = parseConfigPatch(patch)
     if (!parsedPatch.ok) return parsedPatch.error
 
-    // parse 失败时**绝不**降级为 {}:那会让 deepMerge({}, patch) 把整份 config.toml
-    // 重写成只含本次 patch 的内容,data_dir / cloud / API key / channel 等全部静默丢失
-    // (自我强化故障:第一次非原子写截断 → 第二次写抹掉全部)。损坏时中止本次更新,
-    // 向 renderer 返回结构化错误,保留原文件让用户/支持排查。
-    let current: Record<string, unknown> = {}
-    if (fs.existsSync(configPath)) {
-      try {
-        current = parseToml(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>
-      } catch (err) {
-        log.error(`config:update 中止——config.toml 解析失败,拒绝覆盖以免丢失其余配置: ${(err as Error).message}`)
-        return { success: false, error: 'config_parse_failed', details: [(err as Error).message] }
-      }
+    try {
+      persistConfigPatch(parsedPatch.data, configPath)
+    } catch (err) {
+      const error = err instanceof ConfigParseError ? 'config_parse_failed' : 'config_write_failed'
+      log.error(`config:update failed: ${error}`)
+      return { success: false, error, details: [(err as Error).message] }
     }
-
-    // deep merge
-    const merged = deepMerge(current, parsedPatch.data)
-    writeConfigAtomic(configPath, stringifyToml(merged as any))
-    reloadConfig()
 
     // 清掉 LLM client 缓存:用户改 API key / Vertex project_id / 模型选择后,
     // 旧 SDK 实例会持续用旧凭证返 401。指纹 cacheKey 已能盖住大多数场景,
@@ -86,7 +74,7 @@ export function registerConfigHandlers(dataDir: string): void {
         JSON.stringify({ key: 'settings_changed', params: { section: sections.join('/') } }),
         JSON.stringify({ section: sections.join('/'), changed_keys: Object.keys(parsedPatch.data) }),
       )
-    } catch {}
+    } catch { /* 时间线记录不影响已经保存的设置。 */ }
 
     // 显式返回成功:契约统一为 {success, error?},让 renderer 能区分写入成功 /
     // 校验失败 / config.toml 损坏(后两者已分别返回 {success:false,...})。
@@ -123,7 +111,7 @@ export function registerConfigHandlers(dataDir: string): void {
     if (!parsedReason.ok) return parsedReason.error
 
     const filePath = path.join(strategiesDir, `${parsedName.data}.system.md`)
-    fs.writeFileSync(filePath, parsedContent.data)
+    writeSettingFile(filePath, parsedContent.data)
 
     // 记录版本历史 + 创建 meta 节点
     recordStrategyVersion(parsedName.data, parsedContent.data, parsedReason.data ?? null, 'user')
@@ -153,7 +141,7 @@ export function registerConfigHandlers(dataDir: string): void {
     if (!parsedReason.ok) return parsedReason.error
 
     const filePath = path.join(strategiesDir, `${parsedName.data}.user.md`)
-    fs.writeFileSync(filePath, parsedContent.data)
+    writeSettingFile(filePath, parsedContent.data)
     recordStrategyVersion(`${parsedName.data}:user`, parsedContent.data, parsedReason.data ?? null, 'user')
     notifyMetabolismWorkerRuntimeMutation('strategy')
   })
@@ -181,7 +169,7 @@ export function registerConfigHandlers(dataDir: string): void {
     if (!row) throw new Error(`User prompt version ${parsedVersion.data} not found for strategy ${parsedName.data}`)
 
     const filePath = path.join(strategiesDir, `${parsedName.data}.user.md`)
-    fs.writeFileSync(filePath, row.content)
+    writeSettingFile(filePath, row.content)
     recordStrategyVersion(`${parsedName.data}:user`, row.content, `回滚至 v${parsedVersion.data}`, 'user')
     notifyMetabolismWorkerRuntimeMutation('strategy')
   })
@@ -192,31 +180,18 @@ export function registerConfigHandlers(dataDir: string): void {
     const parsed = parseStrategyParamArgs(name, key, value)
     if (!parsed.ok) return parsed.error
 
-    // 优先在 .params.md 文件中查找和更新参数
-    const paramsPath = path.join(strategiesDir, `${parsed.data.name}.params.md`)
-    const mainPath = path.join(strategiesDir, `${parsed.data.name}.system.md`)
-
-    // 尝试在 params 文件中更新
-    if (fs.existsSync(paramsPath)) {
-      const result = updateParamInFile(paramsPath, parsed.data.key, parsed.data.value)
-      if (result) {
-        recordStrategyVersion(parsed.data.name, fs.readFileSync(paramsPath, 'utf-8'), `参数 ${parsed.data.key} 更新为 ${parsed.data.value}`, 'user')
-        notifyMetabolismWorkerRuntimeMutation('strategy')
-        return
-      }
+    const { name: strategy, key: param, value: next } = parsed.data
+    for (const part of ['params', 'system']) {
+      const filePath = path.join(strategiesDir, `${strategy}.${part}.md`)
+      if (!fs.existsSync(filePath)) continue
+      const content = updateParamInFile(filePath, param, next)
+      if (content === null) continue
+      // 与 strategy/loader 的文件监视器一致，独立的参数表不能进入系统提示词历史。
+      recordStrategyVersion(part === 'params' ? `${strategy}.params` : strategy, content, `参数 ${param} 更新为 ${next}`, 'user')
+      notifyMetabolismWorkerRuntimeMutation('strategy')
+      return
     }
-
-    // 回退到主文件
-    if (fs.existsSync(mainPath)) {
-      const result = updateParamInFile(mainPath, parsed.data.key, parsed.data.value)
-      if (result) {
-        recordStrategyVersion(parsed.data.name, fs.readFileSync(mainPath, 'utf-8'), `参数 ${parsed.data.key} 更新为 ${parsed.data.value}`, 'user')
-        notifyMetabolismWorkerRuntimeMutation('strategy')
-        return
-      }
-    }
-
-    throw new Error(`Param ${parsed.data.key} not found in strategy ${parsed.data.name}`)
+    throw new Error(`Param ${param} not found in strategy ${strategy}`)
   })
 
   // --- 策略版本历史 ---
@@ -225,10 +200,16 @@ export function registerConfigHandlers(dataDir: string): void {
     const parsedName = parseConfigFileName(name)
     if (!parsedName.ok) return parsedName.error
 
-    const db = getClientDb()
-    return db.prepare(
-      'SELECT version, content, change_reason, changed_by, created FROM strategy_versions WHERE strategy_name = ? ORDER BY version DESC LIMIT 50'
-    ).all(parsedName.data)
+    const isSystemVersion = systemVersionFilter(strategiesDir, parsedName.data)
+    const rows = getClientDb().prepare(
+      'SELECT version, content, change_reason, changed_by, created FROM strategy_versions WHERE strategy_name = ? ORDER BY version DESC'
+    ).iterate(parsedName.data) as Iterable<StrategyVersion>
+    const versions: StrategyVersion[] = []
+    for (const row of rows) {
+      if (isSystemVersion(row)) versions.push(row)
+      if (versions.length === 50) break
+    }
+    return versions
   })
 
   ipcMain.handle('config:strategy:rollback', (_e, name: unknown, version: unknown) => {
@@ -239,13 +220,15 @@ export function registerConfigHandlers(dataDir: string): void {
 
     const db = getClientDb()
     const row = db.prepare(
-      'SELECT content FROM strategy_versions WHERE strategy_name = ? AND version = ?'
-    ).get(parsedName.data, parsedVersion.data) as { content: string } | undefined
-    if (!row) throw new Error(`Version ${parsedVersion.data} not found for strategy ${parsedName.data}`)
+      'SELECT content, change_reason, changed_by FROM strategy_versions WHERE strategy_name = ? AND version = ?'
+    ).get(parsedName.data, parsedVersion.data) as StrategyVersion | undefined
+    if (!row || !systemVersionFilter(strategiesDir, parsedName.data)(row)) {
+      throw new Error(`Version ${parsedVersion.data} not found for strategy ${parsedName.data}`)
+    }
 
     // 写入文件
     const filePath = path.join(strategiesDir, `${parsedName.data}.system.md`)
-    fs.writeFileSync(filePath, row.content)
+    writeSettingFile(filePath, row.content)
 
     // 记录回滚版本
     recordStrategyVersion(parsedName.data, row.content, `回滚至 v${parsedVersion.data}`, 'user')
@@ -279,44 +262,33 @@ export function registerConfigHandlers(dataDir: string): void {
 
   // --- MCP 工具描述 ---
 
-  ipcMain.handle('config:mcp-descriptions', () => {
+  function readDescriptions(): Record<string, string> {
     if (!fs.existsSync(mcpDescPath)) return {}
-    try {
-      return JSON.parse(fs.readFileSync(mcpDescPath, 'utf-8'))
-    } catch {
-      return {}
-    }
+    const raw = JSON.parse(fs.readFileSync(mcpDescPath, 'utf-8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid MCP descriptions')
+    return raw
+  }
+
+  ipcMain.handle('config:mcp-descriptions', () => {
+    try { return readDescriptions() } catch { return {} }
   })
 
   ipcMain.handle('config:mcp-descriptions:update', (_e, descriptions: unknown, changedTool?: unknown) => {
     const parsedDescriptions = parseStringRecord(descriptions, 'descriptions')
     if (!parsedDescriptions.ok) return parsedDescriptions.error
 
-    let parsedChangedTool: string | undefined
+    // 单个工具编辑器传来的其它字段可能已过时，始终与落盘的最新版合并。
+    const previous = readDescriptions()
+    let next = parsedDescriptions.data
     if (changedTool !== undefined) {
       const parsed = parseConfigFileName(changedTool, 'changedTool')
       if (!parsed.ok) return parsed.error
-      parsedChangedTool = parsed.data
+      if (!Object.hasOwn(next, parsed.data)) throw new Error('Missing changed tool description')
+      next = { ...previous, [parsed.data]: next[parsed.data] }
     }
-
-    // 读取旧版本，找出实际变更的工具
-    let oldDescriptions: Record<string, string> = {}
-    if (fs.existsSync(mcpDescPath)) {
-      try { oldDescriptions = JSON.parse(fs.readFileSync(mcpDescPath, 'utf-8')) } catch {}
-    }
-
-    fs.writeFileSync(mcpDescPath, JSON.stringify(parsedDescriptions.data, null, 2))
-
-    // 按工具独立记录版本，只记录实际变更的
-    if (parsedChangedTool && parsedDescriptions.data[parsedChangedTool] !== oldDescriptions[parsedChangedTool]) {
-      recordStrategyVersion(`mcp-desc:${parsedChangedTool}`, parsedDescriptions.data[parsedChangedTool], 'MCP 工具描述更新', 'user')
-    } else {
-      // fallback：找出所有变更的工具分别记录
-      for (const [name, desc] of Object.entries(parsedDescriptions.data)) {
-        if (desc !== oldDescriptions[name]) {
-          recordStrategyVersion(`mcp-desc:${name}`, desc, 'MCP 工具描述更新', 'user')
-        }
-      }
+    writeSettingFile(mcpDescPath, JSON.stringify(next, null, 2))
+    for (const [name, desc] of Object.entries(next)) {
+      if (desc !== previous[name]) recordStrategyVersion(`mcp-desc:${name}`, desc, 'MCP 工具描述更新', 'user')
     }
   })
 
@@ -342,13 +314,9 @@ export function registerConfigHandlers(dataDir: string): void {
     ).get(`mcp-desc:${parsedToolName.data}`, parsedVersion.data) as { content: string } | undefined
     if (!row) throw new Error(`Version ${parsedVersion.data} not found for mcp-desc:${parsedToolName.data}`)
 
-    // 更新 JSON 文件中对应工具的描述
-    let descriptions: Record<string, string> = {}
-    if (fs.existsSync(mcpDescPath)) {
-      try { descriptions = JSON.parse(fs.readFileSync(mcpDescPath, 'utf-8')) } catch {}
-    }
+    const descriptions = readDescriptions()
     descriptions[parsedToolName.data] = row.content
-    fs.writeFileSync(mcpDescPath, JSON.stringify(descriptions, null, 2))
+    writeSettingFile(mcpDescPath, JSON.stringify(descriptions, null, 2))
     recordStrategyVersion(`mcp-desc:${parsedToolName.data}`, row.content, `回滚至 v${parsedVersion.data}`, 'user')
   })
 
@@ -382,7 +350,7 @@ export function registerConfigHandlers(dataDir: string): void {
     if (!parsedReason.ok) return parsedReason.error
 
     const filePath = path.join(skillDir, `${parsedName.data}.md`)
-    fs.writeFileSync(filePath, parsedContent.data)
+    writeSettingFile(filePath, parsedContent.data)
     recordStrategyVersion(`skill:${parsedName.data}`, parsedContent.data, parsedReason.data ?? null, 'user')
   })
 
@@ -410,7 +378,7 @@ export function registerConfigHandlers(dataDir: string): void {
     if (!row) throw new Error(`Version ${parsedVersion.data} not found for skill ${parsedName.data}`)
 
     const filePath = path.join(skillDir, `${parsedName.data}.md`)
-    fs.writeFileSync(filePath, row.content)
+    writeSettingFile(filePath, row.content)
     recordStrategyVersion(`skill:${parsedName.data}`, row.content, `回滚至 v${parsedVersion.data}`, 'user')
   })
 
@@ -425,30 +393,44 @@ export function registerConfigHandlers(dataDir: string): void {
   })
 }
 
-/**
- * 在指定文件中查找并更新参数值，返回是否成功
- */
-function updateParamInFile(filePath: string, key: string, value: string): boolean {
-  let content = fs.readFileSync(filePath, 'utf-8')
-  const lines = content.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (!line.startsWith('|') || line.match(/^\|\s*-+/)) continue
-    const cells = line.split('|').map(c => c.trim()).filter(Boolean)
-    if (cells.length < 2) continue
-    if (cells[0] === key) {
-      const parts = line.split('|')
-      if (parts.length >= 3) {
-        const oldVal = parts[2]
-        const padded = oldVal.replace(oldVal.trim(), value)
-        parts[2] = padded
-        lines[i] = parts.join('|')
-        fs.writeFileSync(filePath, lines.join('\n'))
-        return true
-      }
-    }
+function writeSettingFile(filePath: string, content: string): void {
+  const entry = fs.lstatSync(filePath, { throwIfNoEntry: false })
+  const target = entry ? fs.realpathSync(filePath) : filePath
+  writeFileAtomic(target, content, { mode: entry ? fs.statSync(target).mode & 0o777 : 0o600 })
+}
+
+type StrategyVersion = { content: string; change_reason: string | null; changed_by: string }
+
+/** 旧记录没有目标文件列。只排除可识别的独立参数变更，保留内嵌参数的历史。 */
+function systemVersionFilter(dir: string, name: string): (row: StrategyVersion) => boolean {
+  const params = path.join(dir, `${name}.params.md`)
+  if (!fs.existsSync(params)) return () => true
+  const keys = parseParamsFromStrategy(fs.readFileSync(params, 'utf8'))
+  return row => {
+    const reason = row.change_reason ?? ''
+    const key = row.changed_by === 'learning2'
+      ? /^Learning II (?:参数调整|回滚): (\S+) /.exec(reason)?.[1]
+      : /^参数 (\S+) 更新为 /.exec(reason)?.[1]
+    if (!key || !Object.hasOwn(keys, key) || /^##\s+.*System\s*Prompt/im.test(row.content)) return true
+    return !Object.hasOwn(parseParamsFromStrategy(row.content), key)
   }
-  return false
+}
+
+function updateParamInFile(filePath: string, key: string, value: string): string | null {
+  const lines = fs.readFileSync(filePath, 'utf-8').split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('|')) continue
+    const parts = lines[i].split('|')
+    if (parts.length < 3 || parts[1].trim() !== key) continue
+    // JSON 字符串里的竖线会提前结束表格单元格。用 JSON 转义保留原字符。
+    const cell = key === 'profile_fields' ? value.replaceAll('|', '\\u007c') : value
+    parts[2] = parts[2].replace(parts[2].trim(), () => cell)
+    lines[i] = parts.join('|')
+    const content = lines.join('\n')
+    writeSettingFile(filePath, content)
+    return content
+  }
+  return null
 }
 
 /**
@@ -497,7 +479,7 @@ function recordStrategyVersion(
         JSON.stringify({ strategy_name: name, version: newVersion, action: reason?.includes('回滚') ? 'rollback' : 'update' }),
         changedBy === 'learning2' ? 'brain' : 'user',
       )
-    } catch {}
+    } catch { /* 时间线记录不影响已经保存的设置。 */ }
   } catch (err) {
     log.error(`策略版本记录失败: ${(err as Error).message}`)
   }
@@ -543,44 +525,4 @@ function parseParamsFromStrategy(content: string): Record<string, number | strin
     }
   }
   return params
-}
-
-/**
- * 原子写 config.toml(与 updater/channel.ts 2026-05-20 Audit B-3 同模式)。
- *
- * 裸 writeFileSync 是 truncate + write 两步,中途崩溃/断电留下半截 TOML;外部并发
- * 读者(外部 Agent 拉起的 mcp-server.cjs / hook 脚本 / daemon)在窗口期会读到 0 字节
- * → parseToml('') → {} → 全字段回退默认。tmp file + POSIX rename(原子)消除该窗口。
- * .tmp 用 pid + 时间戳避免多个 Electron 实例打架;dataDir 与 tmp 同卷,rename 不跨设备。
- */
-function writeConfigAtomic(configPath: string, content: string): void {
-  fs.mkdirSync(path.dirname(configPath), { recursive: true })
-  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`
-  try {
-    fs.writeFileSync(tmpPath, content, 'utf-8')
-    fs.renameSync(tmpPath, configPath)
-  } catch (err) {
-    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
-    throw err
-  }
-}
-
-// Prototype-pollution 守卫:与 src/config.ts:113 的 daemon 端 deepMerge 对齐。
-// JSON 反序列化的 own enumerable __proto__ / constructor / prototype key 不应
-// 被递归赋值到 target —— 否则攻击 patch 可污染 Object.prototype,影响主进程
-// 后续所有对象的属性查询。
-const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
-
-function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
-  const result = { ...target }
-  for (const key of Object.keys(source)) {
-    if (FORBIDDEN_KEYS.has(key)) continue
-    if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key]) &&
-        target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])) {
-      result[key] = deepMerge(target[key] as Record<string, unknown>, source[key] as Record<string, unknown>)
-    } else {
-      result[key] = source[key]
-    }
-  }
-  return result
 }

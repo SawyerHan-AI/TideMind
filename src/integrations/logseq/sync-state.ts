@@ -33,8 +33,8 @@ export function ensureSyncSchema(db: Database.Database): void {
   // 兼容：为已有表添加 segment_hashes 列（段级去重）
   execIgnoringDuplicateColumn(db, "ALTER TABLE logseq_sync ADD COLUMN segment_hashes TEXT DEFAULT '[]'");
 
-  // 迁移到复合主键 (file_path, source_id)，支持多实例
-  try {
+  // 迁移到复合主键。复制、删旧表和改名必须同成同败，失败时禁止继续用单文件主键写多来源。
+  db.transaction(() => {
     const tableInfo = db.prepare("PRAGMA table_info(logseq_sync)").all() as Array<{ name: string; pk: number }>;
     const pkColumns = tableInfo.filter(c => c.pk > 0).map(c => c.name);
     // 仅当主键只有 file_path 时才迁移
@@ -60,7 +60,7 @@ export function ensureSyncSchema(db: Database.Database): void {
       db.exec('DROP TABLE logseq_sync');
       db.exec('ALTER TABLE logseq_sync_v2 RENAME TO logseq_sync');
     }
-  } catch { /* migration already done or not needed */ }
+  })();
 }
 
 /**
@@ -71,12 +71,14 @@ export function getFileState(
   filePath: string,
   sourceId?: string,
 ): FileSyncState | null {
-  const row = sourceId
-    ? db.prepare('SELECT * FROM logseq_sync WHERE file_path = ? AND source_id = ?').get(filePath, sourceId) as Record<string, unknown> | undefined
-    : db.prepare('SELECT * FROM logseq_sync WHERE file_path = ?').get(filePath) as Record<string, unknown> | undefined;
+  // 未指定来源只匹配默认来源，兼容早期空串 ID；不能读取同名文件在其他 graph 下的版本。
+  const row = sourceId === undefined
+    ? db.prepare("SELECT * FROM logseq_sync WHERE file_path = ? AND source_id IN ('__default__', '') ORDER BY source_id DESC LIMIT 1").get(filePath)
+    : db.prepare('SELECT * FROM logseq_sync WHERE file_path = ? AND source_id = ?').get(filePath, sourceId);
+  return row ? decodeFileState(row as Record<string, unknown>) : null;
+}
 
-  if (!row) return null;
-
+function decodeFileState(row: Record<string, unknown>): FileSyncState {
   return {
     file_path: row.file_path as string,
     content_hash: row.content_hash as string,
@@ -95,23 +97,14 @@ export function getAllFileStates(
   db: Database.Database,
   sourceId?: string,
 ): Map<string, FileSyncState> {
-  const rows = sourceId
-    ? db.prepare('SELECT * FROM logseq_sync WHERE source_id = ?').all(sourceId) as Array<Record<string, unknown>>
-    : db.prepare('SELECT * FROM logseq_sync').all() as Array<Record<string, unknown>>;
+  const rows = sourceId === undefined
+    ? db.prepare("SELECT * FROM logseq_sync WHERE source_id IN ('__default__', '') ORDER BY source_id").iterate()
+    : db.prepare('SELECT * FROM logseq_sync WHERE source_id = ?').iterate(sourceId);
   const map = new Map<string, FileSyncState>();
-
   for (const row of rows) {
-    map.set(row.file_path as string, {
-      file_path: row.file_path as string,
-      content_hash: row.content_hash as string,
-      mtime: row.mtime as number,
-      size: row.size as number,
-      last_synced: row.last_synced as string,
-      node_ids: row.node_ids ? JSON.parse(row.node_ids as string) : [],
-      segment_hashes: row.segment_hashes ? JSON.parse(row.segment_hashes as string) : [],
-    });
+    const state = decodeFileState(row as Record<string, unknown>);
+    map.set(state.file_path, state);
   }
-
   return map;
 }
 
@@ -147,10 +140,10 @@ export function removeFileState(
   filePath: string,
   sourceId?: string,
 ): void {
-  if (sourceId) {
-    db.prepare('DELETE FROM logseq_sync WHERE file_path = ? AND source_id = ?').run(filePath, sourceId);
+  if (sourceId === undefined) {
+    db.prepare("DELETE FROM logseq_sync WHERE file_path = ? AND source_id IN ('__default__', '')").run(filePath);
   } else {
-    db.prepare('DELETE FROM logseq_sync WHERE file_path = ?').run(filePath);
+    db.prepare('DELETE FROM logseq_sync WHERE file_path = ? AND source_id = ?').run(filePath, sourceId);
   }
 }
 

@@ -443,18 +443,42 @@ it('真实 watcher 拒绝 symlink，停止等待在途任务，重启不会复�
   }
 }, 10000);
 
-it('未变更轮询只扫描文件元数据，不重读整库正文构建未使用的索引', async () => {
+it('未变更轮询不重读已验证的正文，等长且保留 mtime 的修改仍会导入', async () => {
+  const { computeContentHash } = await import('../../../src/integrations/obsidian/sync-state.js');
+  const safeFs = await import('../../../src/utils/safe-fs.js');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'eb-no-reread-'));
   const file = path.join(root, 'existing.md');
-  fs.writeFileSync(file, 'Existing imported note.');
+  const original = 'Existing imported note. This is synthetic content for periodic polling.';
+  const revised = original.replace('Existing', 'Modified');
+  fs.writeFileSync(file, original);
+  fs.utimesSync(file, 1609980010, 1609980010);
   const stat = fs.statSync(file);
-  setFileState(db, { file_path: 'existing.md', content_hash: 'existing', mtime: Math.floor(stat.mtimeMs),
+  setFileState(db, { file_path: 'existing.md', content_hash: computeContentHash(original), mtime: stat.mtimeMs,
     size: stat.size, node_ids: [], last_synced: new Date().toISOString() }, 'no-reread');
-  const spy = vi.spyOn(fs, 'readFileSync');
+  const reads = vi.spyOn(safeFs, 'safeReadVaultTextFileSync');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
-    await startObsidianSource(db, 'no-reread', root);
-    expect(spy.mock.calls.filter(([target]) => String(target) === file)).toHaveLength(0);
-  } finally { spy.mockRestore(); await stopObsidianSource('no-reread'); fs.rmSync(root, { recursive: true, force: true }); }
+    await startObsidianSource(db, 'no-reread', root, 30);
+    expect(reads).toHaveBeenCalledWith(file, root);
+    reads.mockClear();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(reads).not.toHaveBeenCalledWith(file, root);
+    await stopObsidianSource('no-reread');
+    await startObsidianSource(db, 'no-reread', root, 30);
+    expect(reads).not.toHaveBeenCalledWith(file, root);
+    const { triggerFullRescan } = await import('../../../src/integrations/obsidian/index.js');
+    await triggerFullRescan(db, 'no-reread', root);
+    expect(reads).toHaveBeenCalledWith(file, root);
+    fs.writeFileSync(file, revised);
+    fs.utimesSync(file, 1609980010, 1609980010);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(() => expect(getFileState(db, 'existing.md', 'no-reread')?.content_hash).toBe(computeContentHash(revised)));
+  } finally {
+    await stopObsidianSource('no-reread');
+    reads.mockRestore();
+    vi.useRealTimers();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it('运行中库根被空目录替换时不归档原图，恢复同一目录后才承认真删除', async () => {

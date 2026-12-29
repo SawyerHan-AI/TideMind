@@ -22,16 +22,6 @@ export class SynapticPartialEffectError extends Error {
   }
 }
 
-/** M8.5:云同步活跃(cloud_last_synced_version 存在)→ A 类衰减由 generation 重算负责,daily 跳过。 */
-function isCloudSyncActive(db: Database.Database): boolean {
-  try {
-    const row = db.prepare(`SELECT value FROM metadata WHERE key = 'cloud_last_synced_version'`).get() as { value?: string } | undefined;
-    return row?.value != null;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * 每日突触衰减 + 归档判定
  *
@@ -48,19 +38,25 @@ function* runSynapticScalingBatches(db: Database.Database, testHooks?: {
 }): Generator<'node' | 'node_slow' | 'link' | 'link_slow', {
   decayed: number;
 }, void> {
-  // M8.5:云同步用户的 heat/link 衰减改由云端 generation 锚点 + 本地 recomputeToGeneration
-  // 负责(各端重算),本地 daily wall-clock 会与之双重衰减,故跳过。纯本地用户(无
-  // cloud_last_synced_version)仍跑 wall-clock 衰减。
-  if (isCloudSyncActive(db)) return { decayed: 0 };
+  // 首次同步完成后由云端维护节点和链接。每个短写事务都要重查游标，避免
+  // 批间让出期间同步接管后再衰减一次。读取失败时不能当作未同步继续写。
+  const synced = db.prepare("SELECT 1 FROM metadata WHERE key = 'cloud_last_synced_version'");
+  if (synced.get()) return { decayed: 0 };
+  const applyLocalBatch = db.transaction((apply: () => void) => {
+    if (synced.get()) return false;
+    apply();
+    return true;
+  });
 
   let decayed = 0;
 
   // 只处理 heat > 0.01 的节点（极低 heat 的自然沉底，不浪费计算）
   // archived/superseded 节点不参与 heat decay,它们已被冰冻在 0.02
-  const nodes = db.prepare(`
+  const nodeIds = db.prepare(`
     SELECT n.id
     FROM nodes n WHERE n.heat > 0.01 AND n.archived = 0 AND n.is_superseded = 0
-  `).all() as Array<{ id: string }>;
+    ORDER BY n.rowid
+  `).pluck().all() as string[];
 
   // maturity_score 权重，与 graph/maturity.ts 一致（动态加载策略参数）
   const wH = getParam('recall-rank', 'heat_weight', 0.2);
@@ -99,14 +95,15 @@ function* runSynapticScalingBatches(db: Database.Database, testHooks?: {
       AND heat > 0.01 AND archived = 0 AND is_superseded = 0
   `);
 
-  // 分批事务：每 BATCH_SIZE 个节点一个事务，减少写锁持有时间
-  const BATCH_SIZE = 200;
-  for (let i = 0; i < nodes.length; i += BATCH_SIZE) {
-    const batch = nodes.slice(i, i + BATCH_SIZE);
+  // 按页局部性遍历，避免把相隔很远的记录反复写入 WAL。文件库沿用每批
+  // 200 条的锁交接策略。私有内存库没有文件提交开销，可以更频繁地让出事件循环。
+  const BATCH_SIZE = db.memory ? 100 : 200;
+  for (let i = 0; i < nodeIds.length; i += BATCH_SIZE) {
+    const batch = nodeIds.slice(i, i + BATCH_SIZE);
     const batchStartedAt = Date.now();
-    db.transaction(() => {
+    const applied = applyLocalBatch.immediate(() => {
       decayed += updateBatch.run({
-        ids: JSON.stringify(batch.map(node => node.id)),
+        ids: JSON.stringify(batch),
         base: decayBase,
         damping: decayDamping,
         wH,
@@ -116,7 +113,8 @@ function* runSynapticScalingBatches(db: Database.Database, testHooks?: {
         ts: now(),
       }).changes;
       // 不再归档 — heat 自然衰减到极低值即可，recall 按 heat 排序自然沉底
-    }).immediate();
+    });
+    if (!applied) break;
     const batchDurationMs = testHooks?.nodeBatchDurationMs?.() ?? (Date.now() - batchStartedAt);
     if (batchDurationMs > 50) log.warn(`node decay batch transaction took ${batchDurationMs}ms`);
     yield batchDurationMs > 10 ? 'node_slow' : 'node';
@@ -135,77 +133,65 @@ function* runSynapticScalingBatches(db: Database.Database, testHooks?: {
   // 这把20k links的百毫秒级单writer事务拆成短事务，同时保持并发安全。
   if (testHooks?.beforeFirstLinkBatch) testHooks.beforeFirstLinkBatch();
   const LINK_BATCH_SIZE = 200;
-  const linkIds = db.prepare(
+  const linkIds = synced.get() ? [] : db.prepare(
     "SELECT id FROM links WHERE status = 'confirmed' AND deleted = 0 ORDER BY id",
-  ).all() as Array<{ id: string }>;
-  const updateLinkBatch = db.prepare(`
-      WITH computed AS MATERIALIZED (
-        SELECT l.id,
-          l.strength <= @threshold AS should_purge,
-          CASE
-            WHEN l.strength > @threshold
-              AND NOT (
-                json_valid(l.relation) = 1
-                AND json_type(l.relation) = 'array'
-                AND EXISTS (
-                  SELECT 1 FROM json_each(l.relation) AS relation_item
-                  WHERE CASE
-                    WHEN relation_item.type = 'object'
-                    THEN json_extract(relation_item.value, '$.type') = 'tagged'
-                    ELSE 0
-                  END
-                )
-              )
-            THEN MIN(1.0, l.strength * (1 - @base * (1 - SQRT(
-              COALESCE(a.heat, 0) * COALESCE(b.heat, 0)
-            ))))
-            ELSE NULL
-          END AS next_strength
-        FROM links l
-        LEFT JOIN nodes a ON a.id = l.from_id
-        LEFT JOIN nodes b ON b.id = l.to_id
-        WHERE l.id IN (SELECT value FROM json_each(@ids))
-          AND l.status = 'confirmed' AND l.deleted = 0
-      )
-      UPDATE links
-      SET strength = CASE
-            WHEN computed.should_purge OR computed.next_strength <= @threshold THEN links.strength
-            ELSE computed.next_strength
-          END,
-          deleted = CASE
-            WHEN computed.should_purge OR computed.next_strength <= @threshold THEN 1
-            ELSE 0
-          END,
-          edit_seq = edit_seq + CASE
-            WHEN computed.should_purge OR computed.next_strength <= @threshold THEN 1
-            ELSE 0
-          END,
-          updated = @ts
-      FROM computed
-      WHERE links.id = computed.id
-        AND (computed.should_purge OR computed.next_strength IS NOT NULL)
-      RETURNING deleted
-  `);
-  for (let index = 0; index < linkIds.length; index += LINK_BATCH_SIZE) {
-    const inventoryIds = JSON.stringify(linkIds.slice(index, index + LINK_BATCH_SIZE).map(row => row.id));
-    const batchStartedAt = Date.now();
-    db.transaction(() => {
-      // purge与decay必须在同一current-row批次里完成。否则尚未处理的
-      // link在前一批yield后被前台降到threshold时，会同时错过旧purge清册
-      // 和decay的strength>threshold谓词，残留到下一个cadence。
-      // 单条UPDATE在同一SQLite snapshot中按current strength分流，既保留低强度
-      // tagged link也应被purge的旧语义，又避免每批两次UPDATE的锁内往返。
-      const changed = updateLinkBatch.all({
-        ids: inventoryIds,
-        base: linkDecayBase,
-        threshold: linkDeleteThreshold,
-        ts: now(),
-      }) as Array<{ deleted: number }>;
-      for (const row of changed) {
-        if (row.deleted === 1) linkDeleted++;
-        else linkDecayed++;
+  ).pluck().all() as string[];
+  // 清册 id 唯一，CROSS JOIN 从小页按主键查当前行，省去 IN 的临时索引。
+  // 标签边在 SQL 内过滤，单条关系直接取 type，多条仍查整个数组。
+  // 先处理已到删除阈值的链接，标签边也不例外。
+  const readLinkBatch = db.prepare(`
+    SELECT l.rowid,
+      CASE
+        WHEN l.strength <= @threshold THEN @threshold
+        WHEN l.strength > @threshold THEN MIN(1.0, l.strength * (1 - @base * (1 - SQRT(
+          COALESCE((SELECT heat FROM nodes WHERE id = l.from_id), 0) *
+          COALESCE((SELECT heat FROM nodes WHERE id = l.to_id), 0)
+        ))))
+      END AS next_strength
+    FROM json_each(@ids) AS batch
+    CROSS JOIN links l INDEXED BY sqlite_autoindex_links_1 ON l.id = batch.value
+    WHERE l.status='confirmed' AND l.deleted=0
+      AND CASE
+        WHEN l.strength <= @threshold OR NOT json_valid(l.relation) THEN 1
+        WHEN json_array_length(l.relation) <= 1 THEN json_extract(l.relation, '$[0].type') IS NOT 'tagged'
+        ELSE NOT EXISTS (
+          SELECT 1 FROM json_each(l.relation) AS item
+          WHERE CASE WHEN item.type='object' THEN json_extract(item.value, '$.type')='tagged' ELSE 0 END
+        )
+      END
+  `).raw().safeIntegers();
+  // rowid 以 bigint 无损传递，只在同一写事务内复用，避免再查一次文本主键。
+  // 普通衰减不改 deleted，避免维护相关索引。
+  const updateStrength = db.prepare('UPDATE links SET strength=?, updated=? WHERE rowid=?');
+  const purge = db.prepare('UPDATE links SET deleted=1, edit_seq=edit_seq+1, updated=? WHERE rowid=?');
+  // 按实际写入数而非清册长度限制短事务。标签边通常只读不写，最多多读
+  // 三小页来填满本批，5ms 后不再取下一页。每次提交后仍让出锁和前台窗口。
+  let index = 0;
+  const applyLinkBatch = () => {
+    const started = Date.now();
+    const ts = now();
+    let remaining = LINK_BATCH_SIZE;
+    for (let page = 0; page < 4 && remaining > 0 && index < linkIds.length; page++) {
+      if (page > 0 && Date.now() - started >= 5) break;
+      const batch = linkIds.slice(index, index + remaining);
+      index += batch.length;
+      const rows = readLinkBatch.all({
+        ids: JSON.stringify(batch), base: linkDecayBase, threshold: linkDeleteThreshold,
+      }) as Array<[bigint, number | null]>;
+      for (const [rowid, strength] of rows) {
+        if (strength === null) continue;
+        if (strength <= linkDeleteThreshold) {
+          linkDeleted += purge.run(ts, rowid).changes;
+        } else {
+          linkDecayed += updateStrength.run(strength, ts, rowid).changes;
+        }
+        remaining--;
       }
-    }).immediate();
+    }
+  };
+  while (index < linkIds.length) {
+    const batchStartedAt = Date.now();
+    if (!applyLocalBatch.immediate(applyLinkBatch)) break;
     const batchDurationMs = testHooks?.linkBatchDurationMs?.() ?? (Date.now() - batchStartedAt);
     if (batchDurationMs > 50) log.warn(`link decay batch transaction took ${batchDurationMs}ms`);
     yield batchDurationMs > 10 ? 'link_slow' : 'link';
@@ -262,7 +248,8 @@ export async function runSynapticScalingCooperatively(
   const FOREGROUND_FAIRNESS_PAUSE_MS = 5;
   const pauseForFairness = options?.pauseForFairness
     ?? ((delayMs: number) => new Promise<void>(resolve => setTimeout(resolve, delayMs)));
-  const shouldPauseForFairness = options?.shouldPauseForFairness ?? (() => true);
+  // 私有内存库没有跨连接的写锁竞争。显式前台信号优先，文件库默认继续保护前台。
+  const shouldPauseForFairness = options?.shouldPauseForFairness ?? (() => !db.memory);
   try {
     let step = batches.next();
     while (!step.done) {

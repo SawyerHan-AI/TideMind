@@ -65,6 +65,23 @@ describe('updateConnectivity', () => {
     expect(result).toBeCloseTo(0.2, 5);
   });
 
+  it('双向边按置信度最高的关系排除 tagged，软删和拒绝后重算为零', () => {
+    const node = seedNode(db, { heat: 0.5 });
+    const semantic = seedLink(db, seedNode(db).id, node.id, {
+      strength: 0.8,
+      relation: [{ type: 'tagged', confidence: 0.2 }, { type: 'supports', confidence: 0.9 }],
+    })!;
+    seedLink(db, node.id, seedNode(db).id, {
+      relation: [{ type: 'supports', confidence: 0.2 }, { type: 'tagged', confidence: 0.9 }],
+    });
+    seedLink(db, node.id, seedNode(db).id, { status: 'rejected_by_user' });
+
+    expect(updateConnectivity(db, node.id)).toBeCloseTo(0.8 / 5 * 1.05);
+    db.prepare('UPDATE links SET deleted = 1 WHERE id = ?').run(semantic.id);
+    expect(updateConnectivity(db, node.id)).toBe(0);
+    expect(getNode(db, node.id)).toMatchObject({ connectivity: 0, maturity_score: 0.1 });
+  });
+
   it('多种 relation type 增加 diversity bonus', () => {
     const a = seedNode(db);
     const nodes = Array.from({ length: 3 }, () => seedNode(db));

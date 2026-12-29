@@ -34,7 +34,7 @@ import {
   preloadNoteAttachmentTexts,
 } from './database.js';
 import { initProto } from './protobuf.js';
-import { ensureSyncSchema, markFullScanCompleted } from './sync-state.js';
+import { ensureSyncSchema, markFullScanCompleted, resetFullScanState } from './sync-state.js';
 import { processNoteQueue } from './queue.js';
 import type { AppleNote, AppleTag, AttachmentText } from './types.js';
 import type { InitSessionContext } from '../shared/init-session.js';
@@ -146,6 +146,7 @@ export async function runInitialization(
     }
   };
 
+  checkAborted();
   reloadConfig();
 
   if (!sourcePath) throw new Error('Apple Notes path not provided');
@@ -154,6 +155,7 @@ export async function runInitialization(
 
   ensureSyncSchema(db);
   await initProto();
+  checkAborted();
   clearTagNodeCache();
 
   let linksCreated = 0;
@@ -197,15 +199,16 @@ export async function runInitialization(
   ctx.reportPhase(1, '入库', totalNotes);
   log.info(`Phase 1: 入库 (${totalNotes} 条笔记)`);
 
+  resetFullScanState(db, sourceId);
   const queueResult = await processNoteQueue(
     db, notes, folderPathMap, tagsByNote, attachTextsByNote, sourceId ?? '',
-    undefined,
+    { onProgress: delta => ctx.advance(delta) },
     () => signal.aborted,
   );
+  checkAborted();
+  if (queueResult.notesFailed) throw new Error(`Apple Notes 入库失败 (${queueResult.notesFailed})`);
   const nodesCreated = queueResult.nodeIdsCreated.length;
   linksCreated += queueResult.linksCreated;
-
-  checkAborted();
 
   // Phase 2: 节点标注
   const pendingAnnotateCount = (db.prepare(
@@ -219,11 +222,11 @@ export async function runInitialization(
     let annotateRound = 0;
     while (annotateRound < maxAnnotateRounds) {
       const result = await runAnnotation(db, { signal });
+      checkAborted();
       if (!result || result.annotated === 0) break;
       annotateRound++;
       ctx.advance();
       ctx.heartbeat();
-      checkAborted();
     }
     log.info(`Phase 2 完成: ${annotateRound} 轮标注`);
   }
@@ -239,11 +242,11 @@ export async function runInitialization(
     let evalRound = 0;
     while (evalRound < 500) {
       const result = await runLinkEvaluate(db, { signal });
+      checkAborted();
       if (result.evaluated === 0) break;
       evalRound++;
       ctx.advance();
       ctx.heartbeat();
-      checkAborted();
     }
     log.info(`Phase 3 完成: ${evalRound} 轮评估`);
   }
@@ -267,6 +270,7 @@ export async function runInitialization(
     } catch (err) {
       log.warn(`拓扑结晶失败: ${(err as Error).message}`);
     }
+    checkAborted();
     try {
       const temporalResult = await runTemporalCrystal(db);
       crystalsCreated += temporalResult.crystals_created;
@@ -275,8 +279,7 @@ export async function runInitialization(
     }
   }
 
-  // 标记完成
-  markFullScanCompleted(db, sourceId);
+  checkAborted();
 
   // 汇总费用（基于 startedAt 过滤本次初始化期间的 LLM 调用）
   const totalCost = (db.prepare(`
@@ -295,16 +298,19 @@ export async function runInitialization(
     durationMs,
   };
 
-  logTimelineEvent(db, {
-    type: 'memory',
-    subtype: 'apple_notes_sync',
-    title: JSON.stringify({
-      key: 'apple_notes_init_complete',
-      params: { nodes: nodesCreated, links: linksCreated, crystals: crystalsCreated },
-    }),
-    detail: report as unknown as Record<string, unknown>,
-    important: 1,
-  });
+  db.transaction(() => {
+    markFullScanCompleted(db, sourceId);
+    logTimelineEvent(db, {
+      type: 'memory',
+      subtype: 'apple_notes_sync',
+      title: JSON.stringify({
+        key: 'apple_notes_init_complete',
+        params: { nodes: nodesCreated, links: linksCreated, crystals: crystalsCreated },
+      }),
+      detail: report as unknown as Record<string, unknown>,
+      important: 1,
+    });
+  }).immediate();
 
   log.info(`Apple Notes 初始化完成! 耗时 ${Math.round(durationMs / 1000)}s, ${nodesCreated} 节点, ${crystalsCreated} 结晶`);
 

@@ -8,9 +8,9 @@ import type Database from 'better-sqlite3';
 import { createLogger } from '../../utils/logger.js';
 import { SqliteRepository } from '../../db/sqlite-repository.js';
 import { digest } from '../../tools/digest.js';
-import { supersedeNodeWithLinks } from '../../db/node-lifecycle.js';
-import { getOrCreateTagNode } from '../shared/property-promote.js';
-import { createLink } from '../../db/links.js';
+import { discardSourceSegments, replaceSourceSegments } from '../shared/version.js';
+import { createTagNodeScope, getOrCreateTagNode } from '../shared/property-promote.js';
+import { createLink, linkExists } from '../../db/links.js';
 import { coreDataToISO } from './database.js';
 import { decodeNoteData, buildCleanTextWithMap, extractHeadingPositions, mapHeadingOffsets } from './protobuf.js';
 import { getNoteState, setNoteState, computeContentHash, isNoteChanged } from './sync-state.js';
@@ -34,7 +34,7 @@ const DEFAULT_PROGRESS: ImportProgress = {
 const progressMap = new Map<string, ImportProgress>();
 
 function getProgress(sourceId?: string): ImportProgress {
-  const key = sourceId ?? '__default__';
+  const key = sourceId ?? '';
   if (!progressMap.has(key)) {
     progressMap.set(key, { ...DEFAULT_PROGRESS });
   }
@@ -46,7 +46,7 @@ export function getImportProgress(sourceId?: string): ImportProgress {
 }
 
 export function resetProgress(sourceId?: string): void {
-  const key = sourceId ?? '__default__';
+  const key = sourceId ?? '';
   progressMap.set(key, { ...DEFAULT_PROGRESS });
 }
 
@@ -75,6 +75,7 @@ interface ProcessContext {
   sourceId: string;
   /** 收集本次处理产生的节点 ID 和链接计数 */
   result: QueueResult;
+  shouldStop?: () => boolean;
 }
 
 /**
@@ -90,7 +91,7 @@ export async function processNoteQueue(
   tagsByNote: Map<number, AppleTag[]>,
   attachTextsByNote: Map<number, AttachmentText[]>,
   sourceId: string,
-  config?: Partial<QueueConfig>,
+  config?: Partial<QueueConfig> & { onProgress?: (delta: number) => void },
   shouldStop?: () => boolean,
 ): Promise<QueueResult> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
@@ -110,36 +111,42 @@ export async function processNoteQueue(
     notesFailed: 0,
   };
 
-  const ctx: ProcessContext = { db, folderPathMap, tagsByNote, attachTextsByNote, sourceId, result };
+  const ctx: ProcessContext = { db, folderPathMap, tagsByNote, attachTextsByNote, sourceId, result, shouldStop };
 
-  let aborted = false;
-  outer: for (let i = 0; i < notes.length; i += cfg.batchSize) {
-    if (shouldStop?.()) { aborted = true; break outer; }
-    const batch = notes.slice(i, i + cfg.batchSize);
+  let completed = false;
+  try {
+    for (let i = 0; i < notes.length; i += cfg.batchSize) {
+      const batch = notes.slice(i, i + cfg.batchSize);
+      const skippedBefore = progress.skippedNotes;
+      for (let j = 0; j < batch.length; j += cfg.concurrency) {
+        if (shouldStop?.()) return result;
+        const group = batch.slice(j, j + cfg.concurrency);
+        // 补偿本身也可能失败。必须等同组所有写入都结束，才能让 stop 排空或重启。
+        const settled = await Promise.allSettled(group.map(note => processOneNote(ctx, note)));
+        const failure = settled.find(r => r.status === 'rejected');
+        if (failure) throw failure.reason;
+        if (shouldStop?.()) return result;
+        cfg.onProgress?.(group.length);
+      }
 
-    for (let j = 0; j < batch.length; j += cfg.concurrency) {
-      if (shouldStop?.()) { aborted = true; break outer; }
-      const concurrent = batch.slice(j, j + cfg.concurrency);
-      await Promise.all(
-        concurrent.map(note => processOneNote(ctx, note)),
-      );
+      if (i + cfg.batchSize < notes.length) {
+        // 原样重启时整批跳过，不占用 digest 资源，只需让出事件循环。
+        if (progress.skippedNotes - skippedBefore === batch.length) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+        } else {
+          await new Promise(resolve => setTimeout(resolve, cfg.delayBetweenBatches));
+        }
+      }
     }
-
-    // 批次间延迟
-    if (i + cfg.batchSize < notes.length) {
-      await new Promise(resolve => setTimeout(resolve, cfg.delayBetweenBatches));
-    }
+    completed = !shouldStop?.();
+    return result;
+  } finally {
+    progress.phase = completed ? 'done' : 'idle';
+    progress.currentNote = null;
+    result.notesProcessed = progress.processedNotes;
+    result.notesSkipped = progress.skippedNotes;
+    result.notesFailed = progress.failedNotes;
   }
-
-  progress.phase = aborted ? 'idle' : 'done';
-  progress.currentNote = null;
-
-  // 同步计数到返回值（progress 的计数供 UI 显示，result 供调用方精确汇总）
-  result.notesProcessed = progress.processedNotes;
-  result.notesSkipped = progress.skippedNotes;
-  result.notesFailed = progress.failedNotes;
-
-  return result;
 }
 
 /**
@@ -153,6 +160,9 @@ async function processOneNote(
   const repo = new SqliteRepository(db);
   const progress = getProgress(sourceId);
   progress.currentNote = note.title ?? note.uuid;
+  const newNodeIds: string[] = [];
+  const scope = createTagNodeScope(db, ctx.shouldStop);
+  let committed = false;
 
   try {
     // 1. 解码 protobuf
@@ -162,25 +172,18 @@ async function processOneNote(
     }
 
     const decoded = decodeNoteData(note.zdata);
-    if (!decoded) {
-      progress.skippedNotes++;
-      return;
-    }
+    if (!decoded) throw new Error('Apple Notes body could not be decoded');
 
     // 2. 构建纯文本（同时拿到原始 noteText → cleanText 的偏移映射）
     const attachTexts = attachTextsByNote.get(note.zpk) ?? [];
     const { cleanText, offsetMap } = buildCleanTextWithMap(decoded, attachTexts);
 
-    if (cleanText.length < 10) {
-      progress.skippedNotes++;
-      return;
-    }
-
     // 3. 变更检测（复用 sync-state.ts 的 isNoteChanged，避免重复实现）
     const contentHash = computeContentHash(cleanText);
     const syncState = getNoteState(db, note.uuid, sourceId);
 
-    if (!isNoteChanged(note.modificationDate, contentHash, syncState)) {
+    if ((!syncState && cleanText.trim().length < 10)
+      || !isNoteChanged(note.modificationDate, contentHash, syncState)) {
       progress.skippedNotes++;
       return;
     }
@@ -190,13 +193,11 @@ async function processOneNote(
     //    坐标系后再传给 segmentNote，否则清单/附件较多的长笔记会切错位置。
     const rawHeadingPositions = extractHeadingPositions(decoded);
     const headingPositions = mapHeadingOffsets(rawHeadingPositions, offsetMap);
-    const title = note.title ?? '无标题笔记';
+    const title = note.title?.trim() || '无标题笔记';
     const segments = segmentNote(cleanText, title, headingPositions);
-
-    if (segments.length === 0) {
-      progress.skippedNotes++;
-      return;
-    }
+    // The minimum import length is a filter for new notes. A shortened
+    // existing note still supersedes its old text, including a clear to zero.
+    if (!segments.length && cleanText.trim()) segments.push({ content: cleanText, context: title });
 
     // 5. 收集元数据
     const noteTags = (tagsByNote.get(note.zpk) ?? []).map(t => t.displayText);
@@ -213,9 +214,9 @@ async function processOneNote(
 
     // 6. Digest 每个 segment
     const oldNodeIds = syncState?.node_ids ?? [];
-    const newNodeIds: string[] = [];
 
     for (const segment of segments) {
+      if (scope.isStopped()) return;
       const digestResult = await digest(repo, {
         content: segment.content,
         title,
@@ -228,72 +229,58 @@ async function processOneNote(
         skipDedupMerge: true,
       });
 
-      if (digestResult.status === 'processed' && digestResult.created_nodes) {
-        for (const n of digestResult.created_nodes) {
-          newNodeIds.push(n.id);
-          result.nodeIdsCreated.push(n.id);
-        }
+      if (digestResult.status !== 'processed' || !digestResult.created_nodes?.length) {
+        throw new Error('Apple Notes segment was not saved');
       }
+      newNodeIds.push(...digestResult.created_nodes.map(n => n.id));
     }
-
-    if (newNodeIds.length === 0) {
-      progress.skippedNotes++;
-      return;
+    // 异步准备 tag 身份，关系和来源版本在同一事务提交。否则失败时新子标签
+    // 已经连到共享父标签，会被补偿逻辑误判为已被其他笔记采用。
+    const folderTagIds: string[] = [];
+    for (const part of newNodeIds.length ? folderTags : []) {
+      if (!part || part === 'Notes') continue;
+      if (scope.isStopped()) return;
+      folderTagIds.push(await getOrCreateTagNode(db, part, 'brain', undefined, scope));
     }
+    if (scope.isStopped()) return;
 
-    // 7. Version supersede
-    if (oldNodeIds.length > 0) {
-      const minLen = Math.min(oldNodeIds.length, newNodeIds.length);
-      for (let k = 0; k < minLen; k++) {
-        supersedeNodeWithLinks(db, oldNodeIds[k], newNodeIds[k]);
-      }
-      // 多余的旧节点也走 supersedeNode，迁移到最后一个新节点
-      // 不能仅 UPDATE nodes SET is_superseded=1——那样 incoming/outgoing links 会残留指向幽灵节点，
-      // 让共享链接（手工建立的跨笔记引用等）永远悬挂。
-      if (oldNodeIds.length > minLen && newNodeIds.length > 0) {
-        const target = newNodeIds[newNodeIds.length - 1];
-        for (let k = minLen; k < oldNodeIds.length; k++) {
-          supersedeNodeWithLinks(db, oldNodeIds[k], target);
-        }
-      }
-    }
-
-    // 8. 多段 part_of 链接
-    if (newNodeIds.length > 1) {
+    let links = 0;
+    db.transaction(() => {
+      links = createFolderTagChain(db, folderTagIds, newNodeIds);
+      if (newNodeIds.length) replaceSourceSegments(db, oldNodeIds, newNodeIds);
+      else discardSourceSegments(db, oldNodeIds);
       for (let k = 1; k < newNodeIds.length; k++) {
+        if (linkExists(db, newNodeIds[k], newNodeIds[k - 1], 'from_to')) continue;
         const link = createLink(db, {
           from_id: newNodeIds[k],
           to_id: newNodeIds[k - 1],
           relation: [{ type: 'part_of', confidence: 0.95 }],
           strength: 0.9,
           note: `笔记分段 ${k + 1}/${newNodeIds.length}: ${title}`,
-          auto: true,
-          status: 'confirmed',
+          auto: true, status: 'confirmed',
         });
-        if (link) result.linksCreated++;
+        if (link) links++;
       }
-    }
-
-    // 9. 文件夹 tag chain
-    if (folderPath) {
-      const folderLinks = await createFolderTagChain(db, folderPath, newNodeIds);
-      result.linksCreated += folderLinks;
-    }
-
-    // 10. 更新同步状态
-    setNoteState(db, {
-      note_uuid: note.uuid,
-      modification_date: note.modificationDate,
-      content_hash: contentHash,
-      last_synced: new Date().toISOString(),
-      node_ids: newNodeIds,
-      source_id: sourceId,
-    });
-
+      setNoteState(db, {
+        note_uuid: note.uuid,
+        modification_date: note.modificationDate,
+        content_hash: contentHash,
+        last_synced: new Date().toISOString(),
+        node_ids: newNodeIds,
+        source_id: sourceId,
+      });
+    }).immediate();
+    committed = true;
+    result.nodeIdsCreated.push(...newNodeIds);
+    result.linksCreated += links;
     progress.processedNotes++;
   } catch (err) {
     log.error(`处理笔记失败 ${note.uuid}:`, (err as Error).message);
     progress.failedNotes++;
+  } finally {
+    try {
+      if (!committed) discardSourceSegments(db, newNodeIds);
+    } finally { scope.finish(); }
   }
 }
 
@@ -306,25 +293,16 @@ async function processOneNote(
  * → "项目A" --part_of-→ "工作"
  * → content node --tagged-→ "项目A"
  */
-async function createFolderTagChain(
+function createFolderTagChain(
   db: Database.Database,
-  folderPath: string,
+  folderTagIds: string[],
   nodeIds: string[],
-): Promise<number> {
+): number {
   let linksCreated = 0;
-  const parts = folderPath.split('/').filter(Boolean);
-  if (parts.length === 0) return 0;
-
-  // 跳过根文件夹 "Notes"（Apple Notes 默认文件夹）
-  const meaningfulParts = parts.filter(p => p !== 'Notes');
-  if (meaningfulParts.length === 0) return 0;
-
   let prevTagId: string | null = null;
 
-  for (const part of meaningfulParts) {
-    const tagId = await getOrCreateTagNode(db, part);
-
-    if (prevTagId && tagId !== prevTagId) {
+  for (const tagId of folderTagIds) {
+    if (prevTagId && tagId !== prevTagId && !linkExists(db, tagId, prevTagId, 'from_to')) {
       // 子文件夹 → 父文件夹 part_of 关系
       const link = createLink(db, {
         from_id: tagId,

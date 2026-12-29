@@ -1,7 +1,7 @@
 /**
  * synaptic.ts 单元测试 — 突触衰减、归档、待确认链接处理
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
 
 // ---- Mock strategy loader ----
 vi.mock('../../src/strategy/loader.js', () => ({
@@ -50,6 +50,10 @@ vi.mock('../../src/graph/maturity.js', () => ({
 }));
 
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { ensureSchema } from '../../src/db/schema.js';
 import { setupTestDb, seedNode } from '../helpers/test-db.js';
 import {
   runSynapticScaling,
@@ -63,10 +67,24 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
+// SQLite 写锁公平性和中途失败的提交边界要覆盖真正的 WAL 文件库。
+function useFileDb(): void {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'synaptic-'));
+  db.close();
+  const file = new Database(path.join(dir, 'graph.sqlite'));
+  onTestFinished(() => {
+    file.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  ensureSchema(file);
+  db = file;
+}
+
 // ===== runSynapticScaling — decay formula =====
 
 describe('runSynapticScaling', () => {
   it('cooperative入口在短事务批次之间让出事件循环', async () => {
+    useFileDb();
     for (let index = 0; index < 250; index++) {
       const node = seedNode(db, { heat: 1 });
       db.prepare('UPDATE nodes SET connectivity = ? WHERE id = ?').run((index % 10) / 10, node.id);
@@ -89,6 +107,7 @@ describe('runSynapticScaling', () => {
   });
 
   it('yield后按当前节点状态重读，不能破坏archive/supersede冻结或使用旧connectivity', async () => {
+    useFileDb();
     const nodes = Array.from({ length: 250 }, () => seedNode(db, { heat: 1 }));
     let yieldCount = 0;
 
@@ -105,6 +124,65 @@ describe('runSynapticScaling', () => {
     expect(db.prepare('SELECT heat FROM nodes WHERE id = ?').pluck().get(nodes[220].id)).toBe(0.02);
     expect(db.prepare('SELECT heat FROM nodes WHERE id = ?').pluck().get(nodes[221].id)).toBe(0.01);
     expect(db.prepare('SELECT heat FROM nodes WHERE id = ?').pluck().get(nodes[240].id)).toBeCloseTo(0.99, 5);
+  });
+
+  it('首次云同步在批间完成，后面的节点和链接由云端维护', async () => {
+    useFileDb();
+    const nodes = Array.from({ length: 201 }, () => seedNode(db, { heat: 1 }));
+    const target = nodes[200].id;
+    const link = createLink(db, {
+      from_id: nodes[0].id, to_id: target, relation: [{ type: 'supports', confidence: 0.7 }], strength: 0.04,
+    });
+    if (!link) throw new Error('fixture link was not created');
+    const sync = new Database(db.name);
+    let batches = 0;
+    try {
+      const result = await runSynapticScalingCooperatively(db, async () => {
+        if (++batches !== 1) return;
+        sync.transaction(() => {
+          sync.prepare('UPDATE nodes SET heat = 0.63 WHERE id = ?').run(target);
+          sync.exec("INSERT INTO metadata(key, value) VALUES ('cloud_last_synced_version', '42')");
+        }).immediate();
+      });
+      expect(result.decayed).toBe(200);
+      expect(batches).toBe(1);
+      expect(db.prepare('SELECT heat FROM nodes WHERE id = ?').pluck().get(target)).toBe(0.63);
+      expect(db.prepare('SELECT strength, deleted FROM links WHERE id = ?').get(link.id)).toEqual({
+        strength: 0.04, deleted: 0,
+      });
+    } finally {
+      sync.close();
+    }
+  });
+
+  it('云同步在链接批间完成，后面的链接不再本地衰减', async () => {
+    const a = seedNode(db, { heat: 0.005 });
+    const b = seedNode(db, { heat: 0.005 });
+    const insert = db.prepare(`
+      INSERT INTO links(id, from_id, to_id, relation, strength, created)
+      VALUES (?, ?, ?, '[]', 0.8, 't')
+    `);
+    for (let index = 0; index < 201; index++) insert.run(String(index), a.id, b.id);
+    await runSynapticScalingCooperatively(db, async () => {
+      db.exec("INSERT OR IGNORE INTO metadata(key, value) VALUES ('cloud_last_synced_version', '42')");
+    });
+    expect(db.prepare('SELECT COUNT(*) FROM links WHERE strength < 0.8').pluck().get()).toBe(200);
+  });
+
+  it('无法确认云端维护状态时不擅自执行本地衰减', () => {
+    const node = seedNode(db, { heat: 1 });
+    const prepare = db.prepare.bind(db);
+    const busy = Object.assign(new Error('metadata busy'), { code: 'SQLITE_BUSY' });
+    const spy = vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+      if (sql.includes('cloud_last_synced_version')) throw busy;
+      return prepare(sql);
+    });
+    try {
+      expect(() => runSynapticScaling(db)).toThrow(busy);
+      expect(db.prepare('SELECT heat FROM nodes WHERE id = ?').pluck().get(node.id)).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('链接阶段按current-row短事务分批并在批间yield', async () => {
@@ -127,6 +205,7 @@ describe('runSynapticScaling', () => {
   });
 
   it('每个正常节点批次都给前台SQLite waiter一个5ms公平窗口', async () => {
+    useFileDb();
     // This tests batch fairness, not createNode's per-row prepare/read-back work.
     // Keep seedNode's active-fact defaults while preparing the 1001-row fixture once.
     const insertNode = db.prepare(`
@@ -150,6 +229,7 @@ describe('runSynapticScaling', () => {
   });
 
   it('每个正常链接批次都给前台SQLite waiter一个5ms公平窗口', async () => {
+    useFileDb();
     const from = seedNode(db, { heat: 0.005 });
     const to = seedNode(db, { heat: 0.005 });
     for (let index = 0; index < 1001; index++) {
@@ -171,6 +251,7 @@ describe('runSynapticScaling', () => {
   });
 
   it('慢节点批次立即给前台SQLite waiter完整5ms恢复窗口', async () => {
+    useFileDb();
     seedNode(db, { heat: 1 });
     const fairnessPauses: number[] = [];
 
@@ -183,6 +264,7 @@ describe('runSynapticScaling', () => {
   });
 
   it('后台模式不支付前台公平暂停且切回前台后每批暂停', async () => {
+    useFileDb();
     const insertNode = db.prepare(`
       INSERT INTO nodes (id, type, content, heat, created, updated)
       VALUES (?, 'fact', ?, 1, '2026-08-20T00:00:00.000Z', '2026-08-20T00:00:00.000Z')
@@ -213,6 +295,7 @@ describe('runSynapticScaling', () => {
       relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.8,
     });
+    if (!link) throw new Error('fixture link was not created');
 
     await runSynapticScalingCooperatively(db, async () => {}, {
       beforeFirstLinkBatch: () => {
@@ -242,7 +325,8 @@ describe('runSynapticScaling', () => {
     await runSynapticScalingCooperatively(db, async () => {
       yieldCount++;
       if (yieldCount === 1) {
-        db.prepare('UPDATE links SET strength = 0.04 WHERE id = ?').run(target.id);
+        // 批间 rowid 可能改变，后续批次必须按原 id 重新定位。
+        db.prepare('UPDATE links SET strength = 0.04, rowid = rowid + 1001 WHERE id = ?').run(target.id);
       }
     });
 
@@ -291,6 +375,7 @@ describe('runSynapticScaling', () => {
   });
 
   it('yield callback失败保留已提交批次且不继续后续批次', async () => {
+    useFileDb();
     Array.from({ length: 250 }, () => seedNode(db, { heat: 1 }));
 
     await expect(runSynapticScalingCooperatively(db, async () => {
@@ -316,6 +401,7 @@ describe('runSynapticScaling', () => {
       relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.8,
     });
+    if (!link) throw new Error('fixture link was not created');
 
     await expect(runSynapticScalingCooperatively(db, async () => {}, {
       beforeTimelineEvent: () => { throw new Error('injected timeline failure'); },
@@ -705,8 +791,34 @@ describe('runSynapticScaling - link Hebbian decay', () => {
     expect(after.strength).toBeLessThan(0.8);
   });
 
+  it('rowid 超出安全整数范围时仍能准确衰减和软删，跳过的标签边不进入待同步列表', () => {
+    const from = seedNode(db, { heat: 0.005 });
+    const to = seedNode(db, { heat: 0.005 });
+    const insert = db.prepare(`
+      INSERT INTO links(rowid,id,from_id,to_id,relation,strength,created)
+      VALUES (?,?,?,?,?,?,'t')
+    `);
+    const first = 2n ** 53n;
+    const tagged = '[{"type":"tagged"}]';
+    insert.run(first, 'keep', from.id, to.id, tagged, 0.8);
+    insert.run(first + 1n, 'purge', from.id, to.id, tagged, 0.05);
+    insert.run(first + 3n, 'decay', from.id, to.id, '[{}]', 0.8);
+    db.exec('DELETE FROM cloud_dirty');
+
+    runSynapticScaling(db);
+
+    expect(db.prepare('SELECT id, strength, deleted, edit_seq FROM links ORDER BY id').raw().all()).toEqual([
+      ['decay', expect.closeTo(0.8 * 0.97015, 8), 0, 0],
+      ['keep', 0.8, 0, 0],
+      ['purge', 0.05, 1, 1],
+    ]);
+    expect(db.prepare("SELECT id FROM cloud_dirty WHERE tbl='links' ORDER BY id").pluck().all()).toEqual(['decay', 'purge']);
+  });
+
   it.each([
     ['仅scalar元素', '["foo"]', true],
+    ['非数组对象', '{"type":"tagged"}', true],
+    ['转义的单条标签关系', '[{"type":"tag\\u0067ed"}]', false],
     ['scalar后含tagged对象', '["foo",{"type":"tagged","confidence":1}]', false],
     ['scalar后含普通对象', '["foo",{"type":"related","confidence":1}]', true],
   ])('%s不应让set-based链接衰减抛malformed JSON', (_name, relation, shouldDecay) => {
@@ -904,9 +1016,11 @@ describe('runSynapticScaling - link Hebbian decay', () => {
     const link = createLink(db, {
       from_id: a.id,
       to_id: b.id,
-      relation: [{ type: 'supports', confidence: 0.7 }, { type: 'related', confidence: 0.6 }],
+      relation: [{ type: 'supports', confidence: 0.7 }],
       strength: 0.7,
     });
+    // 直接写入含旧关系名的 JSON，保留原有兼容性测试。
+    setLinkRelation(db, link!.id, JSON.stringify([...link!.relation, { type: 'related', confidence: 0.6 }]));
 
     runSynapticScaling(db);
 
@@ -958,3 +1072,43 @@ describe('runSynapticScaling - link Hebbian decay', () => {
     expect(afterLink.strength).toBeCloseTo(0.9 * (1 - 0.03 * (1 - 0.99)), 4);
   });
 });
+
+it('私有内存库按更细的粒度交还事件循环，不等待不存在的外部写者', async () => {
+  Array.from({ length: 250 }, () => seedNode(db, { heat: 1 }));
+  const pause = vi.fn(async () => {});
+  const yieldFn = vi.fn(async () => {});
+  expect(await runSynapticScalingCooperatively(db, yieldFn, { pauseForFairness: pause })).toEqual({ decayed: 250 });
+  expect(yieldFn).toHaveBeenCalledTimes(3);
+  expect(pause).not.toHaveBeenCalled();
+});
+
+it('混合标签边和普通边仍严格限制每批写入数，模型无关边不改强度', async () => {
+  useFileDb();
+  const a = seedNode(db, { heat: 0.005 });
+  const b = seedNode(db, { heat: 0.005 });
+  const insert = db.prepare(`
+    INSERT INTO links(id,from_id,to_id,relation,strength,status,created)
+    VALUES(?,?,?, ?,0.8,'confirmed',datetime('now'))
+  `);
+  db.transaction(() => {
+    for (let i = 0; i < 1800; i++) {
+      insert.run(String(i).padStart(5, '0'), a.id, b.id,
+        JSON.stringify([{ type: i % 3 ? 'tagged' : 'supports', confidence: 1 }]));
+    }
+  })();
+  const count = db.prepare('SELECT COUNT(*) FROM links WHERE strength<0.8').pluck();
+  let previous = 0;
+  let yields = 0;
+  const pause = vi.fn<(delay: number) => Promise<void>>(async () => {});
+  await runSynapticScalingCooperatively(db, async () => {
+    expect(db.inTransaction).toBe(false);
+    const changed = count.get() as number;
+    expect(changed - previous).toBeLessThanOrEqual(200);
+    previous = changed;
+    yields++;
+  }, { pauseForFairness: pause });
+  expect(previous).toBe(600);
+  expect(pause).toHaveBeenCalledTimes(yields);
+  expect(pause.mock.calls.every(([delay]) => delay === 5)).toBe(true);
+  expect(db.prepare("SELECT COUNT(*) FROM links WHERE relation LIKE '%tagged%' AND strength!=0.8").pluck().get()).toBe(0);
+}, 30_000);

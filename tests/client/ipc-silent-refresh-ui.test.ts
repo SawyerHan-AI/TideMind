@@ -23,6 +23,29 @@ const EXPECTED_SCENARIOS = [
   'dashboardTimelineChangeRefreshesDiscoveries',
   'dashboardOllamaMissingRechecksModels',
   'dashboardRefreshesWhenUtcDayChanges',
+  'editorConflictsAndLateSaves',
+  'settingsOnlySaveEditedRoutes',
+  'settingsKeepNewerRouteDuringSave',
+  'settingsCredentialsNeedSuccessfulLoad',
+  'settingsStrategyPersistsOnlyUserInput',
+  'settingsArchiveWaitsForPageAndChecksResult',
+  'settingsCloudDisableShowsFailure',
+  'settingsTokenEditInvalidatesConnectionCheck',
+  'settingsInitSnapshotDoesNotRewindPush',
+  'settingsWizardRecoversWithoutCreatingAnotherSource',
+  'settingsNoteDetailsDoNotLoseEdits',
+  'settingsProfileDoesNotReplaceMalformedData',
+  'settingsPromptChecksStructuredFailures',
+  'settingsToolEditorsRequireSuccessfulReadAndWrite',
+  'settingsAccountRefreshesOnlyWhenVisible',
+  'settingsAccountChangeInvalidatesPreviousDeviceDialog',
+  'settingsHiddenModelsCannotBeTested',
+  'settingsHealthPushSupersedesInitialRead',
+  'settingsPreventUnconfirmedChannelOrOnboardingChanges',
+  'settingsUnpricedUsageIsUnavailable',
+  'exportFailuresNeverBecomeFiles',
+  'exportDateAndFormatChangesInvalidatePreview',
+  'exportSaveCanRetryAfterFailure',
 ]
 
 it.skipIf(process.platform !== 'darwin' && !process.env.DISPLAY)(
@@ -42,7 +65,7 @@ it.skipIf(process.platform !== 'darwin' && !process.env.DISPLAY)(
         define: { 'process.env.NODE_ENV': '"development"' },
         plugins: [{ name: 'test-locale-bootstrap', setup(builder) {
           builder.onLoad({ filter: /client\/src\/lib\/i18n\.ts$/ }, () => ({
-            contents: 'import i18n from "i18next"; export default i18n',
+            contents: 'import i18n from "i18next"; export const SUPPORTED_LANGUAGES = [{code: "en", label: "English"}]; export const changeAppLanguage = (code) => i18n.changeLanguage(code); export default i18n',
             resolveDir: path.join(root, 'client/src/lib'),
           }))
         } }],

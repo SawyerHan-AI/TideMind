@@ -948,3 +948,62 @@ it('bulk application remains compatible with a database without the failure tabl
   expect(db.prepare('SELECT id FROM nodes WHERE id = ?').get('legacy-fixture')).toEqual({ id: 'legacy-fixture' })
   db.close()
 })
+
+describe('legacy content versions on downlink', () => {
+  it('keeps the newer local content, source and classification when edit_seq is zero', () => {
+    const db = setupTestDb()
+    try {
+      const local = {
+        id: 'legacy-local', content: 'local edit', version: 5, edit_seq: 0,
+        updated: '2026-01-01T00:00:00Z', source_tool: 'obsidian',
+        refinement: 0.8, is_tag: true, last_reconsolidated: '2026-01-01T00:00:00Z',
+      }
+      applyCloudNodeRow(db, local)
+      applyCloudNodeRow(db, {
+        ...local, content: 'older revision', version: 4, edit_seq: 4,
+        updated: '2026-01-02T00:00:00Z', source_tool: 'logseq', heat: 0.7,
+        refinement: 0, is_tag: false, last_reconsolidated: null,
+      })
+      expect(db.prepare('SELECT * FROM nodes WHERE id=?').get(local.id)).toMatchObject({
+        ...local, is_tag: 1, heat: 0.7,
+      })
+    } finally { db.close() }
+  })
+
+  it('never manufactures an edit version when the payload omits both counters', () => {
+    const db = setupTestDb()
+    try {
+      applyCloudNodeRow(db, { id: 'versionless', content: 'local', edit_seq: 1, updated: '2026-01-01T00:00:00Z' })
+      applyCloudNodeRow(db, { id: 'versionless', content: 'unversioned cloud', updated: '2026-01-02T00:00:00Z' })
+      expect(db.prepare('SELECT content FROM nodes').pluck().get()).toBe('local')
+    } finally { db.close() }
+  })
+
+  it('accepts a newer legacy version but keeps archive arbitration on actual edit_seq', () => {
+    const db = setupTestDb()
+    try {
+      const row = { id: 'legacy-cloud', content: 'before', version: 3, edit_seq: 3, updated: '2026-01-02T00:00:00Z' }
+      const legacy = { ...row, content: 'after', version: 4, edit_seq: 0, updated: '2026-01-01T00:00:00Z' }
+      applyCloudNodeRow(db, row)
+      applyCloudNodeRow(db, { ...legacy, archived: true })
+      expect(db.prepare('SELECT content,archived FROM nodes WHERE id=?').get(row.id)).toEqual({ content: 'before', archived: 0 })
+      applyCloudNodeRow(db, legacy)
+      expect(db.prepare('SELECT content,version FROM nodes WHERE id=?').get(row.id)).toEqual({ content: 'after', version: 4 })
+    } finally { db.close() }
+  })
+})
+
+it('does not rewrite unchanged derived fields when replaying stale content and links', () => {
+  const db = setupTestDb()
+  try {
+    const node = { id: 'replay-node', content: 'synthetic', edit_seq: 2, heat: 0.8, tags: ['fixture'] }
+    const link = { id: 'replay-link', from_id: node.id, to_id: node.id, strength: 0.9, edit_seq: 2 }
+    applyCloudNodeRow(db, node)
+    applyCloudLinkRow(db, link)
+    const changes = db.prepare('SELECT total_changes()').pluck()
+    const before = changes.get()
+    applyCloudNodeRow(db, { ...node, edit_seq: 1 })
+    applyCloudLinkRow(db, { ...link, edit_seq: 1 })
+    expect(changes.get()).toBe(before)
+  } finally { db.close() }
+})

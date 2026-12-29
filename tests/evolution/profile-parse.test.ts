@@ -24,14 +24,13 @@ const POISON_FIXTURE = `\`\`\`json
 \`\`\``;
 
 describe('parseProfileResponse — 事故复刻与 F1 修复', () => {
-  it('fixture 确实复刻 step4 误判:parseLLMJson 对该响应返回数组而非对象', () => {
-    // 这是整条 bug 的前提。若哪天 parseLLMJson 行为变了导致这里不再是数组,
-    // 本套件的"回归"意义就失效了,故显式守护。
-    const raw = parseLLMJson(POISON_FIXTURE);
-    expect(Array.isArray(raw)).toBe(true);
+  it('通用解析不能把损坏对象的内部数组误当成顶层结果', () => {
+    expect(parseLLMJson(POISON_FIXTURE)).toBeNull();
+    expect(parseLLMJson('["合法顶层数组"]')).toEqual(['合法顶层数组']);
+    expect(parseProfileResponse('["合法顶层数组"]')).toBeNull();
   });
 
-  it('fast path 拒收数组,落慢路径提取出干净 profile_text(不是原文全文)', () => {
+  it('外层 JSON 损坏时，慢路径仍能提取干净的 profile_text', () => {
     const parsed = parseProfileResponse(POISON_FIXTURE);
     expect(parsed).not.toBeNull();
     const text = parsed!.profileText;
@@ -62,6 +61,16 @@ describe('parseProfileResponse — 事故复刻与 F1 修复', () => {
 });
 
 describe('parseProfileResponse — F2 彻底失败返回 null', () => {
+  it.each([
+    JSON.stringify({ profile_text: '   ', structured: { role: 'demo' } }),
+    JSON.stringify({ profile_text: '{"wrong_key":1}' }),
+    '{"profile_text":"未完成',
+    '["错误输出"]',
+  ])('空画像和未提取的 JSON 不能作为画像文本 %s', response => {
+    expect(parseProfileResponse(response)).toBeNull();
+    expect(sanitizeProfileContent(response)).toBeNull();
+  });
+
   it('JSON 结构但无法提取 profile_text(畸形对象)→ null,不存原文', () => {
     const unsalvageable = `\`\`\`json
 {
@@ -92,6 +101,12 @@ describe('parseProfileResponse — F2 彻底失败返回 null', () => {
 
   it('纯空白响应 → null,不创建空画像', () => {
     expect(parseProfileResponse('   \n  ')).toBeNull();
+  });
+
+  it('以 Markdown 链接开头的有效画像仍按散文保留', () => {
+    const text = '[项目](local) 维护者。';
+    expect(parseProfileResponse(text)?.profileText).toBe(text);
+    expect(sanitizeProfileContent(text)?.profileText).toBe(text);
   });
 });
 

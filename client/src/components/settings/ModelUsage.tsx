@@ -47,6 +47,11 @@ function formatCost(n: number | null | undefined): string {
   return '$0'
 }
 
+function estimate(cost: number | null, calls: number, unpriced: number, unavailable: string): string {
+  if (unpriced > 0 && unpriced === calls) return unavailable
+  return unpriced > 0 ? `${formatCost(cost)}*` : formatCost(cost)
+}
+
 /** 将 model ID 归入显示类别 */
 function getModelGroup(model: string): string {
   const m = model.toLowerCase()
@@ -153,6 +158,8 @@ function SummaryCards({ totals, totalTokens, countByOperation }: {
 }) {
   const { t } = useTranslation('settings')
 
+  const totalEstimate = estimate(totals.estimated_cost, totals.call_count, totals.unpriced_call_count ?? 0, t('usage.unavailableEstimate'))
+
   // 按5大类别聚合调用次数
   const countByCategory = useMemo(() => {
     const map: Record<string, number> = {}
@@ -193,7 +200,7 @@ function SummaryCards({ totals, totalTokens, countByOperation }: {
       />
       <SummaryCard
         label={t('usage.totalEstimatedCost')}
-        value={totals.is_partial ? `${formatCost(totals.estimated_cost)}*` : formatCost(totals.estimated_cost)}
+        value={totalEstimate}
         tooltip={
           <div className="space-y-1">
             <div className="flex justify-between gap-4"><span className="text-gray-400">{t('usage.input')}</span><span className="text-[10px] text-gray-500">{t('usage.perToken')}</span></div>
@@ -201,7 +208,7 @@ function SummaryCards({ totals, totalTokens, countByOperation }: {
             <div className="flex justify-between gap-4"><span className="text-gray-400">{t('usage.thinking')}</span><span className="text-[10px] text-gray-500">{t('usage.perToken')}</span></div>
             <div className="border-t border-white/10 pt-1 mt-1 flex justify-between gap-4">
               <span className="text-gray-300">{t('usage.subtotal')}</span>
-              <span className="text-white font-medium">{formatCost(totals.estimated_cost)}</span>
+              <span className="text-white font-medium">{totalEstimate}</span>
             </div>
             {totals.is_partial && (
               <p className="max-w-[220px] pt-1 text-[10px] text-amber-300">
@@ -451,20 +458,24 @@ function OperationStats({ data, range, onRangeChange }: {
   // 按5大类别分组
   const grouped = useMemo(() => {
     if (!data) return []
-    const map: Record<string, { cnt: number; cost: number; operations: Array<{ operation: string; cnt: number; cost: number }> }> = {}
+    type Counts = { cnt: number; cost: number; unpriced: number }
+    const map: Record<string, Counts & { operations: Array<Counts & { operation: string }> }> = {}
     for (const cat of CATEGORY_ORDER) {
-      map[cat] = { cnt: 0, cost: 0, operations: [] }
+      map[cat] = { cnt: 0, cost: 0, unpriced: 0, operations: [] }
     }
 
     for (const row of data.operationStats) {
       const cat = getOperationCategory(row.operation)
-      if (!map[cat]) map[cat] = { cnt: 0, cost: 0, operations: [] }
+      if (!map[cat]) map[cat] = { cnt: 0, cost: 0, unpriced: 0, operations: [] }
+      const unpriced = row.unpriced_call_count ?? 0
+      map[cat].unpriced += unpriced
       map[cat].cnt += row.cnt
       map[cat].cost += row.estimated_cost
       map[cat].operations.push({
         operation: row.operation,
         cnt: row.cnt,
         cost: row.estimated_cost,
+        unpriced,
       })
     }
 
@@ -516,7 +527,7 @@ function OperationStats({ data, range, onRangeChange }: {
                       </span>
                     </span>
                     <span className="w-16 text-xs text-gray-300 text-right tabular-nums font-mono">{group.cnt}</span>
-                    <span className="w-20 text-xs text-gray-300 text-right tabular-nums font-mono">{formatCost(group.cost)}</span>
+                    <span className="w-20 text-xs text-gray-300 text-right tabular-nums font-mono">{estimate(group.cost, group.cnt, group.unpriced, t('usage.unavailableEstimate'))}</span>
                   </button>
 
                   {/* 展开的子操作 */}
@@ -528,7 +539,7 @@ function OperationStats({ data, range, onRangeChange }: {
                             {OPERATION_LABELS[op.operation] ?? op.operation}
                           </span>
                           <span className="w-16 text-[11px] text-gray-400 text-right tabular-nums font-mono">{op.cnt}</span>
-                          <span className="w-20 text-[11px] text-gray-400 text-right tabular-nums font-mono">{formatCost(op.cost)}</span>
+                          <span className="w-20 text-[11px] text-gray-400 text-right tabular-nums font-mono">{estimate(op.cost, op.cnt, op.unpriced, t('usage.unavailableEstimate'))}</span>
                         </div>
                       ))}
                     </div>
@@ -608,11 +619,7 @@ function ConnectionSourceStats({ tokenUsage, detailData }: {
             <span className="text-right font-mono text-gray-300">{row.call_count}</span>
             <span className="text-right font-mono text-gray-300">{formatTokenCount(row.total_tokens)}</span>
             <span className="text-right font-mono text-gray-300">
-              {row.unpriced_call_count === row.call_count
-                ? t('usage.unavailableEstimate')
-                : row.unpriced_call_count > 0
-                  ? `${formatCost(row.estimated_cost)}*`
-                  : formatCost(row.estimated_cost)}
+              {estimate(row.estimated_cost, row.call_count, row.unpriced_call_count, t('usage.unavailableEstimate'))}
             </span>
           </div>
         ))}

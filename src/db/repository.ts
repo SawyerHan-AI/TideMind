@@ -9,6 +9,7 @@ import type {
   BrainNode,
   BrainLink,
   NodeType,
+  RecallSort,
   LinkStatus,
   LinkRelation,
 } from '../types.js';
@@ -46,6 +47,7 @@ export interface NodeFilter {
    */
   is_tag?: boolean;
   is_crystal?: boolean;
+  is_meta?: boolean;
   createdAfter?: string;
   createdBefore?: string;
   /** 多值 AND：节点 tags JSON 数组需同时包含所有给定 tag（brain_recall tags 维度） */
@@ -57,19 +59,27 @@ export interface NodeFilter {
   orderBy?: string;
 }
 
+export type NodeUpdatePatch = Partial<Pick<BrainNode,
+  'content' | 'title' | 'type' | 'heat' | 'refinement' | 'connectivity' |
+  'independence' | 'specificity' | 'subjectivity' | 'actuality' | 'tags' |
+  'archived' | 'is_keystone' | 'is_crystal' | 'is_tag' | 'is_meta' |
+  'maturity_score' | 'last_reconsolidated'
+>>;
+
+export interface NodeUpdateOptions {
+  /** Automatic rewrites change version history, without claiming a user edit. */
+  skipEditSeqBump?: boolean;
+}
+
 export interface INodeRepository {
   createNode(params: NodeCreateParams): BrainNode;
   getNode(id: string): BrainNode | null;
   getNodesByIds(ids: string[]): Map<string, BrainNode>;
   updateNode(
     id: string,
-    patch: Partial<Pick<BrainNode,
-      'content' | 'title' | 'type' | 'heat' | 'refinement' | 'connectivity' |
-      'independence' | 'specificity' | 'subjectivity' | 'actuality' | 'tags' |
-      'archived' | 'is_keystone' | 'is_crystal' | 'is_tag' | 'is_meta' |
-      'maturity_score' | 'last_reconsolidated'
-    >>,
+    patch: NodeUpdatePatch,
     changeReason?: string,
+    options?: NodeUpdateOptions,
   ): boolean;
   archiveNode(id: string): boolean;
   unarchiveNode(id: string): boolean;
@@ -77,7 +87,7 @@ export interface INodeRepository {
   listArchivedNodes(opts?: { limit?: number; offset?: number }): { nodes: BrainNode[]; total: number };
   listNodes(filter?: NodeFilter): BrainNode[];
   getNodeCount(archived?: boolean): number;
-  bumpHeat(id: string, delta?: number): void;
+  bumpHeat(id: string, delta?: number, preserveUpdated?: boolean): void;
 }
 
 // ── Link Repository ────────────────────────────────────────
@@ -127,7 +137,7 @@ export interface IVectorRepository {
   embedQuery(text: string, options?: {timeoutMs?: number}): Promise<Float32Array | null>;
   isQueryCurrent(vector: Float32Array): boolean;
   getVectorForNode(nodeId: string, expectedSpace?: import('../embedding/vector-space.js').VectorSpaceStamp): Float32Array | null;
-  searchVectors(queryEmbedding: Float32Array, limit?: number): VectorSearchResult[];
+  searchVectors(queryEmbedding: Float32Array, limit?: number, filter?: SearchFilter): VectorSearchResult[];
   hasVectors(): boolean;
 }
 
@@ -140,13 +150,18 @@ export interface FtsResult {
   rank: number;
 }
 
+export type SearchFilter = Pick<NodeFilter,
+  'type' | 'is_meta' | 'createdAfter' | 'createdBefore' | 'tags' | 'fromAgents'
+>;
+export type FtsFilter = SearchFilter & { sort?: RecallSort };
+
 export interface IFtsRepository {
   /**
    * @param mode 'or' (默认): match=any 语义，OR 召回 + BM25 排序。
    *             'and': match=all 语义，全词必含。
    * 设计 doc: docs/design/brain-recall-redesign-2026-05.md §5.2
    */
-  search(query: string, limit?: number, mode?: 'and' | 'or'): FtsResult[];
+  search(query: string, limit?: number, mode?: 'and' | 'or', filter?: FtsFilter): FtsResult[];
   rebuild(): void;
 }
 

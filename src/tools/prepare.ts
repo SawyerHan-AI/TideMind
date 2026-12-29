@@ -4,6 +4,7 @@ import type {
   PrepareCrystalOther, PrepareRecent,
 } from '../types.js';
 import type { IRepository } from '../db/repository.js';
+import { listRecentlyActive } from '../db/recent-activity.js';
 import { getGateStatus } from '../db/stats.js';
 import { getParam } from '../strategy/loader.js';
 import { maybeRunMaintenance } from '../metabolism/scheduler.js';
@@ -18,6 +19,8 @@ const log = createLogger('prepare');
 /** Internal execution option; not exposed by the MCP input schema. */
 export interface PrepareExecutionOptions {
   readOnly?: boolean;
+  /** 一次性 Hook 返回后立即关闭数据库，保留调用记录但不启动异步维护。 */
+  scheduleMaintenance?: boolean;
 }
 
 /** Assemble saved context; normal MCP calls also record usage and schedule maintenance. */
@@ -73,7 +76,7 @@ export async function prepare(repo: IRepository, input: PrepareInput, options: P
     });
 
     // --- 搭便车维护：fire-and-forget，不阻塞 prepare 返回 ---
-    maybeRunMaintenance(db, ALL_TASKS);
+    if (options.scheduleMaintenance !== false) maybeRunMaintenance(db, ALL_TASKS);
   }
 
   log.debug(`keystones=${keystones.length} tags=${tags.length} crystals=${crystals.highlighted.length}+${crystals.others.length} recent=${recent.length}`);
@@ -84,7 +87,7 @@ export async function prepare(repo: IRepository, input: PrepareInput, options: P
 function buildProfile(repo: IRepository): PrepareProfile {
   // 复杂查询暂用 rawDb，待 repo 接口扩展后迁移
   const row = repo.rawDb.prepare(
-    `SELECT content, created FROM nodes
+    `SELECT content, created FROM nodes INDEXED BY idx_nodes_type
      WHERE type = 'meta' AND title = 'user-profile' AND is_superseded = 0 AND archived = 0
      ORDER BY created DESC LIMIT 1`,
   ).get() as { content: string; created: string } | undefined;
@@ -105,7 +108,7 @@ function buildProfile(repo: IRepository): PrepareProfile {
 
   // 画像尚未生成——临时拼一个基础统计
   const typeCounts = repo.rawDb.prepare(`
-    SELECT type, COUNT(*) as cnt FROM nodes WHERE heat > 0.01 AND is_meta = 0 AND archived = 0 AND is_superseded = 0 GROUP BY type
+    SELECT type, COUNT(*) as cnt FROM nodes INDEXED BY idx_nodes_type WHERE heat > 0.01 AND is_meta = 0 AND archived = 0 AND is_superseded = 0 GROUP BY type
   `).all() as Array<{ type: string; cnt: number }>;
 
   const total = typeCounts.reduce((s, t) => s + t.cnt, 0);
@@ -117,16 +120,20 @@ function buildProfile(repo: IRepository): PrepareProfile {
   return { text: `${total} 条记忆 (${typeStr})。画像将在积累足够数据后自动生成。`, generated_at: new Date().toISOString() };
 }
 
+// 两个端点分别计数，避免把长正文复制到每条关联后再分组。自环只计一次。
+// 同分时保留旧 GROUP BY 在 LIMIT 边界的 id 降序。
+const LINK_COUNT = `(SELECT COUNT(*) FROM links WHERE to_id = n.id AND deleted = 0)
+  + (SELECT COUNT(*) FROM links WHERE from_id = n.id AND to_id != n.id AND deleted = 0)`;
+
 /** 枢纽节点——每个知识簇的代表 */
 function buildKeystones(repo: IRepository): PrepareKeystone[] {
   const maxKeystones = getParam('prepare-assemble', 'max_keystones', 15);
 
   const rows = repo.rawDb.prepare(`
-    SELECT n.id, n.title, n.content, n.type, COUNT(l.id) as link_count FROM nodes n
-    LEFT JOIN links l ON (l.from_id = n.id OR l.to_id = n.id) AND l.deleted = 0
+    SELECT n.id, n.title, n.content, n.type, ${LINK_COUNT} AS link_count
+    FROM nodes n INDEXED BY idx_nodes_keystone
     WHERE n.is_keystone = 1 AND n.is_superseded = 0 AND n.archived = 0 AND n.heat > 0.01
-    GROUP BY n.id
-    ORDER BY link_count DESC
+    ORDER BY link_count DESC, n.id DESC
     LIMIT ?
   `).all(maxKeystones) as Array<{ id: string; title: string | null; content: string; type: string; link_count: number }>;
 
@@ -143,11 +150,10 @@ function buildTags(repo: IRepository): PrepareTag[] {
   const maxTags = getParam('prepare-assemble', 'max_tags', 30);
 
   const rows = repo.rawDb.prepare(`
-    SELECT n.id, n.title, n.content, COUNT(l.id) as link_count FROM nodes n
-    LEFT JOIN links l ON (l.from_id = n.id OR l.to_id = n.id) AND l.deleted = 0
+    SELECT n.id, n.title, n.content, ${LINK_COUNT} AS link_count
+    FROM nodes n INDEXED BY idx_nodes_is_tag
     WHERE n.is_tag = 1 AND n.is_superseded = 0 AND n.archived = 0 AND n.heat > 0.01
-    GROUP BY n.id
-    ORDER BY link_count DESC
+    ORDER BY link_count DESC, n.id DESC
     LIMIT ?
   `).all(maxTags) as Array<{ id: string; title: string | null; content: string; link_count: number }>;
 
@@ -165,7 +171,7 @@ function buildCrystals(repo: IRepository): PrepareOutput['crystals'] {
   const snippetLength = getParam('prepare-assemble', 'crystal_snippet_length', 80);
 
   const allCrystals = repo.rawDb.prepare(`
-    SELECT id, title, content, heat FROM nodes
+    SELECT id, title, content, heat FROM nodes INDEXED BY idx_nodes_is_crystal
     WHERE is_crystal = 1 AND is_superseded = 0 AND archived = 0 AND heat > 0.01
     ORDER BY heat DESC
     LIMIT ?
@@ -193,29 +199,11 @@ function buildRecent(repo: IRepository): PrepareRecent[] {
 
   const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000).toISOString();
 
-  // 最近创建 + 最近被 recall 过的节点，合并去重
-  // 用 last_reconsolidated 作为"最近活跃"的代理（recall 会触发 bumpHeat，但更可靠的信号是 last_reconsolidated）
-  const rows = repo.rawDb.prepare(`
-    SELECT id, title, content, type,
-      CASE
-        WHEN last_reconsolidated IS NOT NULL AND last_reconsolidated > created
-          THEN last_reconsolidated
-        ELSE created
-      END as latest_activity
-    FROM nodes
-    WHERE is_superseded = 0 AND archived = 0 AND is_meta = 0
-      AND (
-        created > ?
-        OR (last_reconsolidated IS NOT NULL AND last_reconsolidated > ?)
-      )
-    ORDER BY latest_activity DESC
-    LIMIT ?
-  `).all(cutoff, cutoff, maxRecent) as Array<{ id: string; title: string | null; content: string; type: string; latest_activity: string }>;
-
+  const rows = listRecentlyActive(repo.rawDb, cutoff, maxRecent);
   return rows.map(r => ({
     id: r.id,
     title: pickDisplayTitle(r.title, r.content),
-    type: r.type as PrepareRecent['type'],
+    type: r.type,
     timestamp: r.latest_activity,
   }));
 }
@@ -230,7 +218,7 @@ function buildGuidance(gates: ReturnType<typeof getGateStatus>): string {
     parts.push('brain_recall 支持多维度叠加：query + time/tags/type/from_agents 任意组合，结果分 exact_matches / related_matches 两段永不空返。多关键词默认 OR 召回——不要堆同义词。');
   }
 
-  if (gates.node_count < 50) {
+  if (!gates.features.vector_search) {
     parts.push('当前记忆较少，向量搜索尚未激活。请持续积累记忆。');
   }
 

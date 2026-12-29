@@ -26,7 +26,9 @@ export function parseLLMJson<T>(raw: string): T | null {
   //    或对比示例",末个块往往是示例,首个块才是答案。两个块都试可同时覆盖
   //    "推理模型先 narration 再答案"和"答案先示例后"两种语序。
   const jsonBlocks: string[] = [];
-  const jsonRe = /```json\s*([\s\S]*?)```/g;
+  // Strip whitespace and language labels only after locating a complete fence.
+  // Two adjacent variable-length matches backtrack over long truncated output.
+  const jsonRe = /```json([\s\S]*?)```/g;
   let m: RegExpExecArray | null;
   while ((m = jsonRe.exec(trimmed)) !== null) {
     jsonBlocks.push(m[1].trim());
@@ -38,9 +40,9 @@ export function parseLLMJson<T>(raw: string): T | null {
       : [jsonBlocks[0], jsonBlocks[jsonBlocks.length - 1]];
   } else {
     const anyBlocks: string[] = [];
-    const anyRe = /```(?:[a-zA-Z0-9_-]*)\s*([\s\S]*?)```/g;
+    const anyRe = /```([\s\S]*?)```/g;
     while ((m = anyRe.exec(trimmed)) !== null) {
-      anyBlocks.push(m[1].trim());
+      anyBlocks.push(m[1].replace(/^[a-zA-Z0-9_-]+/, '').trim());
     }
     if (anyBlocks.length > 0) {
       candidates = anyBlocks.length === 1
@@ -57,11 +59,11 @@ export function parseLLMJson<T>(raw: string): T | null {
   if (candidates.length > 0) cleaned = candidates[0];
 
   // 4. 提取 JSON 对象或数组（括号深度计数，精确定位匹配的闭合符号）
-  const firstBrace = cleaned.indexOf('{');
-  const firstBracket = cleaned.indexOf('[');
-  const starts = [firstBrace, firstBracket].filter(i => i >= 0);
-  for (const start of starts.sort((a, b) => a - b)) {
-    const openChar = cleaned[start] as '{' | '[';
+  // Skip invalid, balanced narration such as "[final]" as one unit. Never
+  // return a nested fragment from a truncated outer response.
+  for (let start = 0; start < cleaned.length; start++) {
+    const openChar = cleaned[start];
+    if (openChar !== '{' && openChar !== '[') continue;
     const closeChar = openChar === '{' ? '}' : ']';
     let depth = 0;
     let inString = false;
@@ -79,9 +81,8 @@ export function parseLLMJson<T>(raw: string): T | null {
         if (depth === 0) { end = i; break; }
       }
     }
-    if (end > start) {
-      try { return JSON.parse(cleaned.slice(start, end + 1)) as T; } catch { /* continue */ }
-    }
+    if (end < 0) break;
+    try { return JSON.parse(cleaned.slice(start, end + 1)) as T; } catch { start = end; }
   }
 
   // 5. 清理 BOM 和不可见字符后再试

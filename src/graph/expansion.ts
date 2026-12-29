@@ -1,7 +1,6 @@
 import type Database from 'better-sqlite3';
-import type { BrainNode, BrainLink, Intent } from '../types.js';
-import { getNode } from '../db/nodes.js';
-import { getLinksForNode } from '../db/links.js';
+import type { BrainNode, Intent } from '../types.js';
+import { parseRelations } from '../db/links.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('expansion');
@@ -21,12 +20,26 @@ const CREATIVE_RELATION_PRIORITY: Record<string, number> = {
   tagged: 8,
 };
 
-/**
- * 获取链接的主要关系类型（confidence 最高的）
- */
-function primaryRelationType(link: BrainLink): string {
-  if (!Array.isArray(link.relation) || link.relation.length === 0) return 'analogous';
-  return link.relation.reduce((best, r) => r.confidence > best.confidence ? r : best, link.relation[0]).type;
+// 普通遍历按原顺序流式读取，达到 maxNodes 就停止。creative 需要先比较所有
+// 候选的主关系；关系筛选则匹配任一关系，且必须来自同一条合格的链接。
+function* expansionTargets(
+  links: Iterable<[string, string]>,
+  creative: boolean,
+  relation?: string,
+): Generator<string> {
+  const ranked: Array<{ id: string; priority: number }> = [];
+  for (const [id, raw] of links) {
+    const relations = creative || relation ? parseRelations(raw) : [];
+    if (relation && !relations.some(r => r.type === relation)) continue;
+    if (!creative) {
+      yield id;
+      continue;
+    }
+    const primary = relations.reduce((best, r) => r.confidence > best.confidence ? r : best, relations[0]);
+    ranked.push({ id, priority: CREATIVE_RELATION_PRIORITY[primary?.type ?? 'analogous'] ?? 99 });
+  }
+  ranked.sort((a, b) => a.priority - b.priority);
+  for (const { id } of ranked) yield id;
 }
 
 /**
@@ -40,6 +53,8 @@ export function expandFromNode(
     maxNodes?: number;
     minStrength?: number;
     intent?: Intent;
+    relation?: string;
+    excludeMeta?: boolean;
   } = {},
 ): BrainNode[] {
   const {
@@ -51,54 +66,46 @@ export function expandFromNode(
   // creative intent：降低 strength 过滤阈值，优先类比链接
   const minStrength = options.minStrength ?? (intent === 'creative' ? 0.3 : 0.5);
 
-  const visited = new Set<string>([startId]);
-  const result: BrainNode[] = [];
+  if (depth <= 0 || maxNodes <= 0) return [];
 
-  let frontier = [startId];
+  const nodes = db.transaction(() => {
+    // 归档保留原有边，且 heat=0.02 仍高于阈值。起点和每一跳使用同一可见性规则。
+    const visibleNode = db.prepare(`
+      SELECT * FROM nodes WHERE id = ? AND heat > ? AND archived = 0 AND is_superseded = 0
+    `);
+    if (!visibleNode.get(startId, EXPANSION_HEAT_THRESHOLD)) return [];
 
-  for (let d = 0; d < depth && result.length < maxNodes; d++) {
-    const nextFrontier: string[] = [];
+    // +status 避免 SQLite 选中低选择性的状态索引，保留按两个端点索引遍历的顺序。
+    const neighbors = db.prepare(`
+      SELECT CASE WHEN from_id = @id THEN to_id ELSE from_id END, relation
+      FROM links WHERE (from_id = @id OR to_id = @id)
+        AND +status = 'confirmed' AND deleted = 0 AND strength >= @minStrength
+    `).raw();
+    const visited = new Set([startId]);
+    const result: BrainNode[] = [];
+    let frontier = [startId];
 
-    for (const nodeId of frontier) {
-      let links: BrainLink[] = getLinksForNode(db, nodeId);
+    for (let d = 0; d < depth && frontier.length; d++) {
+      const next: string[] = [];
+      for (const id of frontier) {
+        const links = neighbors.iterate({ id, minStrength }) as Iterable<[string, string]>;
+        for (const targetId of expansionTargets(links, intent === 'creative', options.relation)) {
+          if (visited.has(targetId)) continue;
+          visited.add(targetId);
+          const target = visibleNode.get(targetId, EXPANSION_HEAT_THRESHOLD) as BrainNode | undefined;
+          if (!target) continue;
 
-      // creative intent：按关系类型优先级排序，analogous（类比）链接优先
-      if (intent === 'creative') {
-        links = [...links].sort((a, b) => {
-          const pa = CREATIVE_RELATION_PRIORITY[primaryRelationType(a)] ?? 99;
-          const pb = CREATIVE_RELATION_PRIORITY[primaryRelationType(b)] ?? 99;
-          return pa - pb;
-        });
-      }
-
-      for (const link of links) {
-        if (link.status !== 'confirmed') continue;
-        if (link.strength < minStrength) continue;
-
-        const targetId = link.from_id === nodeId ? link.to_id : link.from_id;
-        if (visited.has(targetId)) continue;
-
-        visited.add(targetId);
-        const target = getNode(db, targetId);
-
-        // archived 必须显式过滤:archive 路径设 heat = 0.02(node-lifecycle.ts),
-        // 正好 > 0.01 阈值,且归档不删 links——只看 heat 时已归档节点会经图扩展
-        // 回流进 recall 并被读时加热复活。is_superseded 同理显式挡住(其 heat=0.01
-        // 恰好不过阈值只是巧合)。与 fts / 向量召回路径的可见性语义对齐。
-        if (target && target.heat > EXPANSION_HEAT_THRESHOLD && target.archived === 0 && target.is_superseded === 0) {
+          next.push(targetId);
+          if (options.excludeMeta && target.is_meta) continue;
           result.push(target);
-          nextFrontier.push(targetId);
-
-          if (result.length >= maxNodes) break;
+          if (result.length >= maxNodes) return result;
         }
       }
-
-      if (result.length >= maxNodes) break;
+      frontier = next;
     }
 
-    frontier = nextFrontier;
-  }
-
-  log.debug(`从 ${startId} 扩展: depth=${depth} found=${result.length} nodes`);
-  return result;
+    return result;
+  })();
+  log.debug(`从 ${startId} 扩展: depth=${depth} found=${nodes.length} nodes`);
+  return nodes;
 }

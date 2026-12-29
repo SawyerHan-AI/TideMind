@@ -26,7 +26,7 @@ describe('legacy raw vectors survive replaceable index changes',()=>{
    expect(()=>assertSupportedDatabaseSchema(db,47)).toThrow();
   }finally{db.close();}
  });
- it('preserves more than one bounded batch from a real sqlite-vec virtual table',()=>{
+ it('preserves every row from a real sqlite-vec virtual table',()=>{
   const db=new Database(':memory:');
   try{
    ensureSchema(db);db.loadExtension(sqliteVec.getLoadablePath());
@@ -34,7 +34,11 @@ describe('legacy raw vectors survive replaceable index changes',()=>{
    const bytes=Buffer.from(new Float32Array([1,0,0,0]).buffer);
    const insert=db.prepare('INSERT INTO nodes_vec(id,embedding) VALUES (?,?)');
    db.transaction(()=>{for(let i=0;i<301;i++)insert.run('fixture-'+String(i).padStart(4,'0'),bytes);})();
+   db.exec("INSERT INTO node_segments VALUES ('fixture-0300','fixture',300); INSERT INTO metadata VALUES ('vector.input:fixture','synthetic-hash')");
    expect(preserveLegacyVectorData(db)).toBe(301);
+   expect(preserveLegacyVectorData(db,true)).toBe(0);
+   expect(db.prepare("SELECT node_id,segment_index,original_input_hash FROM vector_legacy_archive WHERE segment_id='fixture-0300'").get())
+    .toEqual({node_id:'fixture',segment_index:300,original_input_hash:'synthetic-hash'});
    expect(db.prepare('SELECT COUNT(*) AS n FROM vector_legacy_archive WHERE embedding=?').get(bytes)).toEqual({n:301});
   }finally{db.close();}
  },30000);

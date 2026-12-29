@@ -9,10 +9,15 @@ export type {
   BlockRefAssociation,
   Segment,
   Block,
-  FileSyncState,
   ImportProgress,
   QueueConfig,
 } from '../logseq/types.js';
+
+import type { FileSyncState as NoteFileState } from '../logseq/types.js';
+
+export interface FileSyncState extends NoteFileState {
+  verified_stamp?: string;
+}
 
 // --- Obsidian Vault 配置 ---
 

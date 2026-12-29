@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron'
 import type Database from 'better-sqlite3'
+import { parseTags } from '@server/db/nodes.js'
 
 interface CountRow {
   cnt: number
@@ -31,10 +32,33 @@ function queryTolerateMissingTable<T>(fn: () => T, fallback: T): T {
   }
 }
 
+// 每个 handler 只保留上一次已提交的结果。与 data-watcher 一样，用同一快照
+// 检查本连接写入、其他连接提交和 DDL。按 UTC 日失效，避免七日窗口跨天过期。
+function statsSnapshot<T>(db: Database.Database, read: (today: string) => T): () => T {
+  let cached: { revision: string; today: string; value: T } | undefined
+  const query = db.transaction((cacheable: boolean) => {
+    const [revision, today] = db.prepare(`
+      SELECT total_changes() || ':' || data_version || ':' || schema_version, date('now')
+      FROM pragma_data_version, pragma_schema_version
+    `).raw().get() as [string, string]
+    if (cacheable && cached?.revision === revision && cached.today === today) return cached
+    return { revision, today, value: read(today) }
+  })
+  return () => {
+    // 外层事务可能回滚，且回滚不会复原 total_changes。
+    const cacheable = !db.inTransaction
+    const result = query(cacheable)
+    if (cacheable) cached = result
+    return result.value
+  }
+}
+
 export function registerStatsHandlers(db: Database.Database): void {
-  ipcMain.handle('stats:overview', () => {
-    const totalNodes = (db.prepare('SELECT COUNT(*) as cnt FROM nodes WHERE heat > 0.01').get() as CountRow).cnt
-    const byType = db.prepare('SELECT type, COUNT(*) as cnt FROM nodes WHERE heat > 0.01 GROUP BY type').all()
+  ipcMain.handle('stats:overview', statsSnapshot(db, today => {
+    const byType = db.prepare(
+      'SELECT type, COUNT(*) as cnt FROM nodes WHERE heat > 0.01 GROUP BY type'
+    ).all() as Array<{ type: string; cnt: number }>
+    const totalNodes = byType.reduce((sum, row) => sum + row.cnt, 0)
     // Top tags(perf-optimization-2026-05-17 P1-2):原本 SELECT tags FROM
     // nodes WHERE heat > 0.01 + JS JSON.parse 全表聚合,万节点下数百 ms。
     // 改读 tag_usage 物化表(由 trigger 实时维护),毫秒级。
@@ -45,41 +69,44 @@ export function registerStatsHandlers(db: Database.Database): void {
       ORDER BY node_count DESC
       LIMIT 10
     `).all(), [] as unknown[])
-    const linkCount = (db.prepare("SELECT COUNT(*) as cnt FROM links WHERE status = 'confirmed' AND deleted = 0").get() as CountRow).cnt
     const recallCount = (db.prepare("SELECT COUNT(*) as cnt FROM operation_log WHERE operation = 'recall'").get() as CountRow).cnt
 
     // 最近 7 天节点增长
     const recentCounts = db.prepare(`
       SELECT date(created) as date, COUNT(*) as count
       FROM nodes
-      WHERE created > date('now', '-7 days')
+      WHERE created > date(?, '-7 days')
       GROUP BY date(created)
       ORDER BY date
-    `).all()
+    `).all(today)
 
     // 链接按主要 relation 类型分布（relation 是 JSON 数组，提取第一个元素的 type）
     const linksByRelation = db.prepare(`
-      SELECT json_extract(relation, '$[0].type') as relation, COUNT(*) as cnt
-      FROM links WHERE status = 'confirmed' AND deleted = 0
-      GROUP BY json_extract(relation, '$[0].type') ORDER BY cnt DESC
-    `).all()
+      SELECT CASE WHEN json_valid(raw) THEN json_extract(raw, '$[0].type') END AS relation, SUM(n) AS cnt
+      FROM (
+        SELECT relation AS raw, COUNT(*) AS n FROM links NOT INDEXED
+        WHERE status='confirmed' AND deleted=0 GROUP BY relation
+      )
+      GROUP BY 1 ORDER BY cnt DESC
+    `).all() as Array<{ relation: unknown; cnt: number }>
+    // 分组也包含 relation 缺失或损坏的链接，不必再次扫描全部已确认链接。
+    const linkCount = linksByRelation.reduce((sum, row) => sum + row.cnt, 0)
 
     // 链接按状态分布
-    const confirmed = (db.prepare("SELECT COUNT(*) as cnt FROM links WHERE status = 'confirmed' AND deleted = 0").get() as CountRow).cnt
     const pending = (db.prepare("SELECT COUNT(*) as cnt FROM links WHERE status = 'pending' AND deleted = 0").get() as CountRow).cnt
-    const linksByStatus = { confirmed, pending }
+    const linksByStatus = { confirmed: linkCount, pending }
 
     // 再巩固统计
     const reconsolidateCount = (db.prepare(
       "SELECT COUNT(*) as cnt FROM node_versions WHERE change_reason LIKE '%reconsolidat%'"
     ).get() as CountRow).cnt
     const avgVersionRow = db.prepare(
-      'SELECT AVG(version) as avg FROM nodes WHERE heat > 0.01'
+      'SELECT AVG(version) as avg FROM nodes NOT INDEXED WHERE heat > 0.01'
     ).get() as { avg: number | null }
     const avgVersion = Math.round((avgVersionRow?.avg ?? 1) * 100) / 100
 
     return { totalNodes, byType, byTag, linkCount, recallCount, recentCounts, linksByRelation, linksByStatus, reconsolidateCount, avgVersion }
-  })
+  }))
 
   ipcMain.handle('stats:gates', () => {
     const nodeCount = (db.prepare('SELECT COUNT(*) as cnt FROM nodes WHERE heat > 0.01').get() as CountRow).cnt
@@ -175,12 +202,12 @@ export function registerStatsHandlers(db: Database.Database): void {
   })
 
   // 共用:补全 7 天空隙的辅助
-  const fillDays = (sparse: Array<{ date: string; count: number }>): Array<{ date: string; count: number }> => {
+  const fillDays = (today: string, sparse: Array<{ date: string; count: number }>): Array<{ date: string; count: number }> => {
     const map = new Map(sparse.map(d => [d.date, d.count]))
     const result: Array<{ date: string; count: number }> = []
     for (let i = 6; i >= 0; i--) {
-      const d = new Date()
-      d.setDate(d.getDate() - i)
+      const d = new Date(today)
+      d.setUTCDate(d.getUTCDate() - i)
       const key = d.toISOString().slice(0, 10)
       result.push({ date: key, count: map.get(key) ?? 0 })
     }
@@ -193,51 +220,55 @@ export function registerStatsHandlers(db: Database.Database): void {
   // 500-1000ms,堵住整个 IPC)。
   //
   // 切成 3 个独立 handler,renderer 并发拉、各自 loading 状态:
-  // - dashboard-metrics:4 个 count + 4 个 trend(全部毫秒级)
+  // - dashboard-metrics:复用七天统计中的当日计数
   // - dashboard-activity:timeline UNION(10-100ms)
-  // - dashboard-tags:SQL 级 json_each + GROUP BY(替代 JS JSON.parse)
+  // - dashboard-tags:按标签汇总使用次数和最近创建时间
 
-  ipcMain.handle('stats:dashboard-metrics', () => {
+  ipcMain.handle('stats:dashboard-metrics', db.transaction(() => {
     const totalMemories = (db.prepare('SELECT COUNT(*) as cnt FROM nodes WHERE heat > 0.01').get() as CountRow).cnt
-    const todayDigests = (db.prepare("SELECT COUNT(*) as cnt FROM operation_log WHERE operation = 'digest' AND date(created) = date('now')").get() as CountRow).cnt
-    const todayNewLinks = (db.prepare("SELECT COUNT(*) as cnt FROM links WHERE status = 'confirmed' AND deleted = 0 AND date(created) = date('now')").get() as CountRow).cnt
-    const todayRecalls = (db.prepare("SELECT COUNT(*) as cnt FROM operation_log WHERE operation = 'recall' AND date(created) = date('now')").get() as CountRow).cnt
-
+    // SQLite 的 date() 按 UTC 归日。当日已包含在趋势中，无需再把每条历史
+    // 时间戳转换一遍。四组查询共用一个快照和日期，跨午夜也保持一致。
+    const today = db.prepare("SELECT date('now')").pluck().get() as string
+    // The heat condition rejects almost no rows. Prefer the short created range.
     const memoryTrendRaw = db.prepare(`
       SELECT date(created) as date, COUNT(*) as count
-      FROM nodes WHERE heat > 0.01 AND created > date('now', '-7 days')
+      FROM nodes WHERE +heat > 0.01 AND created > date(?, '-7 days')
       GROUP BY date(created) ORDER BY date
-    `).all() as Array<{ date: string; count: number }>
+    `).all(today) as Array<{ date: string; count: number }>
 
     const digestTrendRaw = db.prepare(`
       SELECT date(created) as date, COUNT(*) as count
-      FROM operation_log WHERE operation = 'digest' AND created > date('now', '-7 days')
+      FROM operation_log WHERE operation = 'digest' AND created > date(?, '-7 days')
       GROUP BY date(created) ORDER BY date
-    `).all() as Array<{ date: string; count: number }>
+    `).all(today) as Array<{ date: string; count: number }>
 
     const linkTrendRaw = db.prepare(`
       SELECT date(created) as date, COUNT(*) as count
-      FROM links WHERE status = 'confirmed' AND deleted = 0 AND created > date('now', '-7 days')
+      FROM links WHERE status = 'confirmed' AND deleted = 0 AND created > date(?, '-7 days')
       GROUP BY date(created) ORDER BY date
-    `).all() as Array<{ date: string; count: number }>
+    `).all(today) as Array<{ date: string; count: number }>
 
     const recallTrendRaw = db.prepare(`
       SELECT date(created) as date, COUNT(*) as count
-      FROM operation_log WHERE operation = 'recall' AND created > date('now', '-7 days')
+      FROM operation_log WHERE operation = 'recall' AND created > date(?, '-7 days')
       GROUP BY date(created) ORDER BY date
-    `).all() as Array<{ date: string; count: number }>
+    `).all(today) as Array<{ date: string; count: number }>
 
+    const memoryTrend = fillDays(today, memoryTrendRaw)
+    const digestTrend = fillDays(today, digestTrendRaw)
+    const linkTrend = fillDays(today, linkTrendRaw)
+    const recallTrend = fillDays(today, recallTrendRaw)
     return {
       totalMemories,
-      todayDigests,
-      todayNewLinks,
-      todayRecalls,
-      memoryTrend: fillDays(memoryTrendRaw),
-      digestTrend: fillDays(digestTrendRaw),
-      linkTrend: fillDays(linkTrendRaw),
-      recallTrend: fillDays(recallTrendRaw),
+      todayDigests: digestTrend.at(-1)!.count,
+      todayNewLinks: linkTrend.at(-1)!.count,
+      todayRecalls: recallTrend.at(-1)!.count,
+      memoryTrend,
+      digestTrend,
+      linkTrend,
+      recallTrend,
     }
-  })
+  }))
 
   ipcMain.handle('stats:dashboard-activity', () => {
     return db.prepare(`
@@ -263,7 +294,7 @@ export function registerStatsHandlers(db: Database.Database): void {
             ELSE type
           END as type,
           subtype, title, node_ids, created
-        FROM timeline_events
+        FROM (SELECT * FROM timeline_events WHERE type != 'config' ORDER BY created DESC, id LIMIT 20)
         UNION ALL
         SELECT id,
           CASE operation
@@ -280,47 +311,74 @@ export function registerStatsHandlers(db: Database.Database): void {
           END as title,
           output_node_ids as node_ids,
           created
-        FROM operation_log
+        FROM (SELECT * FROM operation_log ORDER BY created DESC, id LIMIT 20)
         UNION ALL
         SELECT nv.id, 'output' as type, 'reconsolidation' as subtype,
           '{"key":"reconsolidation"}' as title,
           json_array(nv.node_id) as node_ids,
           nv.changed_at as created
-        FROM node_versions nv
+        FROM (SELECT id, node_id, changed_at FROM node_versions ORDER BY changed_at DESC, id LIMIT 20) nv
       ) AS combined
       WHERE type != 'config'
       ORDER BY created DESC LIMIT 20
     `).all()
   })
 
-  ipcMain.handle('stats:dashboard-tags', () => {
-    // SQL 级聚合(perf-optimization-2026-05-17 P1-3):用 json_each 拆 tags +
-    // GROUP BY 一次完成 count + MAX(created),替代原本"全表 SELECT tags +
-    // JS JSON.parse + Map 聚合"的两阶段工作。
-    const tagAgg = db.prepare(`
-      SELECT je.value AS tag,
-             COUNT(*) AS count,
-             MAX(n.created) AS lastActivity
-      FROM nodes n, json_each(COALESCE(n.tags, '[]')) je
-      WHERE COALESCE(n.archived, 0) = 0
-        AND COALESCE(n.is_superseded, 0) = 0
-        AND typeof(je.value) = 'text'
-        AND length(je.value) > 0
-      GROUP BY je.value
-    `).all() as Array<{ tag: string; count: number; lastActivity: string }>
+  ipcMain.handle('stats:dashboard-tags', statsSnapshot(db, () => {
+    type TagActivity = { tag: string; count: number; lastActivity: string }
+    const tagAgg = new Map<string, TagActivity>()
+    // 分批跨过 SQLite/JS 边界，避免逐行迭代开销和一次性载入所有标签。
+    // 首批包含负 rowid；后续用完整 64 位游标继续同一个读快照。
+    const batchSize = 1024
+    const tags = db.prepare(`
+      SELECT rowid, tags, created FROM nodes WHERE rowid > ? AND tags IS NOT NULL
+        AND COALESCE(archived, 0) = 0 AND COALESCE(is_superseded, 0) = 0
+      ORDER BY rowid LIMIT ?
+    `).raw().safeIntegers()
+    let cursor: number | bigint = -Infinity
+    for (;;) {
+      const rows = tags.all(cursor, batchSize) as Array<[bigint, string, string]>
+      for (const [, raw, created] of rows) {
+        for (const tag of parseTags(raw)) {
+          if (typeof tag !== 'string' || !tag.length) continue
+          const previous = tagAgg.get(tag)
+          if (previous) {
+            previous.count++
+            if (created > previous.lastActivity) previous.lastActivity = created
+          } else {
+            tagAgg.set(tag, { tag, count: 1, lastActivity: created })
+          }
+        }
+      }
+      if (rows.length < batchSize) break
+      cursor = rows.at(-1)![0]
+    }
 
-    const coreTagRows = db.prepare('SELECT title, content FROM nodes WHERE is_tag = 1 AND heat > 0.01').all() as Array<{ title: string | null; content: string }>
-    const coreTagSet = new Set(coreTagRows.map(r => (r.title ?? r.content).trim()))
+    const coreTagRows = db.prepare(`
+      SELECT COALESCE(NULLIF(title, ''), content) FROM nodes INDEXED BY idx_nodes_is_tag
+      WHERE is_tag=1 AND heat>0.01 AND archived=0 AND is_superseded=0
+    `).pluck().all() as string[]
+    const coreTagSet = new Set(coreTagRows.map(tag => tag.trim()))
 
-    const withCore = tagAgg
-      .map(r => ({ tag: r.tag, count: r.count, lastActivity: r.lastActivity, isCore: coreTagSet.has(r.tag) }))
-      .sort((a, b) => b.count - a.count)
-
-    // 核心标签全部保留 + 非核心取 top 10
-    const coreTags = withCore.filter(t => t.isCore)
-    const nonCoreTags = withCore.filter(t => !t.isCore).slice(0, 10)
-    return [...coreTags, ...nonCoreTags].sort((a, b) => b.count - a.count)
-  })
+    // 同分时核心在前，同组沿用 SQLite BINARY 顺序。每个标签只编码一次，
+    // 非核心只维护前 10 名，避免为大量同分长尾标签反复编码、全量排序。
+    type RankedTag = { row: TagActivity; isCore: boolean; key: Buffer }
+    const compare = (a: RankedTag, b: RankedTag) =>
+      b.row.count - a.row.count || Number(b.isCore) - Number(a.isCore) || a.key.compare(b.key)
+    const core: RankedTag[] = []
+    const top: RankedTag[] = []
+    const limit = 10
+    for (const row of tagAgg.values()) {
+      const item = { row, isCore: coreTagSet.has(row.tag), key: Buffer.from(row.tag) }
+      if (item.isCore) core.push(item)
+      else if (top.length < limit || compare(item, top[limit - 1]) < 0) {
+        top.push(item)
+        top.sort(compare)
+        if (top.length > limit) top.pop()
+      }
+    }
+    return [...core, ...top].sort(compare).map(({ row, isCore }) => ({ ...row, isCore }))
+  }))
 
   ipcMain.handle('stats:usage', () => {
     const operationsByType = db.prepare(

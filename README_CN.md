@@ -8,7 +8,7 @@
 
 [![Website](https://img.shields.io/badge/Website-tidemind.ai-6C5CE7?style=for-the-badge&logo=safari&logoColor=white)](https://tidemind.ai/zh/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6C5CE7?style=for-the-badge&logoColor=white)](LICENSE)
-[![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-4B3F8F?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js 24.x](https://img.shields.io/badge/Node.js-24.x-4B3F8F?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-8B7FD4?style=for-the-badge&logoColor=white)](https://modelcontextprotocol.io/)
 [![Docs](https://img.shields.io/badge/Docs-Read%20the%20Docs-5B4FCF?style=for-the-badge&logo=readthedocs&logoColor=white)](docs/)
 [![GitHub Discussions](https://img.shields.io/badge/Community-Discussions-7C6DD8?style=for-the-badge&logo=github&logoColor=white)](https://github.com/SawyerHan-AI/TideMind/discussions)
@@ -71,9 +71,10 @@ TideMind 是一个跨越所有工具的记忆层——一张活的知识图谱�
 
 #### 前置条件
 
-- Node.js >= 18
+- 推荐使用 Node.js 24.x 最新补丁版本及配套的 npm。
+- 构建 macOS 桌面客户端还需要 Xcode 命令行工具和 Python 3，用于编译原生模块。
 
-这是唯一的硬性要求。TideMind 开箱即用，默认使用文本搜索（BM25）和基础存储。
+TideMind 开箱即用，默认使用文本搜索（BM25）和基础存储。
 
 **可选，获得完整体验：**
 
@@ -92,13 +93,16 @@ npm run build
 
 #### 启动并连接
 
+要在 macOS 上运行桌面客户端，请继续在仓库根目录执行以下命令。
+
 ```bash
-npm start
+npm --prefix client install
+npm --prefix client run dev
 ```
 
-启动后打开桌面客户端，在「设置」中一键对接你的 AI 工具和笔记系统，无需手动编辑配置文件。
+在客户端的「设置」中连接你的 AI 工具和笔记系统。
 
-> 也支持手动配置 MCP——详见[集成指南](docs/integrations.md)。
+如果只需要 MCP 服务，可以跳过上述桌面客户端命令。按照[集成指南](docs/integrations_CN.md#手动-mcp-配置)配置 MCP 宿主，让它启动编译好的 `dist/index.js`。
 
 就这些。下次打开对话，你的 AI 就能记住你了。
 
@@ -214,7 +218,7 @@ TideMind 不是笔记工具——它是一个位于你所有工具*之间*的记
 
 **Q: 怎么安装？需要技术背景吗？**
 
-两种方式：**桌面客户端**（下载安装即用，不需要终端操作）或**从源码构建**（面向开发者：`git clone` → `npm install` → `npm start`）。桌面客户端通过可视化设置面板完成所有配置。
+下载 macOS 客户端，在「设置」中连接常用工具即可，无需使用终端。开发者可以按[源码安装说明](#方式二从源码安装)构建桌面客户端，或连接本地 MCP 服务。
 
 **Q: "记忆会自然遗忘"——我的数据会被删掉吗？**
 

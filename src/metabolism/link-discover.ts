@@ -124,23 +124,21 @@ function discoverBySharedNeighbors(db: Database.Database): { scanned: number; di
   // 若纳入共享邻居会把所有带同一 tag 的节点两两连成候选,产生大量噪声
   // 候选对。对齐 divergent.ts:49 的同类过滤。
   const candidates = db.prepare(`
+    WITH semantic AS MATERIALIZED (
+      SELECT from_id, to_id FROM links NOT INDEXED
+      WHERE status='confirmed' AND deleted=0
+        AND NOT EXISTS (
+          SELECT 1 FROM json_each(CASE WHEN json_valid(relation) THEN relation ELSE '[]' END) j
+          WHERE CASE WHEN j.type='object' THEN json_extract(j.value, '$.type') END = 'tagged'
+        )
+    )
     SELECT a_node AS a, b_node AS b, COUNT(*) AS shared_count
     FROM (
-      SELECT l1.from_id AS a_node, l2.from_id AS b_node, l1.to_id AS shared
-      FROM links l1
-      JOIN links l2 ON l1.to_id = l2.to_id AND l1.from_id < l2.from_id
-      WHERE l1.status = 'confirmed' AND l2.status = 'confirmed'
-        AND l1.deleted = 0 AND l2.deleted = 0
-        AND NOT EXISTS (SELECT 1 FROM json_each(l1.relation) j WHERE json_extract(j.value, '$.type') = 'tagged')
-        AND NOT EXISTS (SELECT 1 FROM json_each(l2.relation) j WHERE json_extract(j.value, '$.type') = 'tagged')
+      SELECT l1.from_id AS a_node, l2.from_id AS b_node
+      FROM semantic l1 JOIN semantic l2 ON l1.to_id=l2.to_id AND l1.from_id<l2.from_id
       UNION ALL
-      SELECT l1.to_id AS a_node, l2.to_id AS b_node, l1.from_id AS shared
-      FROM links l1
-      JOIN links l2 ON l1.from_id = l2.from_id AND l1.to_id < l2.to_id
-      WHERE l1.status = 'confirmed' AND l2.status = 'confirmed'
-        AND l1.deleted = 0 AND l2.deleted = 0
-        AND NOT EXISTS (SELECT 1 FROM json_each(l1.relation) j WHERE json_extract(j.value, '$.type') = 'tagged')
-        AND NOT EXISTS (SELECT 1 FROM json_each(l2.relation) j WHERE json_extract(j.value, '$.type') = 'tagged')
+      SELECT l1.to_id AS a_node, l2.to_id AS b_node
+      FROM semantic l1 JOIN semantic l2 ON l1.from_id=l2.from_id AND l1.to_id<l2.to_id
     )
     GROUP BY a_node, b_node
     HAVING shared_count >= ?
@@ -157,7 +155,8 @@ function discoverBySharedNeighbors(db: Database.Database): { scanned: number; di
 
     const nodeA = getNode(db, candidate.a);
     const nodeB = getNode(db, candidate.b);
-    if (!nodeA || !nodeB || nodeA.heat < 0.01 || nodeB.heat < 0.01) continue;
+    if (!nodeA || !nodeB || nodeA.archived || nodeB.archived || nodeA.is_superseded || nodeB.is_superseded
+      || nodeA.heat < 0.01 || nodeB.heat < 0.01) continue;
 
     const judgment = inferLinkType(nodeA, nodeB);
 

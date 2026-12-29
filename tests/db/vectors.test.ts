@@ -3,6 +3,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type Database from 'better-sqlite3';
+import type { AppConfig } from '../../src/types.js';
 import { isNodeVisibleToVectorSearch, reembedAllNodes, segmentForEmbedding } from '../../src/db/vectors.js';
 import { setupTestDb, seedNode } from '../helpers/test-db.js';
 
@@ -307,4 +308,24 @@ it('does not keep a known stale vector searchable when replacement embedding fai
  vi.mocked(getEmbedding).mockResolvedValue(null);
  expect(await insertSegmentVectors(db,node.id,'after')).toBe(0);
  expect(getVectorForNode(db,node.id)).toBeNull();
+});
+
+it('does not publish a legacy request after a verified runtime has taken ownership', async () => {
+  const { insertSegmentVectors } = await import('../../src/db/vectors.js');
+  const { getEmbedding } = await import('../../src/llm/embedding.js');
+  const { activateVectorRuntime, commitVectorBundle } = await import('../../src/db/vector-cache-store.js');
+  const { selectEmbeddingProfile } = await import('../../src/embedding/profile.js');
+  const { createVectorBundle } = await import('../../src/embedding/bundle-contract.js');
+  const sqliteVec = await import('sqlite-vec');
+  db.loadExtension(sqliteVec.getLoadablePath());
+  const node = seedNode(db, { content: 'synthetic' });
+  const selection = selectEmbeddingProfile({ embedding: { provider: 'gemini', dimensions: 3 } } as AppConfig, 'fixture');
+  vi.mocked(getEmbedding).mockImplementationOnce(async () => {
+    const runtime = activateVectorRuntime(db, { selection, accountId: null, syncEnabled: false, backgroundBuilder: true });
+    const current = createVectorBundle(node, selection.profile, [new Float32Array([1, 0, 0])]);
+    expect(commitVectorBundle(db, current, runtime, false)).toBe(true);
+    return new Float32Array([0, 1, 0]);
+  });
+  expect(await insertSegmentVectors(db, node.id, node.content)).toBe(0);
+  expect(db.prepare('SELECT embedding FROM nodes_vec').pluck().get()).toEqual(Buffer.from(new Float32Array([1, 0, 0]).buffer));
 });

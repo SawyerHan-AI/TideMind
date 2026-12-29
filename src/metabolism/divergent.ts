@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
-import { getNode, createNode } from '../db/nodes.js';
-import { getLinksForNode, createLink } from '../db/links.js';
+import { getNode, getNodesByIds, createNode, isCurrentModelInput, updateNode, parseTags } from '../db/nodes.js';
+import type { BrainNode } from '../types.js';
+import { getLinksForNode, createLink, linkExists } from '../db/links.js';
 import { isTaggedLink } from '../graph/maturity.js';
 import { generateBridgeInsight, generateCrystal, enrichCrystalContent } from '../llm/extract.js';
 import { getGraphVocabulary } from '../db/stats.js';
@@ -31,6 +32,82 @@ export function scoreCandidatePair(shared: number, degA: number, degB: number): 
   return shared / denom;
 }
 
+/** 沿来源节点的入边查近期结晶，避免每个候选都遍历全部结晶。
+ * 单个来源是枢纽去重，两个来源则必须由同一个结晶同时总结。 */
+function recentCrystalLookup(db: Database.Database, days: number) {
+  const statement = db.prepare(`
+    SELECT 1 FROM links l CROSS JOIN nodes n ON n.id = l.from_id
+    WHERE l.to_id IN (?, ?) AND l.deleted = 0
+      AND n.is_crystal = 1 AND n.is_superseded = 0 AND julianday(n.created) >= julianday('now') - ?
+      AND EXISTS (
+        SELECT 1 FROM json_each(CASE WHEN json_valid(l.relation) THEN l.relation ELSE '[]' END) j
+        WHERE CASE WHEN j.type='object' THEN json_extract(j.value, '$.type') END = 'summarizes'
+      )
+    GROUP BY l.from_id HAVING COUNT(DISTINCT l.to_id) = ?
+    LIMIT 1
+  `);
+  return (a: string, b = a) => !!statement.get(a, b, days, a === b ? 1 : 2);
+}
+
+interface CrystalDraft {
+  content: string;
+  title?: string;
+  tags?: string[];
+  confidence: number;
+}
+
+function validCrystal(value: Partial<CrystalDraft> | null, minimum: number): value is CrystalDraft {
+  return typeof value?.content === 'string' && !!value.content.trim()
+    && typeof value.confidence === 'number' && value.confidence >= minimum && value.confidence <= 1
+    && (value.tags == null || (Array.isArray(value.tags) && value.tags.every(t => typeof t === 'string')));
+}
+
+function crystalFields(draft: CrystalDraft) {
+  return {
+    type: 'fact' as const,
+    content: draft.content,
+    title: typeof draft.title === 'string' && draft.title.trim() ? draft.title : draft.content.slice(0, 50),
+    heat: 1.0, refinement: 0.8, independence: 0.8,
+    specificity: 0.2, subjectivity: 0.5, actuality: 0.8,
+    is_crystal: 1, tags: draft.tags ?? [],
+  };
+}
+
+/** 加锁后核对来源、按任务复查去重和关联，再一起写节点与边。镜像只反映已提交的结晶。 */
+function saveCrystal(
+  db: Database.Database,
+  sources: BrainNode[],
+  confidence: number,
+  createIfCurrent: () => BrainNode | null,
+  status: 'confirmed' | 'pending' = 'confirmed',
+): string | undefined {
+  const crystal = db.transaction(() => {
+    if (!sources.every(n => isCurrentModelInput(db, n))) return;
+    const node = createIfCurrent();
+    if (!node) return;
+    for (const source of sources) {
+      const link = createLink(db, {
+        from_id: node.id, to_id: source.id,
+        relation: [{ type: 'summarizes', confidence }],
+        strength: confidence, auto: true, status,
+      });
+      if (!link) throw new Error('结晶证据关联写入失败');
+      updateConnectivity(db, source.id);
+    }
+    updateConnectivity(db, node.id);
+    return node;
+  }).immediate();
+  if (!crystal) return;
+  syncCrystalToMarkdown(crystal.id, crystal.content, parseTags(crystal.tags));
+  return crystal.id;
+}
+
+function semanticNeighbors(db: Database.Database, id: string): Set<string> {
+  return new Set(getLinksForNode(db, id)
+    .filter(l => l.status === 'confirmed' && !isTaggedLink(l))
+    .map(l => l.from_id === id ? l.to_id : l.from_id));
+}
+
 /**
  * 发散扫描 — 结构洞检测
  *
@@ -44,7 +121,7 @@ export async function runDivergentScan(
   const maxPairs = options.maxPairs ?? getParam('scan-divergent', 'max_candidate_pairs', 10);
   const gates = getGateStatus(db);
 
-  if (!gates.features.divergent_scan) return [];
+  if (!gates.features.divergent_scan || maxPairs <= 0) return [];
 
   // 获取活跃节点
   const minHeat = getParam('scan-divergent', 'min_heat_threshold', 0.1);
@@ -57,17 +134,21 @@ export async function runDivergentScan(
 
   if (activeNodes.length < 10) return [];
 
-  // 构建邻接表
+  // 共享邻居可在活跃节点名单之外，但不能是已归档或被取代的记录。
+  // 在排名前统一过滤，否则过期关系会占掉有限的模型名额。
   const adjacency = new Map<string, Set<string>>();
+  const neighborIds = new Set<string>();
   for (const { id } of activeNodes) {
-    // 排除 tagged 链接：结构洞检测只基于语义关系的共享邻居
-    const links = getLinksForNode(db, id).filter(l => l.status === 'confirmed' && !isTaggedLink(l));
-    const neighbors = new Set<string>();
-    for (const link of links) {
-      const targetId = link.from_id === id ? link.to_id : link.from_id;
-      neighbors.add(targetId);
-    }
+    const neighbors = semanticNeighbors(db, id);
     adjacency.set(id, neighbors);
+    for (const neighbor of neighbors) neighborIds.add(neighbor);
+  }
+  const visible = new Set(db.prepare(`
+    SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))
+      AND archived = 0 AND is_superseded = 0
+  `).pluck().all(JSON.stringify([...neighborIds])));
+  for (const neighbors of adjacency.values()) {
+    for (const id of neighbors) if (!visible.has(id)) neighbors.delete(id);
   }
 
   // 找候选对：共享邻居 ≥ 2 且无直接链接
@@ -75,19 +156,12 @@ export async function runDivergentScan(
 
   const nodeIds = activeNodes.map(n => n.id);
 
-  // 预加载所有候选节点间的链接到 Set，避免 O(n²) 次 linkExists 查询
-  // SQLite 参数上限 999：每批最多 400 个 id（两侧各一份 → 最多 800 个参数）
-  const existingLinksAll: Array<{ from_id: string; to_id: string }> = [];
-  const BATCH_ID_SIZE = 400;
-  for (let bi = 0; bi < nodeIds.length; bi += BATCH_ID_SIZE) {
-    const batchIds = nodeIds.slice(bi, bi + BATCH_ID_SIZE);
-    const placeholders = batchIds.map(() => '?').join(',');
-    const rows = db.prepare(`
-      SELECT from_id, to_id FROM links
-      WHERE from_id IN (${placeholders}) AND to_id IN (${placeholders}) AND deleted = 0
-    `).all(...batchIds, ...batchIds) as Array<{ from_id: string; to_id: string }>;
-    existingLinksAll.push(...rows);
-  }
+  // 只绑定一个 JSON 清单，同时覆盖不同批次之间的已有链接（包括用户拒绝过的边）。
+  const existingLinksAll = db.prepare(`
+    WITH candidates AS MATERIALIZED (SELECT value FROM json_each(?))
+    SELECT from_id, to_id FROM links
+    WHERE from_id IN candidates AND to_id IN candidates AND deleted = 0
+  `).all(JSON.stringify(nodeIds)) as Array<{ from_id: string; to_id: string }>;
   const linkSet = new Set<string>();
   for (const l of existingLinksAll) {
     linkSet.add(`${l.from_id}|${l.to_id}`);
@@ -134,107 +208,35 @@ export async function runDivergentScan(
   // 签名: 一个 crystal 节点通过 summarizes 链接同时指向 a 和 b(顺序无关),
   // 且节点 created 在 dedup_window_days 内。
   const dedupWindowDays = getParam('scan-divergent', 'bridge_dedup_days', 30);
-  const dedupCutoffMs = Date.now() - dedupWindowDays * 24 * 60 * 60 * 1000;
-  const hasRecentBridge = (a: string, b: string): boolean => {
-    // ORDER BY created DESC 必须有:判定要基于"最近一个" bridge。无排序时
-    // SQLite 按 rowid 返回最旧行,同对存在新旧多个 bridge 时,最旧那个一旦
-    // 超出 30 天窗口,此后永远判 false → 每次扫描再堆一个新 bridge,与本
-    // dedup 的意图正好相反。
-    const row = db.prepare(`
-      SELECT n.id, n.created FROM nodes n
-      WHERE n.is_crystal = 1 AND n.is_superseded = 0
-        AND EXISTS (
-          SELECT 1 FROM links l, json_each(l.relation) j
-          WHERE l.from_id = n.id AND l.to_id = ?
-            AND json_extract(j.value, '$.type') = 'summarizes'
-            AND l.deleted = 0
-        )
-        AND EXISTS (
-          SELECT 1 FROM links l, json_each(l.relation) j
-          WHERE l.from_id = n.id AND l.to_id = ?
-            AND json_extract(j.value, '$.type') = 'summarizes'
-            AND l.deleted = 0
-        )
-      ORDER BY n.created DESC
-      LIMIT 1
-    `).get(a, b) as { id: string; created: string } | undefined;
-    if (!row) return false;
-    // created 既可能是 JS ISO("2026-04-23T..."),也可能是 SQLite datetime('now')
-    // 的 "YYYY-MM-DD HH:MM:SS" 无 Z 格式;统一拼 Z 解析。
-    const createdMs = new Date(
-      row.created.endsWith('Z') ? row.created : row.created.replace(' ', 'T') + 'Z',
-    ).getTime();
-    return Number.isFinite(createdMs) && createdMs >= dedupCutoffMs;
-  };
+  const hasRecentBridge = recentCrystalLookup(db, dedupWindowDays);
 
   for (const candidate of candidates.slice(0, maxPairs)) {
-    // 近 N 天已有同对 bridge → 跳过,别再堆新的 crystal 节点
-    if (hasRecentBridge(candidate.a, candidate.b)) continue;
+    const { a, b, sharedIds } = candidate;
+    if (hasRecentBridge(a, b) || linkExists(db, a, b)) continue;
+    const inputs = getNodesByIds(db, [a, b, ...sharedIds]);
+    const nodeA = inputs.get(a);
+    const nodeB = inputs.get(b);
+    if (!nodeA || nodeA.archived || nodeA.is_superseded || !nodeB || nodeB.archived || nodeB.is_superseded) continue;
 
-    const nodeA = getNode(db, candidate.a);
-    const nodeB = getNode(db, candidate.b);
-    if (!nodeA || !nodeB) continue;
+    const shared = sharedIds.map(id => inputs.get(id))
+      .filter((n): n is BrainNode => !!n && !n.archived && !n.is_superseded && !!n.content);
+    if (shared.length < minShared) continue;
 
-    const sharedContents = candidate.sharedIds
-      .map(id => getNode(db, id)?.content)
-      .filter(Boolean) as string[];
+    const result = await generateBridgeInsight(nodeA.content, nodeB.content, shared.map(n => n.content));
+    if (result?.has_insight !== true || !validCrystal(result, minConfidence)) continue;
 
-    const result = await generateBridgeInsight(
-      nodeA.content,
-      nodeB.content,
-      sharedContents,
-    );
-
-    if (result?.has_insight && result.content && (result.confidence ?? 0) >= minConfidence) {
-      // 创建桥接洞察节点（crystal 类型）— 统一走 createNode,避免手工 INSERT
-      // 绕过 maturity 计算 / 维度派生 / source_* 字段 / now() 格式等。
-      const bridgeTitle = result.title || result.content.slice(0, 50);
-      const bridgeNode = createNode(db, {
-        type: 'fact',
-        content: result.content,
-        title: bridgeTitle,
-        heat: 1.0,
-        refinement: 0.7,
-        independence: 0.8,
-        specificity: 0.3,
-        subjectivity: 0.5,
-        actuality: 0.7,
-        is_crystal: 1,
-        tags: result.tags ?? [],
+    const bridgeId = saveCrystal(db, [nodeA, nodeB], result.confidence, () => {
+      if (hasRecentBridge(a, b) || linkExists(db, a, b)) return null;
+      const currentA = semanticNeighbors(db, a);
+      const currentB = semanticNeighbors(db, b);
+      if (!shared.every(n => currentA.has(n.id) && currentB.has(n.id) && isCurrentModelInput(db, n))) return null;
+      return createNode(db, {
+        ...crystalFields(result),
+        refinement: 0.7, specificity: 0.3, actuality: 0.7,
         source_tool: 'divergent-scan',
       });
-      const bridgeId = bridgeNode.id;
-
-      // 从桥接节点到两个源节点创建 pending 链接
-      createLink(db, {
-        from_id: bridgeId,
-        to_id: candidate.a,
-        relation: [{ type: 'summarizes', confidence: result.confidence ?? 0.6 }],
-        strength: result.confidence ?? 0.6,
-        auto: true,
-        status: 'pending',
-      });
-      createLink(db, {
-        from_id: bridgeId,
-        to_id: candidate.b,
-        relation: [{ type: 'summarizes', confidence: result.confidence ?? 0.6 }],
-        strength: result.confidence ?? 0.6,
-        auto: true,
-        status: 'pending',
-      });
-
-      updateConnectivity(db, bridgeId);
-      updateConnectivity(db, candidate.a);
-      updateConnectivity(db, candidate.b);
-
-      syncCrystalToMarkdown(bridgeId, result.content, result.tags ?? [], false);
-      bridges.push({
-        bridgeId,
-        nodeA: candidate.a,
-        nodeB: candidate.b,
-        insight: result.content,
-      });
-    }
+    }, 'pending');
+    if (bridgeId) bridges.push({ bridgeId, nodeA: a, nodeB: b, insight: result.content });
   }
 
   log.info(`发散扫描: 候选对=${candidates.length} 桥接洞察=${bridges.length}`);
@@ -289,16 +291,24 @@ export async function runCrystalEmergence(
   const hubMinDiversity = getParam('metabolism-params', 'hub_min_diversity', 3);
   const hubMinIndegree = getParam('metabolism-params', 'hub_min_indegree', 3);
 
+  // 先用端点索引统计度数，只为前 20 名解析关系。+status 排除低选择性的状态
+  // 索引，否则 SQLite 在每个节点上都会重扫全部 confirmed 链接。OR 保证自环只算一次。
   const candidates = db.prepare(`
-    SELECT
-      n.id, n.content, n.independence, n.refinement,
-      (SELECT COUNT(*) FROM links WHERE (from_id = n.id OR to_id = n.id) AND status = 'confirmed' AND deleted = 0) as link_count,
-      (SELECT COUNT(DISTINCT json_extract(j.value, '$.type')) FROM links l2, json_each(l2.relation) j WHERE (l2.from_id = n.id OR l2.to_id = n.id) AND l2.status = 'confirmed' AND l2.deleted = 0) as link_diversity,
-      (SELECT COUNT(*) FROM links WHERE to_id = n.id AND status = 'confirmed' AND deleted = 0) as in_degree
-    FROM nodes n
-    WHERE n.heat > 0.01 AND n.is_crystal = 0 AND n.is_meta = 0 AND n.is_superseded = 0 AND n.archived = 0
-    ORDER BY link_count DESC
-    LIMIT 20
+    WITH ranked AS MATERIALIZED (
+      SELECT n.id, n.content, n.independence, n.refinement,
+        (SELECT COUNT(*) FROM links
+         WHERE (from_id=n.id OR to_id=n.id) AND +status='confirmed' AND deleted=0) AS link_count
+      FROM nodes n
+      WHERE n.heat>0.01 AND n.is_crystal=0 AND n.is_meta=0 AND n.is_superseded=0 AND n.archived=0
+      ORDER BY link_count DESC, n.heat DESC, n.rowid
+      LIMIT 20
+    )
+    SELECT n.*,
+      (SELECT COUNT(DISTINCT CASE WHEN j.type='object' THEN json_extract(j.value,'$.type') END)
+       FROM links l, json_each(CASE WHEN json_valid(l.relation) THEN l.relation ELSE '[]' END) j
+       WHERE (l.from_id=n.id OR l.to_id=n.id) AND +l.status='confirmed' AND l.deleted=0) AS link_diversity,
+      (SELECT COUNT(*) FROM links WHERE to_id=n.id AND +status='confirmed' AND deleted=0) AS in_degree
+    FROM ranked n ORDER BY n.link_count DESC
   `).all() as Array<{
     id: string; content: string; independence: number; refinement: number;
     link_count: number; link_diversity: number; in_degree: number;
@@ -312,7 +322,7 @@ export async function runCrystalEmergence(
 
   // Path A: 满足条件的枢纽节点 → 从枢纽+邻居生成全新结晶节点
   // Path A 和 Path B 统一使用 generateCrystal，区别在于 Path A 输入中标记枢纽
-  const pathBPool: Array<{ id: string; content: string }> = [];
+  const pathBPool: BrainNode[] = [];
   const pathACrystalIds = new Set<string>();
   let pathACount = 0;
 
@@ -324,153 +334,75 @@ export async function runCrystalEmergence(
   // is_crystal=1 节点通过 summarizes 指向该枢纽 → 跳过,避免近似重复的
   // crystal 无限堆积(Path B 池同理,被跳过的枢纽也不进池)。
   const crystalDedupDays = getParam('crystal-emerge', 'crystal_dedup_days', 30);
-  const crystalDedupCutoffMs = Date.now() - crystalDedupDays * 24 * 60 * 60 * 1000;
-  const hasRecentCrystal = (nodeId: string): boolean => {
-    const row = db.prepare(`
-      SELECT n.created FROM nodes n
-      WHERE n.is_crystal = 1 AND n.is_superseded = 0
-        AND EXISTS (
-          SELECT 1 FROM links l, json_each(l.relation) j
-          WHERE l.from_id = n.id AND l.to_id = ?
-            AND json_extract(j.value, '$.type') = 'summarizes'
-            AND l.deleted = 0
-        )
-      ORDER BY n.created DESC
-      LIMIT 1
-    `).get(nodeId) as { created: string } | undefined;
-    if (!row) return false;
-    // created 格式兼容:JS ISO 带 Z / SQLite datetime('now') 无 Z,统一按 UTC 解析
-    const createdMs = new Date(
-      row.created.endsWith('Z') ? row.created : row.created.replace(' ', 'T') + 'Z',
-    ).getTime();
-    return Number.isFinite(createdMs) && createdMs >= crystalDedupCutoffMs;
-  };
+  const hasRecentCrystal = recentCrystalLookup(db, crystalDedupDays);
+
+  // GROUP BY 防止同一邻居的多条关系挤占名额。模型返回时复用相同查询核对有效关联。
+  const neighborQuery = db.prepare(`
+    SELECT n.* FROM links l
+    CROSS JOIN nodes n ON n.id = CASE WHEN l.from_id=@id THEN l.to_id ELSE l.from_id END
+    WHERE (l.from_id=@id OR l.to_id=@id) AND n.id != @id
+      AND +l.status = 'confirmed' AND l.deleted = 0 AND n.heat > 0.01 AND n.is_superseded = 0 AND n.archived = 0
+    GROUP BY n.id
+    ORDER BY MAX(l.strength) DESC LIMIT 5
+  `);
+  const neighborsFor = (id: string) => neighborQuery.all({ id }) as BrainNode[];
 
   // 置信度门槛:crystal-emerge.params.md 声明 min_confidence(低于此置信度
   // 不创建结晶节点),与 runDivergentScan 的 minConfidence 对齐;否则 LLM 输出
   // 0.1 置信度的结晶也会以 heat=1.0 落库。
   const minCrystalConfidence = getParam('crystal-emerge', 'min_confidence', 0.4);
 
-  for (const hub of hubCandidates) {
-    if (hasRecentCrystal(hub.id)) continue;
-
+  for (const { id } of hubCandidates) {
+    if (hasRecentCrystal(id)) continue;
+    const hub = getNode(db, id);
+    if (!hub || hub.archived || hub.is_superseded || hub.is_crystal || hub.is_meta) continue;
     const isSpecific = hub.independence >= 0.4 && hub.content.length >= 30 && hub.refinement >= 0.2;
+    const neighbors = isSpecific ? neighborsFor(id) : [];
+    if (!neighbors.length) {
+      pathBPool.push(hub);
+      continue;
+    }
 
-    if (isSpecific) {
-      // 收集枢纽 + 邻居内容
-      // GROUP BY n.id:同一对节点间可能有多条链接(tagged + analogous 等),
-      // 不聚合会让同一邻居重复占用 LIMIT 名额、重复进入 LLM 输入。
-      const neighborRows = db.prepare(`
-        SELECT n.id, n.content FROM nodes n
-        JOIN links l ON (l.to_id = n.id OR l.from_id = n.id)
-        WHERE (l.from_id = ? OR l.to_id = ?) AND n.id != ?
-          AND l.status = 'confirmed' AND l.deleted = 0 AND n.heat > 0.01 AND n.is_superseded = 0 AND n.archived = 0
-        GROUP BY n.id
-        ORDER BY MAX(l.strength) DESC LIMIT 5
-      `).all(hub.id, hub.id, hub.id) as Array<{ id: string; content: string }>;
-
-      // 用 ★枢纽★ 标记区分枢纽节点，让 LLM 知道哪个是核心
-      const contents = [
-        `★枢纽★ ${hub.content}`,
-        ...neighborRows.map(r => r.content),
-      ];
-
-      if (contents.length < 2) {
-        // 枢纽没有邻居，放入 Path B 池
-        pathBPool.push({ id: hub.id, content: hub.content });
-        continue;
+    const contents = [`★枢纽★ ${hub.content}`, ...neighbors.map(n => n.content)];
+    try {
+      const draft = await generateCrystal(contents, vocab.crystalSummaries);
+      if (!validCrystal(draft, minCrystalConfidence)) continue;
+      const crystalId = saveCrystal(db, [hub, ...neighbors], draft.confidence, () => {
+        if (hasRecentCrystal(id)) return null;
+        const current = new Set(neighborsFor(id).map(n => n.id));
+        if (!neighbors.every(n => current.has(n.id))) return null;
+        return createNode(db, {
+          ...crystalFields(draft),
+          source_tool: 'crystal-emergence',
+        });
+      });
+      if (crystalId) {
+        promotedIds.push(crystalId);
+        pathACrystalIds.add(crystalId);
+        pathACount++;
       }
-
-      try {
-        const crystal = await generateCrystal(contents, vocab.crystalSummaries);
-        if (crystal && (crystal.confidence ?? 0) >= minCrystalConfidence) {
-          const crystalTitle = crystal.title || crystal.content.slice(0, 50);
-          const crystalNode = createNode(db, {
-            type: 'fact',
-            content: crystal.content,
-            title: crystalTitle,
-            heat: 1.0,
-            refinement: 0.8,
-            independence: 0.8,
-            specificity: 0.2,
-            subjectivity: 0.5,
-            actuality: 0.8,
-            is_crystal: 1,
-            tags: crystal.tags ?? [],
-            source_tool: 'crystal-emergence',
-          });
-          const crystalId = crystalNode.id;
-
-          // 链接到枢纽及其邻居
-          const sourceNodes = [{ id: hub.id }, ...neighborRows];
-          for (const node of sourceNodes) {
-            createLink(db, {
-              from_id: crystalId,
-              to_id: node.id,
-              relation: [{ type: 'summarizes', confidence: crystal.confidence }],
-              strength: crystal.confidence,
-              auto: true,
-            });
-          }
-          updateConnectivity(db, crystalId);
-          for (const node of sourceNodes) {
-            updateConnectivity(db, node.id);
-          }
-
-          syncCrystalToMarkdown(crystalId, crystal.content, crystal.tags ?? [], false);
-          promotedIds.push(crystalId);
-          pathACrystalIds.add(crystalId);
-          pathACount++;
-        }
-      } catch { /* crystal generation is optional */ }
-    } else {
-      pathBPool.push({ id: hub.id, content: hub.content });
+    } catch (err) {
+      log.warn(`枢纽结晶生成失败 id=${id}: ${(err as Error).message}`);
     }
   }
 
   // --- Path B: 密集团簇 → 综合 crystal ---
-  if (pathBPool.length >= 3) {
-    const contents = pathBPool.slice(0, 10).map(n => n.content);
-    const crystal = await generateCrystal(contents, vocab.crystalSummaries);
-    if (crystal && (crystal.confidence ?? 0) >= minCrystalConfidence) {
-      // 统一走 createNode,与 Path A / runDivergentScan 保持一致。
-      const crystalTitle = crystal.title || crystal.content.slice(0, 50);
-      const crystalNode = createNode(db, {
-        type: 'fact',
-        content: crystal.content,
-        title: crystalTitle,
-        heat: 1.0,
-        refinement: 0.8,
-        independence: 0.8,
-        specificity: 0.2,
-        subjectivity: 0.5,
-        actuality: 0.8,
-        is_crystal: 1,
-        tags: crystal.tags ?? [],
-        source_tool: 'crystal-emerge',
-      });
-      const crystalId = crystalNode.id;
-
-      for (const node of pathBPool.slice(0, 10)) {
-        createLink(db, {
-          from_id: crystalId,
-          to_id: node.id,
-          relation: [{ type: 'summarizes', confidence: crystal.confidence }],
-          strength: crystal.confidence,
-          auto: true,
+  const cluster = pathBPool.filter(n => !hasRecentCrystal(n.id) && isCurrentModelInput(db, n)).slice(0, 10);
+  if (cluster.length >= 3) {
+    const draft = await generateCrystal(cluster.map(n => n.content), vocab.crystalSummaries);
+    if (validCrystal(draft, minCrystalConfidence)) {
+      const crystalId = saveCrystal(db, cluster, draft.confidence, () => {
+        if (cluster.some(n => hasRecentCrystal(n.id))) return null;
+        return createNode(db, {
+          ...crystalFields(draft),
+          source_tool: 'crystal-emerge',
         });
-      }
-      updateConnectivity(db, crystalId);
-      for (const node of pathBPool.slice(0, 10)) {
-        updateConnectivity(db, node.id);
-      }
-
-      syncCrystalToMarkdown(crystalId, crystal.content, crystal.tags ?? [], false);
-      promotedIds.push(crystalId);
+      });
+      if (crystalId) promotedIds.push(crystalId);
     }
   }
 
-  log.info(`crystal 涌现: Path A(枢纽结晶)=${pathACount} Path B(聚类合成)=${pathBPool.length >= 3 ? 1 : 0}`);
+  log.info(`crystal 涌现: Path A(枢纽结晶)=${pathACount} Path B(聚类合成)=${promotedIds.length - pathACount}`);
 
   for (const crystalId of promotedIds) {
     const node = getNode(db, crystalId);
@@ -515,79 +447,64 @@ async function checkCrystalEvidence(db: Database.Database): Promise<string[]> {
   // 找所有 crystal 节点
   // F9: 需要 version 字段以便写入 node_versions 时记 OLD version,与 db/nodes.ts 对齐
   const crystals = db.prepare(`
-    SELECT id, content, version, last_reconsolidated, created
-    FROM nodes WHERE is_crystal = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0
+    SELECT * FROM nodes INDEXED BY idx_nodes_is_crystal WHERE is_crystal = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0
     ORDER BY heat DESC LIMIT 10
-  `).all() as Array<{ id: string; content: string; version: number; last_reconsolidated: string | null; created: string }>;
+  `).all() as BrainNode[];
+
+  // 只认结晶指向证据的 confirmed summarizes 边。重复边不应重复计入门槛。
+  const sourceQuery = db.prepare(`
+    SELECT n.* FROM links l
+    CROSS JOIN nodes n ON n.id = l.to_id
+    WHERE l.from_id = @id AND n.id != @id AND +l.status = 'confirmed' AND l.deleted = 0
+      AND EXISTS (
+        SELECT 1 FROM json_each(CASE WHEN json_valid(l.relation) THEN l.relation ELSE '[]' END) j
+        WHERE CASE WHEN j.type='object' THEN json_extract(j.value, '$.type') END = 'summarizes'
+      )
+      AND n.heat > 0.01 AND n.is_superseded = 0 AND n.archived = 0
+    GROUP BY n.id ORDER BY MAX(l.strength) DESC LIMIT 10
+  `);
+  const supportersFor = (id: string) => sourceQuery.all({ id }) as BrainNode[];
+
+  // updateNode 的人工正文编辑写入版本历史，不改 last_reconsolidated。
+  // updated 会被加热、连接度变化触碰，不能用作内容变更依据。
+  const lastChange = db.prepare(`
+    SELECT MAX(COALESCE(julianday(?), 0), COALESCE(MAX(julianday(changed_at)), 0))
+    FROM node_versions WHERE node_id = ?
+  `).pluck();
+  const changedAt = (n: BrainNode, fallback: string | null = null) =>
+    lastChange.get(n.last_reconsolidated || fallback, n.id) as number;
 
   for (const crystal of crystals) {
-    // 找支撑节点（通过 summarizes 链接连接的节点）
-    // 约束:只认 crystal → 源节点方向的 summarizes 链接(crystal 创建路径的
-    // 唯一证据签名)。不过滤 relation 会把 tagged / analogous 等任意邻居算作
-    // "证据",刷新阈值(≥30% 被修改)基于错误总体误触发/漏触发;GROUP BY 防
-    // 同对多链接重复计入并重复进 LLM 输入。
-    const supporters = db.prepare(`
-      SELECT n.id, n.content, n.version, n.last_reconsolidated
-      FROM nodes n
-      JOIN links l ON l.to_id = n.id
-      WHERE l.from_id = ? AND n.id != ?
-        AND l.status = 'confirmed'
-        AND EXISTS (
-          SELECT 1 FROM json_each(l.relation) j
-          WHERE json_extract(j.value, '$.type') = 'summarizes'
-        )
-        AND l.deleted = 0
-        AND n.heat > 0.01 AND n.is_superseded = 0 AND n.archived = 0
-      GROUP BY n.id
-      ORDER BY MAX(l.strength) DESC LIMIT 10
-    `).all(crystal.id, crystal.id) as Array<{
-      id: string; content: string; version: number; last_reconsolidated: string | null;
-    }>;
-
-    if (supporters.length === 0) continue;
-
-    // 检查支撑节点是否在 crystal 创建/更新后被修改
-    // 坑:SQLite 的 datetime('now') 返回 "YYYY-MM-DD HH:MM:SS"(无 Z,空格分隔),
-    // 而 JS 的 new Date(...).toISOString() 返回 "YYYY-MM-DDTHH:MM:SS.sssZ"。
-    // 这两种字符串丢给 new Date() 解析,前者会被当作本地时区,后者是 UTC —
-    // 跨时区直接错几小时。统一按 UTC 规范化再比较。
-    const normalizeTs = (s: string): number =>
-      new Date(s.endsWith('Z') ? s : s.replace(' ', 'T') + 'Z').getTime();
-    const crystalTime = crystal.last_reconsolidated || crystal.created;
-    const crystalTs = normalizeTs(crystalTime);
-    const modifiedSupporters = supporters.filter(s => {
-      if (!s.last_reconsolidated) return false;
-      return normalizeTs(s.last_reconsolidated) > crystalTs;
-    });
+    const supporters = supportersFor(crystal.id);
+    if (!supporters.length) continue;
+    const crystalTs = changedAt(crystal, crystal.created);
+    const modifiedSupporters = supporters.filter(n => changedAt(n) > crystalTs);
 
     // 如果超过 30% 的支撑节点被修改，刷新 crystal
     if (modifiedSupporters.length >= Math.max(1, supporters.length * 0.3)) {
       try {
         const supporterContents = supporters.map(s => s.content);
         const enriched = await enrichCrystalContent(crystal.content, supporterContents);
-        if (enriched && enriched !== crystal.content) {
-          // 时区坑见上：last_reconsolidated 被 freshness.ts / daysAgo 经 new Date()
-          // 解析，datetime('now') 无 Z 会被当本地时区 → 统一走 JS ISO。
-          const ts = now();
-
-          // F9: node_versions.(version, content) 必须记 OLD 状态,与 db/nodes.ts:149 对齐。
-          // 旧写法先 UPDATE 再 SELECT,等于把 NEW version + NEW content 写进 history,
-          // 跟 db/nodes.ts 的 "version=旧、content=旧" 语义相反,UI 回滚会拿错版本。
-          db.prepare(`
-            INSERT INTO node_versions (node_id, version, content, change_reason, changed_at)
-            VALUES (?, ?, ?, 'crystal evidence refresh', ?)
-          `).run(crystal.id, crystal.version, crystal.content, ts);
-
-          db.prepare(`
-            UPDATE nodes SET content = ?, version = version + 1, last_reconsolidated = ?, updated = ?
-            WHERE id = ?
-          `).run(enriched, ts, ts, crystal.id);
-
-          refreshMaturityScore(db, crystal.id);
-          refreshed.push(crystal.id);
-          log.debug(`crystal 证据刷新 id=${crystal.id}`);
+        if (enriched?.trim() && enriched !== crystal.content) {
+          // 等待模型时用户可以改写或归档结晶。版本历史和内容只在同一输入上原子写入。
+          const applied = db.transaction(() => {
+            if (!isCurrentModelInput(db, crystal) || !getNode(db, crystal.id)?.is_crystal) return false;
+            const current = new Set(supportersFor(crystal.id).map(n => n.id));
+            if (current.size !== supporters.length ||
+                !supporters.every(n => current.has(n.id) && isCurrentModelInput(db, n))) return false;
+            updateNode(db, crystal.id, { content: enriched, last_reconsolidated: now() },
+              'crystal evidence refresh', { skipEditSeqBump: true });
+            refreshMaturityScore(db, crystal.id);
+            return true;
+          }).immediate();
+          if (applied) {
+            refreshed.push(crystal.id);
+            log.debug(`crystal 证据刷新 id=${crystal.id}`);
+          }
         }
-      } catch { /* enrichment failure is non-fatal */ }
+      } catch (err) {
+        log.warn(`结晶证据刷新失败 id=${crystal.id}: ${(err as Error).message}`);
+      }
     }
   }
 
@@ -650,7 +567,7 @@ function syncCrystalToMarkdown(id: string, content: string, tags: string[], prom
  */
 export function runKeystoneIdentification(db: Database.Database): number {
   // 获取活跃节点总数
-  const total = (db.prepare('SELECT COUNT(*) as cnt FROM nodes WHERE heat > 0.01 AND is_superseded = 0 AND archived = 0').get() as { cnt: number }).cnt;
+  const total = (db.prepare('SELECT COUNT(*) as cnt FROM nodes WHERE heat > 0.01 AND is_meta = 0 AND is_superseded = 0 AND archived = 0').get() as { cnt: number }).cnt;
   if (total < 20) return 0; // 太少没意义
 
   // Top 5% 节点标记为 keystone

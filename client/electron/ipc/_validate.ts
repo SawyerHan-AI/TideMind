@@ -43,7 +43,7 @@ export function validateProviderType(t: unknown): AllowedProviderType {
 }
 
 /**
- * 验证 `connections:test` 的可选 formOverride 参数。
+ * 验证连接创建、更新及测试时的凭据表单。
  *
  * 背景:测试连接时表单可能还有未点"保存"的值(典型场景:用户新建 connection、
  * 填了 base_url 但还没保存就点测试)。原 handler 只读 DB 已存 credentials,
@@ -72,7 +72,7 @@ export function validateFormCredentials(raw: unknown): Record<string, string> {
     }
     out[k] = v
   }
-  // keep in sync with MAX_CREDENTIALS_BYTES in connections.ts
+  // 创建、更新、试连使用相同的 JSON UTF-8 字节上限。
   const size = Buffer.byteLength(JSON.stringify(out), 'utf8')
   if (size > 8192) {
     throw new Error(`formCredentials too large: ${size} bytes (max 8192)`)

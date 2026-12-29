@@ -1,18 +1,20 @@
 import type Database from 'better-sqlite3';
 import type { BrainLink } from '../types.js';
 import { getParam } from '../strategy/loader.js';
-import { getLinksForNode } from '../db/links.js';
+import { parseRelations } from '../db/links.js';
 import { now } from '../utils/time.js';
-import { computeConnectivity as computeConnectivityPure, computeMaturityScore as computeMaturityScorePure, type ConnLink } from '../metabolism/decay-fns.js';
+import {
+  computeConnectivity as computeConnectivityPure,
+  computeMaturityScore as computeMaturityScorePure,
+  isTaggedRelation,
+  type ConnLink,
+} from '../metabolism/decay-fns.js';
 
 /**
  * 判断链接的主要关系类型是否为 tagged
  */
 export function isTaggedLink(link: BrainLink): boolean {
-  if (!Array.isArray(link.relation) || link.relation.length === 0) return false;
-  // 取 confidence 最高的关系类型
-  const primary = link.relation.reduce((best, r) => r.confidence > best.confidence ? r : best, link.relation[0]);
-  return primary.type === 'tagged';
+  return isTaggedRelation(link.relation);
 }
 
 /**
@@ -41,15 +43,16 @@ export function computeMaturityScore(
  * 最终: base × (1 + diversity_bonus)，上限 1.0
  */
 export function updateConnectivity(db: Database.Database, nodeId: string): number {
-  const allLinks = getLinksForNode(db, nodeId).filter(l => l.status === 'confirmed');
-  // M8:connectivity 计算委托给 @core decay-fns(排除 tagged + strength × diversity,
-  // 两端单一来源)。空集合也照常写库(2026-05-09 bug:空集合不写回 DB 会留陈旧
-  // connectivity,maturity 跟着错);computeConnectivity([]) 返回 0、下面正常写。
-  const connLinks: ConnLink[] = allLinks.map(l => ({
-    strength: l.strength,
-    relationTypes: Array.isArray(l.relation) ? l.relation.map(r => r.type) : [],
-    isTagged: isTaggedLink(l),
-  }));
+  // 高频标签可有数千条边。只读取已确认边的两个计算字段，+status 保留端点索引。
+  const rows = db.prepare(`
+    SELECT strength, relation FROM links
+    WHERE (from_id = ? OR to_id = ?) AND +status = 'confirmed' AND deleted = 0
+  `).raw().all(nodeId, nodeId) as Array<[number, string]>;
+  const connLinks: ConnLink[] = rows.map(([strength, raw]) => {
+    const relation = parseRelations(raw);
+    return { strength, relationTypes: relation.map(r => r.type), isTagged: isTaggedRelation(relation) };
+  });
+  // 最后一条语义边消失时，空集合也要写回 0，避免遗留旧成熟度。
   const connectivity = computeConnectivityPure(connLinks);
 
   // 原子更新 connectivity 和 maturity_score，避免崩溃时两者不一致

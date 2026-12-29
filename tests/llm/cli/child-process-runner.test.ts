@@ -1,7 +1,11 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { chmodSync, copyFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { vi } from 'vitest';
 import {
   CliChildProcessRunner,
   CliProcessRegistry,
@@ -19,7 +23,58 @@ function executable(name = 'fake-cli'): { executable: string; cwd: string } {
   return { executable: path, cwd };
 }
 
+function mockRunner() {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    kill: vi.fn(() => { queueMicrotask(() => child.emit('close', null, 'SIGTERM')); }),
+  });
+  const registry = new CliProcessRegistry();
+  const runner = new CliChildProcessRunner(registry, () => child as unknown as ChildProcessWithoutNullStreams);
+  const spec = {
+    executable: 'fixture', args: [], cwd: '.', env: {}, stdin: 'fixture prompt',
+    timeoutMs: 10_000, purpose: 'background' as const, onPromptCommitted: vi.fn(),
+  };
+  return { child, registry, runner, spec };
+}
+
 describe('CLI child process runner', () => {
+  it('does not mark a prompt committed or write to a child that exited during preflight', async () => {
+    const { child, registry, runner, spec } = mockRunner();
+    const pending = runner.run({
+      ...spec,
+      onBeforePromptCommit: async () => {
+        child.emit('exit', 0, null);
+        child.emit('close', 0, null);
+      },
+    });
+    await expect(pending).rejects.toMatchObject({ kind: 'process_crash', options: { promptCommitted: false } });
+    expect(spec.onPromptCommitted).not.toHaveBeenCalled();
+    expect(child.stdin.writableEnded).toBe(false);
+    expect(registry.activeCount).toBe(0);
+  });
+
+  it('classifies a failed commit hook before the first stdin write as definite', async () => {
+    const { child, runner, spec } = mockRunner();
+    spec.onPromptCommitted.mockImplementation(() => { throw new Error('ledger unavailable'); });
+    await expect(runner.run(spec)).rejects.toMatchObject({
+      kind: 'process_crash', options: { promptCommitted: false },
+    });
+    expect(child.stdin.writableEnded).toBe(false);
+  });
+
+  it('handles a broken stdin pipe after submission as ambiguous', async () => {
+    const { child, registry, runner, spec } = mockRunner();
+    const pending = runner.run(spec);
+    await new Promise<void>(resolve => child.stdin.once('finish', resolve));
+    try {
+      expect(() => child.stdin.emit('error', new Error('EPIPE'))).not.toThrow();
+    } finally {
+      if (!child.kill.mock.calls.length) child.emit('close', 1, null);
+    }
+    await expect(pending).rejects.toMatchObject({ kind: 'ambiguous_outcome', options: { promptCommitted: true } });
+    expect(registry.activeCount).toBe(0);
+  });
+
   it('uses stdin and handles split-safe UTF-8 output', async () => {
     const { executable: path, cwd } = executable('claude');
     const registry = new CliProcessRegistry();

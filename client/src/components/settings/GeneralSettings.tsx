@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { Sun, Moon, Monitor, ChevronDown } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useTheme, type Theme } from '../../contexts/ThemeContext'
 import { useTimezone, resolveSystemTimezone } from '../../contexts/TimezoneContext'
 import { SUPPORTED_LANGUAGES, changeAppLanguage } from '../../lib/i18n'
+import { useIPC } from '../../hooks/useIPC'
 import { Section } from './shared'
 
 type UpdateChannel = 'stable' | 'beta'
@@ -27,24 +28,22 @@ export function GeneralSettings() {
   const { theme, setTheme } = useTheme()
   const { timezone, setTimezone } = useTimezone()
   const { t, i18n } = useTranslation()
-  const [updateChannel, setUpdateChannelState] = useState<UpdateChannel>('stable')
-
-  useEffect(() => {
-    let cancelled = false
-    window.api.updater.getChannel().then((ch) => {
-      if (!cancelled) setUpdateChannelState(ch)
-    }).catch(() => {})
-    return () => { cancelled = true }
-  }, [])
+  const fetchChannel = useCallback(() => window.api.updater.getChannel(), [])
+  const { data: initialChannel, error: channelError, refetch } = useIPC(fetchChannel)
+  const [savedChannel, setSavedChannel] = useState<UpdateChannel | null>(null)
+  const channel = savedChannel ?? initialChannel
+  const [changingChannel, setChangingChannel] = useState(false)
+  const [channelSaveError, setChannelSaveError] = useState(false)
+  const [onboarding, setOnboarding] = useState<'idle' | 'saving' | 'error'>('idle')
 
   const handleChannelChange = async (next: UpdateChannel) => {
-    if (next === updateChannel) return
+    if (!channel || changingChannel || next === channel) return
     // 修复(2026-05-20 产品决策 #2 C 方案):Beta → Stable 切换时确认提示。
     // 用户从 0.2.X-beta.N 切回 stable 时,服务端会立刻下发同 core 的 stable 版本
     // 作为"升级",客户端会自动下载安装。SemVer 上正式版 > beta,但用户语义里
     // "切回 stable" 不代表"立刻给我装东西",所以需要 confirm。Stable → Beta 不需要
     // 确认(切到 Beta 本身就是"想试新东西"的明确意图)。
-    if (updateChannel === 'beta' && next === 'stable') {
+    if (channel === 'beta' && next === 'stable') {
       const ok = window.confirm(
         t(
           'settings:general.channelSwitchConfirm',
@@ -53,12 +52,27 @@ export function GeneralSettings() {
       )
       if (!ok) return
     }
-    setUpdateChannelState(next)
+    setChangingChannel(true)
+    setChannelSaveError(false)
     try {
       await window.api.updater.setChannel(next)
+      setSavedChannel(next)
     } catch {
-      // 回滚 UI 状态,失败时尽量让用户感知不到无声成功
-      setUpdateChannelState(updateChannel)
+      setChannelSaveError(true)
+    } finally {
+      setChangingChannel(false)
+    }
+  }
+
+  const rerunOnboarding = async () => {
+    setOnboarding('saving')
+    try {
+      const result = await window.api.config.update({ onboarding_completed: false })
+      if (!result.success) throw new Error('Onboarding reset failed')
+      window.location.hash = '#/onboarding'
+      window.location.reload()
+    } catch {
+      setOnboarding('error')
     }
   }
 
@@ -172,10 +186,11 @@ export function GeneralSettings() {
           <p className="text-xs text-gray-500">{t('settings:general.updateChannelDesc')}</p>
           <div className="grid grid-cols-2 gap-2">
             {(['stable', 'beta'] as const).map((ch) => {
-              const active = updateChannel === ch
+              const active = channel === ch
               return (
                 <button
                   key={ch}
+                  disabled={!channel || changingChannel || !!channelError}
                   onClick={() => void handleChannelChange(ch)}
                   className={`px-3 py-3 rounded-xl text-center text-xs font-medium transition-all duration-200 border ${
                     active
@@ -193,22 +208,26 @@ export function GeneralSettings() {
               )
             })}
           </div>
+          {(channelError || channelSaveError) && (
+            <p role="alert" className="flex gap-2 text-xs text-red-400">
+              {t('common:updater.actionFailed')}
+              {channelError && <button className="underline" onClick={refetch}>{t('common:errors.retry')}</button>}
+            </p>
+          )}
         </div>
       </Section>
       <Section title={t('settings:general.onboarding')}>
         <div className="space-y-3">
           <p className="text-xs text-gray-500">{t('settings:general.onboardingDesc')}</p>
           <button
-            onClick={async () => {
-              await window.api.config.update({ onboarding_completed: false })
-              window.location.hash = '#/onboarding'
-              window.location.reload()
-            }}
+            onClick={rerunOnboarding}
+            disabled={onboarding === 'saving'}
             className="px-4 py-2 text-xs font-medium text-gray-300 rounded-xl border border-white/10 hover:border-white/20 hover:text-white transition-all"
             style={{ background: 'var(--theme-glass-bg)' }}
           >
             {t('settings:general.rerunOnboarding')}
           </button>
+          {onboarding === 'error' && <p role="alert" className="text-xs text-red-400">{t('settings:external.saveFailed')}</p>}
         </div>
       </Section>
     </div>

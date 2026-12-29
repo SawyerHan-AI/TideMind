@@ -26,6 +26,7 @@ export interface NodeData {
   created: string
   last_reconsolidated: string | null
   version: number
+  edit_seq?: number
   archived: number
   // 结构角色
   is_keystone: number
@@ -165,6 +166,7 @@ export interface TokenUsageFilteredData {
     input_tokens: number
     output_tokens: number
     thinking_tokens: number
+    unpriced_call_count?: number
     estimated_cost: number
   }>
   recentLogs: Array<{

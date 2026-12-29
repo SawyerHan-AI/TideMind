@@ -64,7 +64,7 @@ vi.mock('../../src/stream/writer.js', () => ({
 // 用 vi.hoisted 以便 mock factory 能访问 spy 函数。
 const { mockSearchVectors, mockReconsolidateNode } = vi.hoisted(() => ({
   mockSearchVectors: vi.fn(),
-  mockReconsolidateNode: vi.fn().mockResolvedValue(undefined),
+  mockReconsolidateNode: vi.fn(),
 }));
 
 vi.mock('../../src/db/vectors.js', () => ({
@@ -88,8 +88,10 @@ vi.mock('../../src/graph/maturity.js', () => ({
 }));
 
 // reconsolidateNode 保留真实模块结构，但 spy 调用
-vi.mock('../../src/graph/dedup.js', () => ({
-  reconsolidateNode: mockReconsolidateNode,
+vi.mock('../../src/graph/dedup.js', async importOriginal => ({
+  reconsolidateNode: mockReconsolidateNode.mockImplementation(
+    (await importOriginal<typeof import('../../src/graph/dedup.js')>()).reconsolidateNode,
+  ),
 }));
 
 // ---- Imports（mock 之后）----
@@ -207,13 +209,11 @@ describe('skipDedupMerge: 外部笔记来源必须跳过向量归并', () => {
 
 describe('skipDedupMerge: 无身份源场景保持默认归并行为', () => {
   it('brain_digest 入口（无 skipDedupMerge）在 sim>=0.92 时仍触发 merge', async () => {
-    const existing = seedNode(db, {
-      content: '用户以前记过的一条笔记',
-    });
+    const existing = seedNode(db, { content: '用户以前记过的一条完全相同的笔记' });
     mockSearchVectors.mockReturnValue(makeNeighbor(existing.id, 0.95));
 
     const result = await digest(repo, {
-      content: '用户在 Claude 对话里提到的、其实和已有笔记高度重复的一条内容',
+      content: existing.content,
       source: { tool: 'claude-code' },
       async: false,
       // 不传 skipDedupMerge → 默认 false → 走 merge
@@ -227,25 +227,28 @@ describe('skipDedupMerge: 无身份源场景保持默认归并行为', () => {
     // 参数序列：(db, mergeTarget, content, reason, opts)
     expect(firstCall[1]).toBe(existing.id);
 
-    // merge 之后源节点被 archiveNode 冷却到 heat=0.02（这是现有实现，archived
-    // 字段不变，只通过低热度让节点自然失活）。existing 保持活跃。
+    // 无模型时，确认原文相同仍可安全归档。
     const newNodeId = result.created_nodes?.[0]?.id;
     expect(newNodeId).toBeTruthy();
     const dbState = getNode(db, newNodeId!);
     expect(dbState?.heat).toBeCloseTo(0.02, 5);
+    expect(dbState?.archived).toBe(1);
+    expect(getNode(db, existing.id)?.archived).toBe(0);
   });
 
   it('显式传 skipDedupMerge=false 与不传保持一致（归并生效）', async () => {
     const existing = seedNode(db, { content: '某个已有节点' });
     mockSearchVectors.mockReturnValue(makeNeighbor(existing.id, 0.95));
 
-    await digest(repo, {
+    const result = await digest(repo, {
       content: '一段与 existing 高度相似的新内容（长度足够通过质量门控检查）',
       source: { tool: 'claude-code' },
       async: false,
       skipDedupMerge: false,
     });
 
+    // 高相似但有差异且模型未配置，仍尝试归并，保留未合入的原文。
+    expect(getNode(db, result.created_nodes![0].id)?.archived).toBe(0);
     expect(mockReconsolidateNode).toHaveBeenCalledTimes(1);
   });
 });

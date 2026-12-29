@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
 import { fstatSync, readFileSync } from 'node:fs';
-import { loadConfig, ensureDataDirs } from './config.js';
-import { getDb, closeDb } from './db/connection.js';
+import { closeDb } from './db/connection.js';
 import { recordHookActivityEvidence } from './db/agent-host-activity.js';
 import { SqliteRepository } from './db/sqlite-repository.js';
 import {
@@ -16,7 +15,7 @@ import { getTideMindVersion } from './utils/app-version.js';
 import { createLogger } from './utils/logger.js';
 import { migrateDataDirIfNeeded } from './utils/migrate-data-dir.js';
 import { matchesExpectedInstructionSha256 } from './agent-integration-recognition.js';
-import { hookBridgeRejection } from './hook-bridge-guard.js';
+import { getHookDb, hookBridgeRejection } from './hook-bridge-guard.js';
 import { writeSerializedHookOutput, writeSerializedHookOutputBeforeEvidence } from './hook-output.js';
 
 const STDIN_TIMEOUT_MS = 2_000;
@@ -137,15 +136,13 @@ async function buildSessionStartContext(agentId: string, skillPath: string, expe
     process.stderr.write(`[eb:hook-windsurf-lifecycle] skill unavailable — ${message(error)}\n`);
     skillContent = '（Skill 文件读取失败，请通过记忆工具 brain_prepare/recall/digest 与 Tide Mind 交互）';
   }
-  loadConfig();
-  ensureDataDirs();
-  const result = await prepare(new SqliteRepository(getDb()), {
+  const result = await prepare(new SqliteRepository(getHookDb()), {
     // Keep the stable internal tool identity so existing activity/source
     // attribution survives the upstream Windsurf -> Devin rename.
     tool: 'windsurf',
     agent_id: agentId,
     detail_level: 'standard',
-  });
+  }, { scheduleMaintenance: false });
   return {
     context: assembleSessionContext({
       skillContent,
@@ -158,9 +155,7 @@ async function buildSessionStartContext(agentId: string, skillPath: string, expe
 
 function recordActivity(args: WindsurfHookArgs): void {
   try {
-    loadConfig();
-    ensureDataDirs();
-    const result = recordHookActivityEvidence(getDb(), {
+    const result = recordHookActivityEvidence(getHookDb(), {
       agentId: args.agentId,
       tool: 'windsurf',
       signalName: args.event === 'SessionStart' ? 'session_start' : 'session_end',
@@ -172,8 +167,6 @@ function recordActivity(args: WindsurfHookArgs): void {
     }
   } catch (error) {
     process.stderr.write(`[eb:hook-windsurf-lifecycle] activity evidence unavailable — ${message(error)}\n`);
-  } finally {
-    try { closeDb(); } catch { /* best effort */ }
   }
 }
 
@@ -194,7 +187,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (hookBridgeRejection({ scope: 'hook-windsurf-lifecycle', agentId: args.agentId, activityGenerationToken: args.activityGenerationToken })) {
+  if (hookBridgeRejection({ scope: 'hook-windsurf-lifecycle', agentId: args.agentId, activityGenerationToken: args.activityGenerationToken, keepDatabaseOpen: true })) {
     await writeSerializedHookOutput(formatWindsurfLifecycleHookOutput(args.event))
     return
   }
@@ -209,8 +202,6 @@ async function main(): Promise<void> {
       'Tide Mind 用户上下文加载失败，请手动调用 brain_prepare。',
     ));
     return;
-  } finally {
-    try { closeDb(); } catch { /* best effort */ }
   }
   await writeSerializedHookOutputBeforeEvidence(
     formatWindsurfLifecycleHookOutput(args.event, prepared.context),
@@ -229,6 +220,8 @@ main().catch(async (error: unknown) => {
   } catch {
     process.exitCode = 1;
   }
+}).finally(() => {
+  try { closeDb(); } catch { /* best effort */ }
 });
 
 function message(error: unknown): string {

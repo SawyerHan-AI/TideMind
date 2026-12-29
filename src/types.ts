@@ -49,6 +49,8 @@ export interface BrainNode {
   created: string;
   last_reconsolidated: string | null;
   version: number;
+  /** SQLite 用户编辑序号。旧的投影不一定携带该列。 */
+  edit_seq?: number;
   archived: number;
   // 结构角色
   is_keystone: number;

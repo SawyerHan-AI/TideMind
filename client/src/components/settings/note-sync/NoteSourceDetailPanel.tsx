@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Archive,
@@ -9,61 +9,58 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react'
+import { checkWrite, useSettingsAutosave } from '../useSettingsAutosave'
 import { NumberField } from '../shared'
 import type { NoteSource, NoteSourceTestResult } from './types'
 
-export function NoteSourceDetailPanel({
-  source,
-  onRefetch,
-}: {
+interface DetailProps {
   source: NoteSource
   onRefetch: () => void
-}) {
+}
+
+export function NoteSourceDetailPanel(props: DetailProps) {
+  return <SourceDetails key={props.source.id} {...props} />
+}
+
+function SourceDetails({ source, onRefetch }: DetailProps) {
   const { t } = useTranslation('settings')
   const [editing, setEditing] = useState(false)
   const [newName, setNewName] = useState(source.name)
-  const [pollInterval, setPollInterval] = useState(source.poll_interval)
+  const [pollInterval, setPollInterval] = useState<number | null>(null)
   const [testing, setTesting] = useState(false)
-  const [testResult, setTestResult] = useState<NoteSourceTestResult | null>(null)
+  const [testResult, setTestResult] = useState<(NoteSourceTestResult & { path: string }) | null>(null)
   const [importing, setImporting] = useState(false)
-  const intervalInitialized = useRef(false)
+  const [actionError, setActionError] = useState(false)
+  const { schedule, status, retry } = useSettingsAutosave(async (pollInterval: number) => {
+    checkWrite(await window.api.noteSources.update(source.id, { pollInterval }))
+    onRefetch()
+  }, 500)
 
-  // 切换 source 时,所有派生自 source.* 的 state 都要重置;否则 source A 的旧值
-  // 会被 effect 当作"用户改动"写到 source B 上 (例:展开 A 看到 poll=120,折叠后
-  // 展开 B 看到的仍是 120,debounced effect 把 B 的 poll_interval 覆盖为 120)。
-  //
-  // skip-first-save 守卫只在"真的切到另一个 source"(source.id 变化)时重置;否则
-  // 重命名 / 后台 refetch 改了 source.name 也会把守卫重新拉成 false,导致下一次
-  // poll_interval 改动被首次保存守卫吞掉(改动不落库)。
-  useEffect(() => {
-    intervalInitialized.current = false
-  }, [source.id])
-
-  // 派生 state 在 id / 后台 refetch 时重新同步(不重置守卫)。
-  useEffect(() => {
-    setPollInterval(source.poll_interval)
-    setNewName(source.name)
-    setEditing(false)
-    setTestResult(null)
-  }, [source.id, source.poll_interval, source.name])
-
-  useEffect(() => {
-    if (!intervalInitialized.current) {
-      intervalInitialized.current = true
-      return
+  const apply = async (action: () => Promise<unknown>) => {
+    setActionError(false)
+    try {
+      checkWrite(await action())
+      onRefetch()
+      return true
+    } catch {
+      setActionError(true)
+      return false
     }
-    const timer = setTimeout(async () => {
-      await window.api.noteSources.update(source.id, { pollInterval })
-    }, 500)
-    return () => clearTimeout(timer)
-  }, [pollInterval, source.id])
+  }
 
   const handleRename = async () => {
-    if (newName.trim() && newName !== source.name) {
-      await window.api.noteSources.update(source.id, { name: newName.trim() })
-      onRefetch()
-    }
+    const name = newName.trim()
+    if (name && name !== source.name && !await apply(() => window.api.noteSources.update(source.id, { name }))) return
     setEditing(false)
+  }
+
+  const handleChangePath = async () => {
+    try {
+      const path = await window.api.config.selectFolder()
+      if (path) await apply(() => window.api.noteSources.update(source.id, { path }))
+    } catch {
+      setActionError(true)
+    }
   }
 
   const handleTest = async () => {
@@ -71,26 +68,17 @@ export function NoteSourceDetailPanel({
     setTestResult(null)
     try {
       const result = await window.api.noteSources.test(source.tool_type, source.path)
-      setTestResult(result)
+      setTestResult({ ...result, path: source.path })
     } catch {
-      setTestResult({ accessible: false, fileCount: 0 })
+      setTestResult({ accessible: false, fileCount: 0, path: source.path })
     }
     setTesting(false)
   }
 
   const handleRescan = async () => {
     setImporting(true)
-    try {
-      await window.api.noteSources.triggerImport(source.id)
-    } catch (err) {
-      console.error('重新扫描失败:', err)
-    }
+    await apply(() => window.api.noteSources.triggerImport(source.id))
     setImporting(false)
-  }
-
-  const handleArchive = async () => {
-    await window.api.noteSources.archive(source.id)
-    onRefetch()
   }
 
   return (
@@ -130,13 +118,7 @@ export function NoteSourceDetailPanel({
           </div>
           {source.tool_type !== 'apple-notes' && source.tool_type !== 'notion' && (
             <button
-              onClick={async () => {
-                const folder = await window.api.config.selectFolder()
-                if (folder) {
-                  await window.api.noteSources.update(source.id, { path: folder })
-                  onRefetch()
-                }
-              }}
+              onClick={handleChangePath}
               className="flex items-center gap-1.5 px-3 py-2 text-xs bg-white/[0.06] hover:bg-white/[0.10] border border-white/[0.08] rounded-lg text-gray-300 transition-colors whitespace-nowrap"
             >
               <FolderOpen size={12} />
@@ -150,11 +132,19 @@ export function NoteSourceDetailPanel({
       <NumberField
         label={t('noteSync.detail.pollInterval')}
         tip={t('noteSync.detail.pollIntervalTip')}
-        value={pollInterval}
-        onChange={setPollInterval}
+        value={pollInterval ?? source.poll_interval}
+        onChange={value => { setPollInterval(value); schedule(value) }}
         unit={t('noteSync.detail.seconds')}
         step={10}
       />
+
+      {status === 'error' && (
+        <div role="alert" className="flex items-center gap-2 text-xs text-red-400">
+          {t('external.saveFailed')}
+          <button onClick={retry} className="underline">{t('common:errors.retry')}</button>
+        </div>
+      )}
+      {actionError && <p role="alert" className="text-xs text-red-400">{t('common:errors.unexpectedError')}</p>}
 
       {/* 操作按钮 */}
       <div className="flex items-center gap-3 pt-1">
@@ -176,7 +166,7 @@ export function NoteSourceDetailPanel({
           {t('noteSync.detail.rescan')}
         </button>
 
-        {testResult && (
+        {testResult?.path === source.path && (
           <span className={`text-[11px] ${testResult.accessible ? 'text-emerald-400' : 'text-red-400'}`}>
             {testResult.accessible
               ? t('noteSync.detail.testAccessible', { count: testResult.fileCount })
@@ -188,7 +178,7 @@ export function NoteSourceDetailPanel({
       {/* 归档 */}
       <div className="pt-2 border-t border-white/5">
         <button
-          onClick={handleArchive}
+          onClick={() => apply(() => window.api.noteSources.archive(source.id))}
           className="flex items-center gap-1.5 text-[10px] text-gray-500 hover:text-yellow-400 transition-colors"
         >
           <Archive size={10} />

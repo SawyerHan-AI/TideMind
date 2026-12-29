@@ -1275,7 +1275,7 @@ describe('P0 local Agent discovery', () => {
       executable: 'Old',
       signature: { valid: true, identifier: 'dev.zcode.app', teamIdentifier: '8A5X4JJ39T' },
     })
-    runtime.dependencies.inspectDesktopSignatureSnapshot = async (_targetPath, options) => {
+    runtime.dependencies.inspectDesktopSignatureSnapshot = async () => {
       if (scenario === 'old_to_new_main') {
         const nextPlist = [
           '<plist><dict>',
@@ -1795,18 +1795,13 @@ describe('P0 local Agent discovery', () => {
     },
   ] as const)('fails closed on a relative $name override', async ({ name, environment, ...input }) => {
     const runtime = fakeRuntime()
-    if ('command' in input) {
-      addCommand(runtime, input.command)
-    } else {
-      addCommand(runtime, 'opencode')
-      addCommand(runtime, 'opencode2')
+    for (const command of input.command ? [input.command] : ['opencode', 'opencode2']) {
+      addCommand(runtime, command)
     }
 
     const report = await discoverLocalP0Agents(context({ environment }), runtime.dependencies)
 
-    const catalogIds = 'catalogIds' in input
-      ? input.catalogIds
-      : ['opencode-v1-cli', 'opencode-v2-beta-cli'] as const
+    const catalogIds = input.catalogIds ?? ['opencode-v1-cli', 'opencode-v2-beta-cli'] as const
     for (const catalogId of catalogIds) {
       expect(report.installations.map(item => item.catalogId)).not.toContain(catalogId)
       expect(report.unresolved).toContainEqual(expect.objectContaining({
@@ -2153,6 +2148,14 @@ describe('Antigravity discovery', () => {
 })
 
 describe('registered CLI exact recheck', () => {
+  it('distinguishes an absent registered executable from an unreadable one', async () => {
+    const { dependencies } = fakeRuntime()
+    const exact = () => discoverRegisteredCli('qwen-code-cli', '/fixture/bin/qwen', context(), dependencies)
+    expect(await exact()).toEqual({ installations: [], unresolved: [], diagnostics: [] })
+    dependencies.fs.lstat = async () => { throw new Error('busy') }
+    expect((await exact()).unresolved[0]?.reason).toBe('probe_inaccessible')
+  })
+
   it('finds a registered CLI at its exact path when the PATH scan does not list it', async () => {
     const runtime = fakeRuntime()
     const executable = addCommand(runtime, 'qwen')

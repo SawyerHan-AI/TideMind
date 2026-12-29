@@ -9,6 +9,9 @@ import type Database from 'better-sqlite3'
 
 const env = vi.hoisted(() => ({
   loggedIn: true,
+  generation: 1,
+  userId: 'first',
+  started: Promise.resolve(),
   events: [] as string[],
   client: null as null | { start: () => Promise<void>; stop: () => void },
 }))
@@ -20,6 +23,9 @@ vi.mock('electron', () => ({ ...electronMock, default: electronMock }))
 vi.mock('../../client/node_modules/electron/index.js', () => ({ ...electronMock, default: electronMock }))
 vi.mock('../../client/electron/cloud/auth-client.js', () => ({
   isLoggedIn: () => env.loggedIn,
+  getCloudAuth: () => env.loggedIn ? { userId: env.userId } : null,
+  currentSignInGeneration: () => env.generation,
+  setBeforeSessionReplacement: vi.fn(),
   refreshTokenIfNeeded: async () => (env.loggedIn ? 'tk' : null),
   getCloudBaseUrl: () => 'https://cloud.test',
 }))
@@ -35,11 +41,13 @@ vi.mock('../../client/electron/cloud/sync-client.js', () => ({
   createCloudSyncClient: (db: Database.Database) => {
     env.client?.stop()
     env.client = {
-      start: async () => {
+      start: () => {
         env.events.push('start')
-        const role = await import('../../client/electron/cloud/primary-device.js')
-        role.evaluateLocalRole(db)
-        await role.syncRoleWithServer(db, { force: true })
+        env.started = import('../../client/electron/cloud/primary-device.js').then(async role => {
+          role.evaluateLocalRole(db)
+          await role.syncRoleWithServer(db, { force: true })
+        })
+        return env.started
       },
       stop: () => { env.events.push('stop') },
     }
@@ -62,17 +70,17 @@ import { deferUpload, isUploadDeferred } from '../../client/electron/cloud/uploa
 
 let db: Database.Database
 let fetchSpy: ReturnType<typeof vi.spyOn>
-const registered = (isPrimary: boolean) => new Response(JSON.stringify({
-  id: 'dev-1', is_primary: isPrimary, primary_device_id: isPrimary ? 'dev-1' : null, primary_device_revision: 5,
+const registered = (isPrimary: boolean, revision = 5) => new Response(JSON.stringify({
+  id: 'dev-1', is_primary: isPrimary, primary_device_id: isPrimary ? 'dev-1' : null, primary_device_revision: revision,
 }), { status: 200 })
-const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 0)) }
+const settle = () => env.started
 
 beforeEach(() => {
   db = createTestDb()
-  Object.assign(env, { loggedIn: true, events: [], client: null })
+  Object.assign(env, { loggedIn: true, generation: 1, userId: 'first', events: [], client: null, started: Promise.resolve() })
   fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => registered(true))
 })
-afterEach(() => { fetchSpy.mockRestore(); db.close() })
+afterEach(() => { fetchSpy.mockRestore(); if (db.open) db.close() })
 
 describe('signing out', () => {
   it('a passive sign-out tears the sync client down and this device organizes locally again', async () => {
@@ -123,6 +131,32 @@ describe('signing in again', () => {
     expect(env.events.indexOf('destroy')).toBeLessThan(env.events.indexOf('start'))
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     expect(readLocalRoleRecord(db)).toEqual({ organizer: false, revision: 5, source: 'server' })
+  })
+
+  it.each(['second', ''])('a lower revision is accepted if the new identity %j differs or is unavailable', async userId => {
+    await startCloudSyncIfConfigured(db); await settle()
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: true, revision: 5, source: 'server' })
+
+    env.userId = userId
+    fetchSpy.mockImplementation(async () => registered(false, 1))
+    await restartCloudSyncAfterSignIn(db); await settle()
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: false, revision: 1, source: 'server' })
+  })
+
+  it('an offline registration after signing in to the same known account keeps its role', async () => {
+    await startCloudSyncIfConfigured(db); await settle()
+    fetchSpy.mockImplementation(async () => new Response(null, { status: 503 }))
+    await restartCloudSyncAfterSignIn(db); await settle()
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: true, revision: 5, source: 'server' })
+  })
+
+  it.each(['database close', 'account switch'])('startup cannot resume after %s during vector initialization', async mode => {
+    const starting = startCloudSyncIfConfigured(db)
+    if (mode === 'database close') db.close()
+    else env.generation++
+    await starting; await settle()
+    expect(env.client).toBeNull()
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 
   it('startup and turning sync on still do not start a second client', async () => {

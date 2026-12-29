@@ -55,6 +55,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -257,7 +258,7 @@ describe('isFileChanged', () => {
   it('mtime 不同但内容相同（hash 匹配） → false', () => {
     const filePath = path.join(tmpDir, 'same-content.md');
     fs.writeFileSync(filePath, 'same content');
-    const hash = computeFileHash(filePath);
+    const hash = computeFileHash(filePath)!;
 
     const syncState = {
       file_path: filePath,
@@ -275,7 +276,7 @@ describe('isFileChanged', () => {
   it('dataless 回流后内容 hash 相同 → false，避免重复 digest', () => {
     const filePath = path.join(tmpDir, 'icloud-returned.md');
     fs.writeFileSync(filePath, 'same content after iCloud returns');
-    const hash = computeFileHash(filePath);
+    const hash = computeFileHash(filePath)!;
 
     const syncState = {
       file_path: filePath,
@@ -336,7 +337,7 @@ describe('isFileChanged', () => {
   it('内容真的变了 → true', () => {
     const filePath = path.join(tmpDir, 'changed.md');
     fs.writeFileSync(filePath, 'original content');
-    const oldHash = computeFileHash(filePath);
+    const oldHash = computeFileHash(filePath)!;
 
     // 修改内容（但 hash 已记录旧值）
     fs.writeFileSync(filePath, 'modified content');
@@ -362,7 +363,7 @@ describe('computeFileHash', () => {
     const filePath = path.join(tmpDir, 'hashme.md');
     fs.writeFileSync(filePath, 'test content');
 
-    const hash = computeFileHash(filePath);
+    const hash = computeFileHash(filePath)!;
     expect(hash).toHaveLength(16);
     expect(hash).toMatch(/^[a-f0-9]+$/);
   });
@@ -512,5 +513,41 @@ describe('computeSegmentHash', () => {
 
   it('不同内容产生不同 hash', () => {
     expect(computeSegmentHash('hello')).not.toBe(computeSegmentHash('world'));
+  });
+});
+
+describe('默认来源和旧表升级', () => {
+  it('默认来源不能读取、覆盖或清除同路径的其他来源', () => {
+    const state = { file_path: 'page.md', content_hash: 'original', mtime: 0, size: 1, last_synced: 't', node_ids: ['node'] };
+    setFileState(db, state, 'another');
+    expect(getFileState(db, state.file_path)).toBeNull();
+    expect(getAllFileStates(db).size).toBe(0);
+    setFileState(db, { ...state, content_hash: 'own' });
+    expect(getFileState(db, state.file_path)?.content_hash).toBe('own');
+    removeFileState(db, state.file_path);
+    expect(getFileState(db, state.file_path, 'another')?.node_ids).toEqual(state.node_ids);
+  });
+
+  it('复合主键升级失败时保留原表并报错，重试后只保留一份身份', () => {
+    db.exec(`
+      DROP TABLE logseq_sync;
+      CREATE TABLE logseq_sync (file_path TEXT PRIMARY KEY, content_hash TEXT, mtime INTEGER, size INTEGER, last_synced TEXT, node_ids TEXT);
+      INSERT INTO logseq_sync VALUES ('note.md', 'hash', 0, 0, 't', '["existing"]');
+    `);
+    const exec = db.exec.bind(db);
+    const fail = vi.spyOn(db, 'exec').mockImplementation(sql => {
+      if (/ALTER TABLE logseq_sync_v2 RENAME/.test(sql)) throw new Error('fixture interrupted migration');
+      return exec(sql);
+    });
+    try {
+      expect(() => ensureSyncSchema(db)).toThrow('fixture interrupted migration');
+      expect(db.prepare('SELECT node_ids FROM logseq_sync').pluck().get()).toBe('["existing"]');
+    } finally {
+      fail.mockRestore();
+    }
+    ensureSyncSchema(db);
+    ensureSyncSchema(db);
+    expect(getFileState(db, 'note.md')?.node_ids).toEqual(['existing']);
+    expect(getAllFileStates(db).size).toBe(1);
   });
 });

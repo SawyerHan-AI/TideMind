@@ -69,7 +69,7 @@ describe('computeStructureHoles', () => {
     createLink(db, { from_id: A.id, to_id: Y.id, relation: [{ type: 'analogous', confidence: 0.7 }] });
     createLink(db, { from_id: B.id, to_id: Y.id, relation: [{ type: 'analogous', confidence: 0.7 }] });
     // A-B 直接链接 → (A,B) 不再是结构洞,但 (X,Y) 仍是
-    createLink(db, { from_id: A.id, to_id: B.id, relation: [{ type: 'related', confidence: 0.7 }] });
+    createLink(db, { from_id: A.id, to_id: B.id, relation: [{ type: 'supports', confidence: 0.7 }] });
 
     const holes = computeStructureHoles(db);
     // 仅剩 (X,Y) 共享 {A,B}
@@ -244,3 +244,90 @@ describe('setStructureHolesRunner（v0.2.74 CRITICAL #1 worker 注入）', () =>
     expect(cache!.holes.some(h => h.nodeA === 'should-not')).toBe(false);
   });
 });
+
+it('与 SQL 自连接逐项一致，覆盖重边、反向边、自环、失效节点及大量并列', () => {
+  const ids = ['a', 'z', '试', '\uE001', '😀', ...Array.from({ length: 35 }, (_, i) => 'item-' + i)];
+  const insertNode = db.prepare(`INSERT INTO nodes (id,type,content,created,archived,is_superseded)
+    VALUES (?, 'fact', ?, '2026-01-01', ?, ?)`);
+  ids.forEach((id, i) => insertNode.run(id, id.repeat(90), +(i % 13 === 9), +(i % 13 === 10)));
+  const insertLink = db.prepare(`INSERT INTO links(id,from_id,to_id,relation,status,deleted,created)
+    VALUES (?, ?, ?, '[]', ?, ?, '2026-01-01')`);
+  // 独立的定义式，不依赖生产算法的排名和剪枝。
+  const reference = db.prepare(`
+    WITH edges AS (
+      SELECT from_id, to_id FROM links
+      JOIN nodes f ON f.id=from_id AND f.archived=0 AND f.is_superseded=0
+      JOIN nodes t ON t.id=to_id AND t.archived=0 AND t.is_superseded=0
+      WHERE links.deleted=0 AND links.status!='rejected_by_user'
+    ), paths(a,b) AS (
+      SELECT from_id,to_id FROM edges UNION ALL SELECT to_id,from_id FROM edges
+    )
+    SELECT x.a AS nodeA, y.a AS nodeB, COUNT(*) AS sharedCount
+    FROM paths x JOIN paths y ON x.b=y.b AND x.a<y.a
+    WHERE NOT EXISTS (SELECT 1 FROM paths d WHERE d.a=x.a AND d.b=y.a)
+    GROUP BY x.a,y.a HAVING COUNT(*)>=2 ORDER BY sharedCount DESC, x.a, y.a
+  `);
+  let state = 39;
+  function random(n: number): number {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return Math.floor(state / 4294967296 * n);
+  }
+  for (let pass = 0; pass < 12; pass++) {
+    db.exec('DELETE FROM links');
+    for (let i = 0; i < 200; i++) {
+      const from = ids[random(ids.length)];
+      const to = ids[random(pass % 2 ? 5 : ids.length)];
+      const status = ['confirmed', 'confirmed', 'pending', 'rejected_by_user'][random(4)];
+      insertLink.run(String(i), from, to, status, +(random(8) === 0));
+    }
+    const expected = (reference.all() as Array<{nodeA: string; nodeB: string; sharedCount: number}>).map(r => ({
+      ...r, nodeAPreview: r.nodeA.repeat(90).slice(0, 80), nodeBPreview: r.nodeB.repeat(90).slice(0, 80),
+    }));
+    for (const limit of [0, 1, 7, 50, -1]) {
+      expect(computeStructureHoles(db, limit)).toEqual(limit < 0 ? expected : expected.slice(0, limit));
+    }
+  }
+}, 30_000);
+
+it('跨页保留重边和待确认边，负数及超出安全整数范围的 rowid 都不漏读', () => {
+  const add = db.prepare("INSERT INTO nodes(id,content,type,created) VALUES (?,?,'fact','2026-01-01')");
+  const edge = db.prepare(`
+    INSERT INTO links(rowid,id,from_id,to_id,relation,status,created)
+    VALUES (?, ?, ?, ?, '[]', ?, '2026-01-01')
+  `);
+  db.transaction(() => {
+    for (const id of ['A', 'B', 'X', 'Y']) add.run(id, id);
+    edge.run(-(1n << 63n), 'bx', 'B', 'X', 'confirmed');
+    for (let i = 0; i < 1022; i++) edge.run(i, 'ax' + i, 'A', 'X', 'confirmed');
+    edge.run(1022, 'rejected', 'A', 'B', 'rejected_by_user');
+    // 第 1024 条有效边的 rowid 若转为 number，会向上舍入到下一页首行。
+    const boundary = (1n << 53n) + 3n;
+    edge.run(boundary, 'ay', 'A', 'Y', 'confirmed');
+    edge.run(boundary + 1n, 'by', 'B', 'Y', 'pending');
+  })();
+
+  expect(computeStructureHoles(db).map(h => [h.nodeA, h.nodeB, h.sharedCount])).toEqual([
+    ['A', 'B', 1023], ['X', 'Y', 1023],
+  ]);
+});
+
+it('orders a wide score tie exactly, including a private neighbor on each note', () => {
+  const add = db.prepare("INSERT INTO nodes(id,content,type,created) VALUES (?,?,'fact','2026-01-01')");
+  const edge = db.prepare("INSERT INTO links(id,from_id,to_id,relation,status,created) VALUES (?,?,?,'[]','confirmed','2026-01-01')");
+  const id = (n: number) => 'n' + String(n).padStart(5, '0');
+  db.transaction(() => {
+    add.run('X', 'X'); add.run('Y', 'Y');
+    for (let i = 1000; i > 0; i--) {
+      const note = id(i);
+      add.run(note, note);
+      add.run('p' + note, note);
+      for (const to of ['Y', 'X', 'p' + note]) edge.run(note + to, note, to);
+    }
+  })();
+  // The two hubs have 1000 common neighbors. Every other matching pair ties
+  // with two. Descending insertion order checks that ties are not first-seen.
+  const first = computeStructureHoles(db, 50);
+  expect(first.map(r => [r.nodeA, r.nodeB, r.sharedCount])).toEqual([
+    ['X', 'Y', 1000], ...Array.from({ length: 49 }, (_, i) => [id(1), id(i + 2), 2]),
+  ]);
+}, 30_000);

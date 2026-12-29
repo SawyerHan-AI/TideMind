@@ -3,7 +3,7 @@ import { callLLM, LLMServiceError } from '../llm/client.js';
 import { LEARNING3_SYSTEM } from '../llm/prompts.js';
 import { getConfig, isLlmConfigured } from '../config.js';
 import { getPrompt, getLLMOptions, renderUserPrompt } from '../strategy/loader.js';
-import { now } from '../utils/time.js';
+import { daysAgo, now } from '../utils/time.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { logTimelineEvent } from '../db/log.js';
@@ -74,8 +74,8 @@ export function canRunLearning3(db: Database.Database): boolean {
     return false;
   }
 
-  const monthsSinceFirst = (Date.now() - new Date(firstL2Run.value).getTime()) / (30 * 24 * 60 * 60 * 1000);
-  return monthsSinceFirst >= 3;
+  const elapsed = daysAgo(firstL2Run.value);
+  return Number.isFinite(elapsed) && elapsed >= 90;
 }
 
 /**
@@ -166,7 +166,8 @@ function computeCorrectionPatterns(db: Database.Database): Signal {
     SELECT n.type, COUNT(*) as cnt
     FROM operation_log o
     JOIN nodes n ON n.id IN (
-      SELECT value FROM json_each(o.output_node_ids)
+      SELECT value FROM json_each(CASE WHEN json_valid(o.output_node_ids) THEN o.output_node_ids ELSE '[]' END)
+      WHERE typeof(key) = 'integer' AND type = 'text'
     )
     WHERE o.operation = 'digest' AND o.input_summary LIKE 'correction%'
       AND o.output_node_ids IS NOT NULL
@@ -199,27 +200,23 @@ function computeCorrectionPatterns(db: Database.Database): Signal {
 }
 
 function computeRecallUsageMismatch(db: Database.Database): Signal {
-  // Check if recalled nodes are actually being used (followed by digest)
-  const totalRecalls = db.prepare(
-    "SELECT COUNT(*) as cnt FROM operation_log WHERE operation = 'recall'"
-  ).get() as { cnt: number };
-
-  const recallsThenDigest = db.prepare(`
-    SELECT COUNT(*) as cnt FROM operation_log o1
-    WHERE o1.operation = 'recall'
-    AND EXISTS (
-      SELECT 1 FROM operation_log o2
-      WHERE o2.operation = 'digest'
-      AND o2.session = o1.session
-      AND o2.created > o1.created
+  // 这里只问后续是否有写入，每个会话的最后一次写入足以判断该会话下所有 recall。
+  const { total, followed } = db.prepare(`
+    WITH latest AS (
+      SELECT session, MAX(julianday(created)) AS last_digest
+      FROM operation_log WHERE operation = 'digest' AND session IS NOT NULL
+      GROUP BY session
     )
-  `).get() as { cnt: number };
+    SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE last_digest > julianday(r.created)) AS followed
+    FROM operation_log r LEFT JOIN latest ON latest.session = r.session
+    WHERE r.operation = 'recall'
+  `).get() as { total: number; followed: number };
 
   let value = 0;
   const evidence: string[] = [];
 
-  if (totalRecalls.cnt > 20) {
-    const usageRate = recallsThenDigest.cnt / totalRecalls.cnt;
+  if (total > 20) {
+    const usageRate = followed / total;
     // Low usage rate could indicate recall isn't returning useful results
     if (usageRate < 0.3) {
       value = Math.min(1, (0.3 - usageRate) / 0.3);
@@ -238,32 +235,23 @@ function computeRecallUsageMismatch(db: Database.Database): Signal {
 
 function computeGraphAccommodation(db: Database.Database): Signal {
   // Check if recent nodes have low connectivity (can't find their place in the graph)
-  const recentNodes = db.prepare(`
-    SELECT AVG(connectivity) as avg_conn, COUNT(*) as cnt
+  const { recent, older, count } = db.prepare(`
+    SELECT AVG(connectivity) FILTER (WHERE julianday(created) > julianday('now', '-30 days')) AS recent,
+           COUNT(*) FILTER (WHERE julianday(created) > julianday('now', '-30 days')) AS count,
+           AVG(connectivity) FILTER (WHERE julianday(created) <= julianday('now', '-30 days')) AS older
     FROM nodes
     WHERE heat > 0.01 AND is_meta = 0 AND is_superseded = 0 AND archived = 0
-    AND created > datetime('now', '-30 days')
-  `).get() as { avg_conn: number | null; cnt: number };
-
-  const olderNodes = db.prepare(`
-    SELECT AVG(connectivity) as avg_conn
-    FROM nodes
-    WHERE heat > 0.01 AND is_meta = 0 AND is_superseded = 0 AND archived = 0
-    AND created <= datetime('now', '-30 days')
-  `).get() as { avg_conn: number | null };
+  `).get() as { recent: number | null; older: number | null; count: number };
 
   let value = 0;
   const evidence: string[] = [];
 
-  if (recentNodes.cnt > 10 && olderNodes.avg_conn !== null && recentNodes.avg_conn !== null) {
-    // If recent nodes have much lower connectivity than older ones
-    const ratio = olderNodes.avg_conn > 0
-      ? recentNodes.avg_conn / olderNodes.avg_conn
-      : 0;
+  if (count > 10 && older !== null && older > 0 && recent !== null) {
+    const ratio = recent / older;
 
     if (ratio < 0.5) {
       value = Math.min(1, (0.5 - ratio) / 0.5);
-      evidence.push(`最近30天新节点平均连通度 ${recentNodes.avg_conn.toFixed(2)} vs 历史 ${olderNodes.avg_conn.toFixed(2)}`);
+      evidence.push(`最近30天新节点平均连通度 ${recent.toFixed(2)} vs 历史 ${older.toFixed(2)}`);
       evidence.push('新信息难以与现有知识网络建立联系——可能意味着用户关注点已重大转移');
     }
   }

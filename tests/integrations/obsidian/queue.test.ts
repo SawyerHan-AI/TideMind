@@ -1095,6 +1095,20 @@ describe('新建属性与文件夹tag取消补偿', () => {
     expect(getFileState(db, path.relative(tmpDir, file), 'tag-cancel')).toBeNull();
   });
 
+  it('提交失败会清理新建的子文件夹标签，保留已在使用的父标签', async () => {
+    const parent = seedNode(db, { content: 'SharedFolder' });
+    db.prepare('UPDATE nodes SET is_tag = 1 WHERE id = ?').run(parent.id);
+    const file = writeMd('SharedFolder/NewChild/Note.md', 'A fictional paragraph with a shared folder and an uncommitted child tag.');
+    db.exec("CREATE TRIGGER fail_folder_state BEFORE INSERT ON obsidian_sync BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+    expect(await processFileChange(db, file, tmpDir)).toBe(false);
+    expect(db.prepare('SELECT id FROM nodes WHERE is_superseded=0').pluck().all()).toEqual([parent.id]);
+    expect(db.prepare('SELECT COUNT(*) FROM links WHERE deleted=0').pluck().get()).toBe(0);
+    db.exec('DROP TRIGGER fail_folder_state');
+    expect(await processFileChange(db, file, tmpDir)).toBe(true);
+    const child = db.prepare("SELECT id FROM nodes WHERE content='NewChild' AND is_superseded=0").pluck().get();
+    expect(db.prepare('SELECT COUNT(*) FROM links WHERE from_id=? AND to_id=? AND deleted=0').pluck().get(child, parent.id)).toBe(1);
+  });
+
   it('state写入失败补偿私有tag及层级边', async () => {
     const file = writeMd('FictionalParent/FictionalChild/Note.md', '---\nowner: FictionalOwner\n---\nA fictional paragraph with enough meaningful content to create its owner and nested folder tags.');
     db.exec("CREATE TRIGGER fail_state_tag BEFORE INSERT ON obsidian_sync BEGIN SELECT RAISE(ABORT, 'simulated state write failure'); END");
@@ -1102,4 +1116,21 @@ describe('新建属性与文件夹tag取消补偿', () => {
     expect((db.prepare('SELECT count(*) AS n FROM nodes WHERE is_superseded = 0').get() as { n: number }).n).toBe(0);
     expect((db.prepare('SELECT count(*) AS n FROM links WHERE deleted = 0').get() as { n: number }).n).toBe(0);
   });
+});
+
+it('等长改写即使保留修改时间也同步最新内容', async () => {
+  const file = writeMd('kept-time.md', 'Original complete note content for timestamp test.');
+  const time = new Date('2025-01-01T00:00:00Z');
+  fs.utimesSync(file, time, time);
+  await processFileChange(db, file, tmpDir, 'source');
+  const old = getFileState(db, 'kept-time.md', 'source')!;
+  fs.writeFileSync(file, 'Modified complete note content for timestamp test.');
+  fs.utimesSync(file, time, time);
+  expect(fs.statSync(file).size).toBe(old.size);
+  expect(isFileChanged(file, old, tmpDir)).toBe(true);
+  expect(await processFileChange(db, file, tmpDir, 'source')).toBe(true);
+  const fresh = getFileState(db, 'kept-time.md', 'source')!;
+  expect(getNode(db, old.node_ids[0])?.is_superseded).toBe(1);
+  expect(getNode(db, fresh.node_ids[0])?.content).toContain('Modified');
+  expect(isFileChanged(file, fresh, tmpDir)).toBe(false);
 });

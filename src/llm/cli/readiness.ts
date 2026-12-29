@@ -262,6 +262,7 @@ export async function checkCliEnvironment(
     codexToolCatalogJson = await (options.prepareCodexCatalog ?? prepareCodexToolCatalog)({
       resolved, contract: codexContract, dataDir: options.dataDir, sourceEnv, signal: options.signal,
     });
+    throwIfAborted();
     capabilityFingerprint = codexContract.fingerprint;
   }
 

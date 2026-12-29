@@ -13,7 +13,7 @@ export function materializeMetabolismPerformanceRunner(source, repoRoot) {
   const canonicalRepoRoot = path.resolve(repoRoot)
   let materialized = replaceExactlyOnce(
     source,
-    "const repoRoot = path.resolve(new URL('..', import.meta.url).pathname)",
+    "const repoRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)))",
     `const repoRoot = ${JSON.stringify(canonicalRepoRoot)}`,
     'repository root',
   )

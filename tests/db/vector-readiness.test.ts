@@ -115,3 +115,87 @@ describe('truthful vector readiness',()=>{
   expect(getVectorReadiness(db).mode).toBe('initializing');expect(spy).not.toHaveBeenCalled();spy.mockRestore();
  });
 });
+
+it('requires every segment, including when another physical row hides a gap in the count', () => {
+  const { db, state } = setup(true);
+  try {
+    const node = { id: 'part#node', content: 'x'.repeat(1150) };
+    db.prepare("INSERT INTO nodes(id,type,content,created) VALUES (?,'fact',?,datetime('now'))").run(node.id, node.content);
+    const vectors = Array.from({ length: 3 }, () => new Float32Array([1, 0, 0]));
+    const bundle = createVectorBundle(node, state.selection.profile, vectors);
+    expect(commitVectorBundle(db, bundle, state, true)).toBe(true);
+    db.prepare('INSERT INTO nodes_vec(id,embedding) VALUES (?,?)').run('unrelated#0', Buffer.from(vectors[0].buffer));
+    expect(getVectorReadiness(db)).toMatchObject({ ready: 1, queued: 1 });
+    for (const change of [
+      "DELETE FROM nodes_vec WHERE id='part#node#1'",
+      "DELETE FROM node_segments WHERE segment_index=1",
+      "UPDATE node_segments SET segment_id='unrelated#0' WHERE segment_index=1",
+      "UPDATE node_segments SET segment_index=1.5 WHERE segment_index=1",
+      "INSERT INTO node_segments VALUES ('extra','part#node',-1)",
+      "INSERT INTO node_segments VALUES ('part#node#3','part#node',3)",
+      "UPDATE metadata SET value='stale' WHERE key='vector.projection_checksum:part#node'",
+    ]) {
+      db.exec('BEGIN');
+      db.exec(change);
+      expect(getVectorReadiness(db), change).toMatchObject({ ready: 0, missing: 1, queued: 1 });
+      db.exec('ROLLBACK');
+      expect(getVectorReadiness(db)).toMatchObject({ ready: 1, missing: 0 });
+    }
+  } finally { db.close(); }
+});
+
+it('still checks retry and upload hashes for an incomplete projection', () => {
+  const { db, state, add } = setup(true);
+  try {
+    const bundle = add('incomplete')!;
+    const key = `vector.generate_retry:${JSON.stringify([state.endpointId, state.accountId, state.selection.id, 'incomplete'])}`;
+    db.prepare('INSERT INTO metadata(key,value) VALUES (?,?)').run(key, JSON.stringify({ inputHash: bundle.inputHash }));
+    db.exec('DELETE FROM nodes_vec; UPDATE vector_upload_queue SET attempts=2');
+    expect(getVectorReadiness(db)).toMatchObject({ mode: 'error', ready: 0, missing: 1, failed: 1, queued: 1, uploadFailed: 1 });
+    db.exec("UPDATE nodes SET title='edited'");
+    expect(getVectorReadiness(db)).toMatchObject({ mode: 'waiting_sync', failed: 0, queued: 0, uploadFailed: 0 });
+  } finally { db.close(); }
+});
+
+it('invalidates coverage after a second writer, rollbacks and table changes', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coverage-'));
+  const { db: fixture, add } = setup(true);
+  const file = path.join(dir, 'fixture.sqlite');
+  try {
+    add('item');
+    fs.writeFileSync(file, fixture.serialize());
+    const db = new Database(file);
+    db.pragma('journal_mode = WAL');
+    const writer = new Database(file);
+    try {
+      db.loadExtension(sqliteVec.getLoadablePath());
+      writer.loadExtension(sqliteVec.getLoadablePath());
+      const first = getVectorReadiness(db);
+      expect(first.ready).toBe(1);
+      first.ready = 999;
+      expect(getVectorReadiness(db).ready).toBe(1);
+      db.exec('BEGIN');
+      expect(getVectorReadiness(db).ready).toBe(1);
+      writer.exec("DELETE FROM node_segments WHERE node_id='item'");
+      expect(getVectorReadiness(db).ready).toBe(1);
+      db.exec('COMMIT');
+      expect(getVectorReadiness(db).ready).toBe(0);
+      writer.exec("INSERT INTO node_segments VALUES ('item#0','item',0)");
+      expect(getVectorReadiness(db).ready).toBe(1);
+      writer.prepare("UPDATE nodes SET archived=1 WHERE id='item'").run();
+      expect(getVectorReadiness(db).eligible).toBe(0);
+      db.exec('BEGIN');
+      db.prepare("UPDATE nodes SET archived=0 WHERE id='item'").run();
+      expect(getVectorReadiness(db).ready).toBe(1);
+      db.exec('ROLLBACK');
+      expect(getVectorReadiness(db).ready).toBe(0);
+      db.prepare("UPDATE nodes SET archived=0 WHERE id='item'").run();
+      expect(getVectorReadiness(db).ready).toBe(1);
+      db.exec('DROP TABLE nodes_vec');
+      expect(getVectorReadiness(db)).toMatchObject({ mode: 'initializing', eligible: 1, missing: 1, ready: 0 });
+    } finally { writer.close(); db.close(); }
+  } finally { fixture.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+}, 30_000);

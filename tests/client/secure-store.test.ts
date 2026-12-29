@@ -130,7 +130,8 @@ beforeEach(() => {
   state.ssGet = (s, a) => state.storage.get(`${s}::${a}`) ?? null;
   state.ssDelete = (s, a) => { state.storage.delete(`${s}::${a}`); };
   state.storage = new Map();
-  setForceLegacy(undefined);
+  // 解析开关的单测也会导入真实模块。所有用例都必须阻止 native 初始化。
+  setForceLegacy('1');
 });
 
 afterEach(() => {
@@ -207,6 +208,7 @@ describe('secure-store: parseForceLegacy 宽松匹配 (audit-2 MEDIUM 修复)', 
     for (const v of ['0', 'false', 'no', 'off', '']) {
       expect(parseForceLegacy(v), `forceLegacy=${v} should not enable legacy`).toBe(false);
     }
+    setForceLegacy(undefined);
     expect(parseForceLegacy(undefined)).toBe(false);
   });
 });
@@ -290,6 +292,12 @@ describe('secure-store: legacy set/get/delete (forceLegacy=1)', () => {
     state.isEncryptionAvailable = () => true;
     const m = await loadSecureStoreReal();
     expect(() => m.secureStore.delete('TideMind', 'cloud-auth')).not.toThrow();
+  });
+
+  it('delete 出错时上报持久化失败，不能当作文件不存在', async () => {
+    const m = await loadSecureStoreReal();
+    fs.mkdirSync(path.join(state.tmpDir, 'cloud-auth.json'));
+    expect(() => m.secureStore.delete('TideMind', 'cloud-auth')).toThrow();
   });
 
   it('legacy 文件 mode = 0o600(只本人可读写)', async () => {

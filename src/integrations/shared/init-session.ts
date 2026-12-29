@@ -135,6 +135,8 @@ const STUCK_THRESHOLD_MS_BY_PHASE: Record<number, number> = {
   8: 1_300_000,   // 涌现（heavy tier LLM，单次可能 10-20 分钟）
 };
 
+// Apple Notes 的六个阶段跳过了预处理、显式链接和 Landing，按工作内容套用相同阈值。
+const APPLE_NOTES_PHASES = [0, 2, 4, 6, 7, 8];
 const STUCK_CHECK_INTERVAL_MS = 5_000;
 
 // ── 自定义错误 ───────────────────────────────────────────────────
@@ -152,19 +154,19 @@ export class InitAbortError extends Error {
 
 export class InitSessionManager {
   private sessions = new Map<string, InitSessionInternal>();
+  // 10 秒兜底只决定 UI 何时得到中断反馈，不能让迟到的写入越过回退或下一次初始化。
+  private draining: InitSessionInternal | null = null;
   private listeners = new Set<TransitionListener>();
   private stuckTimer: ReturnType<typeof setInterval> | null = null;
 
   // ── 查询 ────────────────────────────────────────────────────────
 
   hasActive(): boolean {
-    for (const s of this.sessions.values()) {
-      if (s.status === 'running' || s.status === 'aborting') return true;
-    }
-    return false;
+    return this.getActiveSourceId() !== null;
   }
 
   getActiveSourceId(): string | null {
+    if (this.draining) return this.draining.sourceId;
     for (const s of this.sessions.values()) {
       if (s.status === 'running' || s.status === 'aborting') return s.sourceId;
     }
@@ -181,27 +183,24 @@ export class InitSessionManager {
 
   start(args: StartArgs): StartResult {
     const active = this.getActiveSourceId();
-    if (active && active !== args.sourceId) {
+    if (active !== null) {
       return { ok: false, reason: 'another_running', activeSourceId: active };
     }
 
-    // 同一 sourceId 在 running / aborting 也拒绝（必须先 abort 完成）
-    const existing = this.sessions.get(args.sourceId);
-    if (existing && (existing.status === 'running' || existing.status === 'aborting')) {
-      return { ok: false, reason: 'another_running', activeSourceId: args.sourceId };
-    }
-
+    // 先登记可等待的完成信号，再交给监听器和 runner。两者都可能在首个 await 前重入。
+    let settle!: () => void;
+    const completion = new Promise<void>(resolve => { settle = resolve; });
     const controller = new AbortController();
     const session: InitSessionInternal = {
       sourceId: args.sourceId,
       toolType: args.toolType,
-      status: 'idle',  // 先放 idle，立即 transition 到 running
+      status: 'idle',
       progress: { ...DEFAULT_PROGRESS, startedAt: now() },
       error: null,
       abortReason: null,
       report: null,
       controller,
-      promise: null,
+      promise: completion,
       startedAt: Date.now(),
       endedAt: null,
       lastTransitionAt: Date.now(),
@@ -210,11 +209,14 @@ export class InitSessionManager {
 
     // 启动 runner，wrap 终态处理
     const ctx = this.buildContext(session);
-    const runPromise = (async () => {
+    this.ensureStuckMonitor();
+    this.transition(session, 'running');
+    void (async () => {
       try {
+        controller.signal.throwIfAborted();
         const report = await args.runner(ctx);
         // runner 结束时检查 signal——若已 abort 但 runner 不抛错（业务层未响应），仍记为 aborted
-        if (session.controller && session.controller.signal.aborted) {
+        if (controller.signal.aborted) {
           this.transition(session, 'aborted', {
             abortReason: session.abortReason ?? 'user',
             endedAt: Date.now(),
@@ -232,12 +234,15 @@ export class InitSessionManager {
           const msg = (err instanceof Error) ? err.message : String(err);
           this.transition(session, 'error', { error: msg, endedAt: Date.now() });
         }
+      } finally {
+        settle();
+        if (this.draining === session) {
+          this.draining = null;
+          this.maybeStopStuckMonitor();
+          this.emit(session); // 仅恢复 canStart/canDiscard，不改写中断终态
+        }
       }
     })();
-    session.promise = runPromise;
-
-    this.transition(session, 'running');
-    this.ensureStuckMonitor();
     return { ok: true, snapshot: this.toSnapshot(session) };
   }
 
@@ -281,10 +286,11 @@ export class InitSessionManager {
         timeoutPromise,
       ]);
       if (timer) clearTimeout(timer);
-      if (winner === 'timeout') {
+      if (winner === 'timeout' && s.status === 'aborting') {
+        this.draining = s;
         log.warn(`abort timeout for ${sourceId}: forcing aborted state`);
         this.transition(s, 'aborted', {
-          abortReason: reason,
+          abortReason: s.abortReason ?? reason,
           error: '业务层在 10 秒内未响应中断信号（已强制标记为 aborted）',
           endedAt: Date.now(),
         });
@@ -304,7 +310,7 @@ export class InitSessionManager {
   discard(sourceId: string): void {
     const s = this.sessions.get(sourceId);
     if (!s) return;
-    if (s.status === 'running' || s.status === 'aborting') {
+    if (s.status === 'running' || s.status === 'aborting' || this.draining === s) {
       throw new Error(`cannot discard a ${s.status} session; call abort first`);
     }
     this.sessions.delete(sourceId);
@@ -332,11 +338,6 @@ export class InitSessionManager {
   }
 
   private updateProgress(session: InitSessionInternal, patch: Partial<InitProgress>): void {
-    // 修复 F5(2026-05-21): 把 'idle' 从终态判定移除。
-    // 'idle' 是初始/重置状态(还没 start),不是终态。runner 在 transition 到
-    // 'running' 之前的同步前缀里就可能调 reportPhase(例如紧跟在 start() 之后的
-    // 第一行 ctx.reportPhase(0, '...', total)),如果此时还停在 'idle',patch 会被
-    // 当作"终态后上报"丢弃,UI 看到的 phase 永远是 -1。
     if (session.status === 'done' || session.status === 'error' || session.status === 'aborted') {
       return;  // 终态后忽略业务上报
     }
@@ -362,12 +363,7 @@ export class InitSessionManager {
     next: SessionStatus,
     patch: Partial<Pick<InitSessionInternal, 'error' | 'abortReason' | 'report' | 'endedAt'>> = {},
   ): void {
-    // 终态保护:done/error/aborted 是不可逆终态,落定后忽略后续 transition。
-    // 防的是 abort() 10s 超时强制 aborted(把 controller/promise 置 null)后,迟到
-    // settle 的业务 runner 在 start():217 处发现 controller 已是 null → 误判未 abort
-    // → 把已对外宣告 aborted 的会话翻成 done/error 并重新 emit 过期快照(若期间已对
-    // 同 sourceId start 新会话,旧 runner 的 emit 还会污染新会话的 UI 订阅)。
-    // start() 重启走的是全新 session 对象,不经过这里的旧对象,故终态守卫不挡正常重启。
+    // 迟到的 runner 不能把强制中断的会话翻成 done 或 error。
     if (session.status === 'done' || session.status === 'error' || session.status === 'aborted') {
       return;
     }
@@ -407,11 +403,12 @@ export class InitSessionManager {
       error: s.error,
       abortReason: s.abortReason,
       report: s.report ? { ...s.report } : null,
-      canStart: s.status === 'idle' || s.status === 'aborted' || s.status === 'error',
+      canStart: this.draining !== s && (s.status === 'idle' || s.status === 'aborted' || s.status === 'error'),
       canAbort: s.status === 'running',
-      canDiscard:
-        (s.status === 'aborted' || s.status === 'error' || s.status === 'done') ||
-        (s.status === 'idle' && s.endedAt !== null),
+      canDiscard: this.draining !== s && (
+        s.status === 'aborted' || s.status === 'error' || s.status === 'done' ||
+        (s.status === 'idle' && s.endedAt !== null)
+      ),
     };
   }
 
@@ -443,7 +440,7 @@ export class InitSessionManager {
 
   private maybeStopStuckMonitor(): void {
     if (!this.stuckTimer) return;
-    if (!this.hasActive()) {
+    if (this.draining || !this.hasActive()) {
       clearInterval(this.stuckTimer);
       this.stuckTimer = null;
     }
@@ -454,7 +451,8 @@ export class InitSessionManager {
     for (const session of this.sessions.values()) {
       if (session.status !== 'running') continue;
       const phase = session.progress.phase;
-      const threshold = STUCK_THRESHOLD_MS_BY_PHASE[phase] ?? STUCK_THRESHOLD_MS_BY_PHASE[-1];
+      const stage = session.toolType === 'apple-notes' ? APPLE_NOTES_PHASES[phase] : phase;
+      const threshold = STUCK_THRESHOLD_MS_BY_PHASE[stage] ?? STUCK_THRESHOLD_MS_BY_PHASE[-1];
       const idleMs = now - session.lastTransitionAt;
       if (idleMs > threshold) {
         log.warn(`stuck detected for ${session.sourceId}: phase=${phase} idle=${Math.round(idleMs / 1000)}s threshold=${Math.round(threshold / 1000)}s`);

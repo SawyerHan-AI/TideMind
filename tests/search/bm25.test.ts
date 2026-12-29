@@ -28,6 +28,21 @@ beforeEach(() => {
 // ===== 基本搜索 =====
 
 describe('searchBM25', () => {
+  it('全文匹配及 LIKE 降级都在截取前应用类型、时间、标签与来源范围', () => {
+    for (let i = 0; i < 5; i++) seedNode(db, { content: 'violet', tags: ['petal'] });
+    const wanted = seedNode(db, {
+      content: 'violet', type: 'idea', heat: 0.2, tags: ['Petal', 'blue'], source_tool: 'codex',
+    });
+    const opts = {
+      limit: 1, tags: ['Petal', 'blue'], fromAgents: ['codex'], type: 'idea', createdAfter: wanted.created,
+    };
+    const find = () => searchBM25(repo, 'violet', opts).map(r => r.node.id);
+    expect(find()).toEqual([wanted.id]);
+    db.exec('DROP TABLE nodes_fts');
+    expect(find()).toEqual([wanted.id]);
+    expect(searchBM25(repo, 'violet', { ...opts, tags: ['petal'] })).toEqual([]);
+  });
+
   it('should return results matching the query', () => {
     seedNode(db, { content: 'quantum physics breakthrough discovery' });
     seedNode(db, { content: 'classical music composition theory' });

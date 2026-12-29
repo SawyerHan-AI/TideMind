@@ -8,6 +8,10 @@ import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('db-migration');
 
+function defaultRoutePath(dbPath: string): string {
+  return path.join(path.dirname(path.dirname(dbPath)), 'config.toml');
+}
+
 /**
  * 自动备份数据库（迁移前调用）——正式回滚点（设计 §8：一致性 DB + 路由配置）。
  *
@@ -16,7 +20,7 @@ const log = createLogger('db-migration');
  * 不一致的副本。同一时间戳另存 `config.toml`（模型路由等），回滚时两者配套恢复。
  * 保留最近 3 组。外部 Agent 宿主文件不随备份覆盖，恢复时按 ownership/CAS 另行处理。
  */
-export function backupDbIfNeeded(dbPath: string, routeConfigPath?: string, connection?: Database.Database): void {
+export function backupDbIfNeeded(dbPath: string, configPath = defaultRoutePath(dbPath), connection?: Database.Database): void {
   if (!fs.existsSync(dbPath)) return;
 
   const dir = path.dirname(dbPath);
@@ -25,7 +29,6 @@ export function backupDbIfNeeded(dbPath: string, routeConfigPath?: string, conne
   const configBackup = path.join(dir, `config.backup-${timestamp}.toml`);
 
   try {
-    const configPath = routeConfigPath ?? path.join(path.dirname(dir), 'config.toml');
     const beforeConfig = fs.existsSync(configPath) ? fs.readFileSync(configPath) : null;
     const snapshotDb = connection ?? new Database(dbPath, { readonly: true });
     try {
@@ -47,19 +50,20 @@ export function backupDbIfNeeded(dbPath: string, routeConfigPath?: string, conne
       if (!fs.readFileSync(configBackup).equals(beforeConfig)) throw new Error('模型路由配置在复制期间发生变化');
     }
 
-    // 清理旧备份，保留最近 3 组
-    for (const [prefix, suffix] of [['brain.backup-', '.sqlite'], ['config.backup-', '.toml']] as const) {
-      const backups = fs.readdirSync(dir)
-        .filter(f => f.startsWith(prefix) && f.endsWith(suffix))
-        .sort()
-        .reverse();
-      for (const old of backups.slice(3)) {
-        try {
-          fs.unlinkSync(path.join(dir, old));
-          log.info(`已清理旧备份: ${old}`);
-        } catch (unlinkErr) {
-          log.warn(`清理旧备份失败 ${old}: ${(unlinkErr as Error).message}`);
-        }
+    // 本次恢复点必须保留，即使时钟回拨或同毫秒内的随机后缀排在前面。
+    // 按数据库成组清理，避免旧库无配置或删除失败时误删另一组的配置。
+    const previous = fs.readdirSync(dir)
+      .filter(name => name !== path.basename(backupPath) && name.startsWith('brain.backup-') && name.endsWith('.sqlite'))
+      .sort()
+      .reverse();
+    for (const old of previous.slice(2)) {
+      try {
+        fs.unlinkSync(path.join(dir, old));
+        const stamp = old.slice('brain.backup-'.length, -'.sqlite'.length);
+        fs.rmSync(path.join(dir, `config.backup-${stamp}.toml`), { force: true });
+        log.info(`已清理旧备份: ${old}`);
+      } catch (unlinkErr) {
+        log.warn(`清理旧备份失败 ${old}: ${(unlinkErr as Error).message}`);
       }
     }
   } catch (err) {
@@ -82,7 +86,7 @@ export function backupDbIfNeeded(dbPath: string, routeConfigPath?: string, conne
  * VACUUM INTO and legacy v6 foreign_keys changes outside a transaction without
  * admitting other database users between backup and schema migration.
  */
-export function migrateExistingDatabaseIfNeeded(dbPath: string, routeConfigPath?: string): void {
+export function migrateExistingDatabaseIfNeeded(dbPath: string, routeConfigPath = defaultRoutePath(dbPath)): void {
   if (!fs.existsSync(dbPath)) return;
   const probe = new Database(dbPath, { readonly: true, fileMustExist: true });
   try { assertSupportedDatabaseSchema(probe, CURRENT_SCHEMA_VERSION, true); }
@@ -130,7 +134,7 @@ export function migrateExistingDatabaseIfNeeded(dbPath: string, routeConfigPath?
       // The same connection must create the snapshot: another connection would
       // correctly be blocked by the retained exclusive lock.
       backupDbIfNeeded(dbPath, routeConfigPath, db);
-      ensureSchema(db, lockedVersion === 41);
+      ensureSchema(db, lockedVersion === 41, routeConfigPath);
     }
     completed = true;
   } catch (error) {

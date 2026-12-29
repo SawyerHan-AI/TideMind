@@ -4,10 +4,9 @@
  * 每 8 秒轮询 SQLite 关键表的最新状态,检测到变化时通过 IPC 推送
  * 'data-changed' 事件到渲染进程。覆盖所有写入源(MCP 独立进程 + Daemon 主进程)。
  *
- * 检测维度:
- *  - MAX(rowid):捕获 INSERT(新增)
- *  - MAX(updated):捕获 UPDATE(更新内容/heat/归档等)
- *  - COUNT(*):捕获 DELETE(软删除/硬删除)
+ * 没有提交时跳过图表扫描。发生写入后，在一个只读快照内比较各表，
+ * 用编辑序号补足相同时间戳或跨设备时钟偏差，用热度和强度捕获不改 updated 的代谢。
+ * 每个窗口只在发送成功后推进自己的基线，避免系统先唤醒、窗口后显示时丢失刷新。
  *
  * operation_log 只看 MAX(id)(只增不改),变化归入 'timeline' 范围:时间线列表和
  * 首页的最近活动、召回统计都读这张表,而 brain_prepare 和没有结果的 brain_recall
@@ -35,136 +34,117 @@ const log = createLogger('data-watcher')
 // SQL 频率 ↓ ~60%。
 const POLL_INTERVAL_MS = 8_000
 
-interface TableState {
-  maxRowid: number;
-  maxUpdated: string;
-  count: number;
+interface Snapshot {
+  revision: string
+  timeline: string
+  nodes: string
+  links: string
 }
 
-let timer: ReturnType<typeof setInterval> | null = null
-let watcherDb: Database.Database | null = null
-let lastTimelineId = 0
-let lastOperationLogId = 0
-let lastNodes: TableState = { maxRowid: 0, maxUpdated: '', count: 0 }
-let lastLinks: TableState = { maxRowid: 0, maxUpdated: '', count: 0 }
-let unsubscribeActivity: (() => void) | null = null
+const scopes = ['timeline', 'nodes', 'links'] as const
+let stopCurrent: (() => void) | null = null
 
-function snapshotTable(db: Database.Database, table: 'nodes' | 'links'): TableState {
-  const r = db.prepare(
-    `SELECT MAX(rowid) as rowid, COALESCE(MAX(updated), '') as updated, COUNT(*) as cnt FROM ${table}`,
-  ).get() as { rowid: number | null; updated: string; cnt: number } | undefined
-  return {
-    maxRowid: r?.rowid ?? 0,
-    maxUpdated: r?.updated ?? '',
-    count: r?.cnt ?? 0,
-  }
+function snapshotTable(db: Database.Database, table: 'nodes' | 'links'): string {
+  const metrics = table === 'nodes'
+    ? 'TOTAL(heat), TOTAL(version), TOTAL(archived)'
+    : 'TOTAL(strength), TOTAL(deleted)'
+  // 单独取最大 rowid 和行数，SQLite 可直接定位末行并走快速计数。
+  return db.prepare(`
+    SELECT json_array(
+      (SELECT MAX(rowid) FROM ${table}), MAX(updated), (SELECT COUNT(*) FROM ${table}),
+      TOTAL(edit_seq), ${metrics}
+    ) FROM ${table}
+  `).pluck().get() as string
 }
 
-function maxId(db: Database.Database, table: 'timeline_events' | 'operation_log'): number {
-  return (db.prepare(`SELECT MAX(id) as v FROM ${table}`).get() as { v: number | null } | undefined)?.v ?? 0
-}
-
-function tablesDiffer(a: TableState, b: TableState): boolean {
-  return a.maxRowid !== b.maxRowid || a.maxUpdated !== b.maxUpdated || a.count !== b.count
-}
-
-/** 跑一次轮询并推送变更。pollDb 必须已初始化。 */
-function pollOnce(pollDb: Database.Database): void {
-  try {
-    const curTimeline = maxId(pollDb, 'timeline_events')
-    const curOperationLog = maxId(pollDb, 'operation_log')
-    const curNodes = snapshotTable(pollDb, 'nodes')
-    const curLinks = snapshotTable(pollDb, 'links')
-
-    const nodesChanged = tablesDiffer(lastNodes, curNodes)
-    const linksChanged = tablesDiffer(lastLinks, curLinks)
-    const timelineChanged = curTimeline !== lastTimelineId || curOperationLog !== lastOperationLogId
-
-    if (!timelineChanged && !nodesChanged && !linksChanged) {
-      return // 无变化
-    }
-
-    const scopes: string[] = []
-    if (timelineChanged) scopes.push('timeline')
-    if (nodesChanged) scopes.push('nodes')
-    if (linksChanged) scopes.push('links')
-
-    lastTimelineId = curTimeline
-    lastOperationLogId = curOperationLog
-    lastNodes = curNodes
-    lastLinks = curLinks
-
-    // 推送到所有可见窗口
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed() && win.isVisible()) {
-        win.webContents.send('data-changed', { scopes })
-      }
-    }
-  } catch {
-    // DB 短暂锁定时静默忽略，下次重试
-  }
-}
-
-function startInterval(pollDb: Database.Database): void {
-  if (timer) return
-  timer = setInterval(() => pollOnce(pollDb), POLL_INTERVAL_MS)
-}
-
-function stopInterval(): void {
-  if (timer) {
-    clearInterval(timer)
-    timer = null
-  }
+function readSnapshot(db: Database.Database, previous?: Snapshot): Snapshot {
+  return db.transaction(() => {
+    // data_version 跟踪其他连接，total_changes 覆盖降级到写连接时的本地写入。
+    // 版本和数据须在同一事务内读取，避免把旧内容缓存到新版本。
+    const revision = db.prepare(`
+      SELECT total_changes() || ':' || data_version || ':' || schema_version
+      FROM pragma_data_version, pragma_schema_version
+    `).pluck().get() as string
+    if (previous?.revision === revision) return previous
+    const timeline = db.prepare(`
+      SELECT json_array((SELECT MAX(id) FROM timeline_events), (SELECT MAX(id) FROM operation_log))
+    `).pluck().get() as string
+    return { revision, timeline, nodes: snapshotTable(db, 'nodes'), links: snapshotTable(db, 'links') }
+  })()
 }
 
 export function startDataWatcher(db: Database.Database): void {
-  if (watcherDb !== null || timer !== null) return // 已启动
+  if (stopCurrent) return // 降级连接在 idle 期间既没有独立连接也没有 timer，仍处于已启动状态。
 
-  // 用独立 readonly 连接轮询(M28 修复):传入的 db 是写连接,共享同一连接
-  // 池/锁队列;readonly 直接旁路写锁,WAL 模式下读永不阻塞写,反之亦然。
-  // 失败时降级回原 db,保留原有行为。
+  let pollDb: Database.Database
   try {
-    watcherDb = new Database(db.name, { readonly: true, fileMustExist: true })
+    pollDb = new Database(db.name, { readonly: true, fileMustExist: true })
   } catch {
-    watcherDb = null
+    pollDb = db
   }
-  const pollDb = watcherDb ?? db
 
-  // 初始化基线值
-  lastTimelineId = maxId(pollDb, 'timeline_events')
-  lastOperationLogId = maxId(pollDb, 'operation_log')
-  lastNodes = snapshotTable(pollDb, 'nodes')
-  lastLinks = snapshotTable(pollDb, 'links')
+  let latest: Snapshot | undefined
+  let readFailed = false
+  const sent = new WeakMap<BrowserWindow, Snapshot>()
+  const refresh = () => {
+    // 不缓存写连接尚可回滚的内容。首次读失败也保留订阅，下轮成功时完整刷新。
+    if (pollDb.inTransaction) return
+    try {
+      latest = readSnapshot(pollDb, latest)
+      readFailed = false
+    } catch (err) {
+      if (!readFailed) log.warn(`data snapshot failed, will retry: ${(err as Error).message}`)
+      readFailed = true
+    }
+  }
+  refresh()
+  const baseline = latest
 
-  // 跟随 activity-state:idle 时停 setInterval(SQL 没意义且会和 sync-client 抢 CPU),
-  // active 时立即跑一次让用户尽快看到积累的变化 + restart interval。
+  const poll = () => {
+    refresh()
+    const current = latest
+    if (!current) return
+    for (const win of BrowserWindow.getAllWindows()) {
+      const previous = sent.get(win) ?? baseline
+      if (previous === current) continue
+      try {
+        if (win.isDestroyed() || !win.isVisible()) continue
+        const changed = scopes.filter(scope => previous?.[scope] !== current[scope])
+        if (changed.length) win.webContents.send('data-changed', { scopes: changed })
+        sent.set(win, current)
+      } catch (err) {
+        log.warn(`data-changed delivery failed, will retry: ${(err as Error).message}`)
+      }
+    }
+  }
+
+  let timer: ReturnType<typeof setInterval> | null = null
+  const pause = () => {
+    if (timer) clearInterval(timer)
+    timer = null
+  }
   const activity = getActivityState()
-  if (activity.getState() === 'active') {
-    startInterval(pollDb)
-  }
-  unsubscribeActivity = activity.onChange((state) => {
+  if (activity.getState() === 'active') timer = setInterval(poll, POLL_INTERVAL_MS)
+  const unsubscribe = activity.onChange((state) => {
     if (state === 'idle') {
-      stopInterval()
+      pause()
     } else {
-      pollOnce(pollDb) // 立即一次,把 idle 期间积累的变更推给 renderer
-      startInterval(pollDb)
+      timer ??= setInterval(poll, POLL_INTERVAL_MS)
+      poll()
     }
   })
+  stopCurrent = () => {
+    unsubscribe()
+    pause()
+    if (pollDb !== db) {
+      try { pollDb.close() } catch (err) {
+        log.warn(`watcherDb close failed: ${(err as Error).message}`)
+      }
+    }
+  }
 }
 
 export function stopDataWatcher(): void {
-  if (unsubscribeActivity) {
-    unsubscribeActivity()
-    unsubscribeActivity = null
-  }
-  stopInterval()
-  if (watcherDb) {
-    // close 抛错通常意味着有未释放的 prepared statement(罕见但值得留痕迹,
-    // 比静默吞掉更有助于排查"为什么 db 行为怪")。仍继续置 null:错误不可恢复,
-    // 但下次 start 时会重开新连接。
-    try { watcherDb.close() } catch (err) {
-      log.warn(`watcherDb close failed: ${(err as Error).message}`)
-    }
-    watcherDb = null
-  }
+  stopCurrent?.()
+  stopCurrent = null
 }

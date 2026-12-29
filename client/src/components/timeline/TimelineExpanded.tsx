@@ -7,17 +7,32 @@ import { useResolvedNodes, type NodeMap } from '../../hooks/useResolvedNodes'
 
 /* ── helpers ────────────────────────────────────────────── */
 
-function safeJsonParse<T = unknown>(str: string | null, fallback: T): T {
-  if (!str) return fallback
-  try { return JSON.parse(str) as T } catch { return fallback }
+function parseRecord(str: string | null): Record<string, unknown> {
+  if (!str) return {}
+  try {
+    const value = JSON.parse(str)
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  } catch { return {} }
+}
+
+function textField(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
 }
 
 /** Extract ALL node IDs from both node_ids and detail fields */
 function collectNodeIds(
-  nodeIds: string[],
+  nodeIds: string | null,
   detail: Record<string, unknown>,
 ): string[] {
-  const set = new Set(nodeIds)
+  const set = new Set<string>()
+  if (nodeIds) {
+    try {
+      const ids = JSON.parse(nodeIds)
+      if (Array.isArray(ids)) {
+        for (const id of ids) if (typeof id === 'string' && id) set.add(id)
+      }
+    } catch { /* 历史事件的 node_ids 可能损坏，仍从 detail 解析。 */ }
+  }
   for (const key of ['node_id', 'source_id', 'target_id', 'crystal_id']) {
     const v = detail[key]
     if (typeof v === 'string' && v.length > 0) set.add(v)
@@ -63,8 +78,8 @@ function Desc({ text }: { text: string }) {
   return <p className="text-xs text-gray-300 leading-relaxed">{text}</p>
 }
 
-function Field({ label, value }: { label: string; value: string | undefined | null }) {
-  if (!value) return null
+function Field({ label, value }: { label: string; value: unknown }) {
+  if (!value || (typeof value !== 'string' && typeof value !== 'number')) return null
   return (
     <div className="text-xs">
       <span className="text-gray-500">{label}: </span>
@@ -99,11 +114,11 @@ interface DetailProps {
 
 function DigestDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailProps) {
   const { t } = useTranslation('timeline')
-  const tool = detail.tool as string | undefined
+  const tool = textField(detail.tool)
   return (
     <div className="space-y-1.5">
-      <Field label={t('expanded.summary')} value={detail.input_summary as string} />
-      <Field label={t('expanded.context')} value={detail.context as string} />
+      <Field label={t('expanded.summary')} value={detail.input_summary} />
+      <Field label={t('expanded.context')} value={detail.context} />
       <Field
         label={t('expanded.tool')}
         value={tool ? (SOURCE_TOOL_LABELS[tool] ?? tool) : undefined}
@@ -129,8 +144,8 @@ function AnnotateDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailProps) 
 
 function DedupMergeDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailProps) {
   const { t } = useTranslation('timeline')
-  const sourceId = detail.source_id as string | undefined
-  const targetId = detail.target_id as string | undefined
+  const sourceId = textField(detail.source_id)
+  const targetId = textField(detail.target_id)
   const sourceName = (sourceId && nodeMap?.[sourceId]?.title) || sourceId?.slice(0, 12)
   const targetName = (targetId && nodeMap?.[targetId]?.title) || targetId?.slice(0, 12)
   return (
@@ -263,9 +278,9 @@ function DivergentScanDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailPr
 
 function CrystalUpdateDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailProps) {
   const { t } = useTranslation('timeline')
-  const action = detail.action as string | undefined
-  const crystalId = detail.crystal_id as string | undefined
-  const summary = detail.summary as string | undefined
+  const action = textField(detail.action)
+  const crystalId = textField(detail.crystal_id)
+  const summary = textField(detail.summary)
   const analyzed = detail.analyzed as number | undefined
   const created = detail.crystals_created as number | undefined
 
@@ -321,11 +336,11 @@ function TagPromoteDetail({ detail }: DetailProps) {
 
 function RecallDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailProps) {
   const { t } = useTranslation('timeline')
-  const tool = detail.tool as string | undefined
+  const tool = textField(detail.tool)
   return (
     <div className="space-y-1.5">
-      <Field label={t('expanded.detail.recall_query')} value={detail.input_summary as string} />
-      <Field label={t('expanded.context')} value={detail.context as string} />
+      <Field label={t('expanded.detail.recall_query')} value={detail.input_summary} />
+      <Field label={t('expanded.context')} value={detail.context} />
       <Field
         label={t('expanded.tool')}
         value={tool ? (SOURCE_TOOL_LABELS[tool] ?? tool) : undefined}
@@ -337,10 +352,10 @@ function RecallDetail({ detail, nodeIds, nodeMap, onNodeClick }: DetailProps) {
 
 function ReconsolidationDetail({ detail, nodeMap, onNodeClick }: DetailProps) {
   const { t } = useTranslation('timeline')
-  const nodeId = detail.node_id as string | undefined
+  const nodeId = textField(detail.node_id)
   const version = detail.version != null ? String(detail.version) : undefined
-  const reason = (detail.reason ?? detail.change_reason) as string | undefined
-  const content = detail.content as string | undefined
+  const reason = detail.reason ?? detail.change_reason
+  const content = textField(detail.content)
   const nodeName = (nodeId && nodeMap?.[nodeId]?.title) || nodeId?.slice(0, 20)
 
   return (
@@ -374,13 +389,13 @@ function ReconsolidationDetail({ detail, nodeMap, onNodeClick }: DetailProps) {
 
 function Learning2Detail({ detail }: DetailProps) {
   const { t } = useTranslation('timeline')
-  const action = detail.action as string | undefined
+  const action = textField(detail.action)
   const strategy = detail.strategy as string ?? ''
   const param = detail.param as string ?? ''
   const oldVal = detail.old_value != null ? String(detail.old_value) : ''
   const newVal = detail.new_value != null ? String(detail.new_value) : ''
-  const reason = (detail.reason ?? detail.why) as string | undefined
-  const trend = detail.trend as string | undefined
+  const reason = textField(detail.reason ?? detail.why)
+  const trend = textField(detail.trend)
 
   if (action === 'rolled_back') {
     return (
@@ -518,19 +533,14 @@ export function TimelineExpanded({
   event: TimelineEvent
   onNodeClick: (id: string) => void
 }) {
-  const detail = useMemo(() => safeJsonParse<Record<string, unknown>>(event.detail, {}), [event.detail])
-  const rawNodeIds = useMemo(() => safeJsonParse<string[]>(event.node_ids, []), [event.node_ids])
-
-  const allNodeIds = useMemo(
-    () => collectNodeIds(rawNodeIds, detail),
-    [rawNodeIds, detail],
-  )
+  const detail = useMemo(() => parseRecord(event.detail), [event.detail])
+  const allNodeIds = useMemo(() => collectNodeIds(event.node_ids, detail), [event.node_ids, detail])
 
   const { nodeMap } = useResolvedNodes(allNodeIds, true)
 
   // Config: check for circuit breaker subtypes via title key
   if (event.type === 'config') {
-    const titleObj = safeJsonParse<{ key?: string }>(event.title, {})
+    const titleObj = parseRecord(event.title)
     if (titleObj.key === 'circuit_breaker_on') {
       return <CircuitBreakerOnDetail detail={detail} nodeIds={allNodeIds} nodeMap={nodeMap} onNodeClick={onNodeClick} />
     }

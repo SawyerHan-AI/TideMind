@@ -226,14 +226,19 @@ export function buildFolderPathMap(folders: AppleFolder[]): Map<number, string> 
   return cache;
 }
 
+// 正文、清单和计数必须采用相同的账户可见性。密码保护标记可能先于加密字段到达。
+const visibleNote = 'c.ZCRYPTOTAG IS NULL AND c.ZISPASSWORDPROTECTED IS NOT 1 AND c.ZMARKEDFORDELETION IS NOT 1';
+
 /**
  * 获取所有笔记（排除加密和已删除）。
  * @param accountZpks 可选，只返回指定账户的笔记
+ * @param includePending 完整同步也需要尚未下载正文的 UUID，以免当作删除。
  */
 export function listNotes(
   db: Database.Database,
   schema: SchemaVersion,
   accountZpks?: number[],
+  includePending = false,
 ): AppleNote[] {
   let sql = `
     SELECT
@@ -244,10 +249,10 @@ export function listNotes(
       c.ZISPASSWORDPROTECTED, c.ZMARKEDFORDELETION,
       n.ZDATA
     FROM ZICCLOUDSYNCINGOBJECT c
-    JOIN ZICNOTEDATA n ON c.ZNOTEDATA = n.Z_PK
-    WHERE n.ZDATA IS NOT NULL
-      AND (c.ZCRYPTOTAG IS NULL)
-      AND (c.ZMARKEDFORDELETION IS NOT 1)
+    LEFT JOIN ZICNOTEDATA n ON c.ZNOTEDATA = n.Z_PK
+    WHERE c.ZNOTEDATA IS NOT NULL
+      ${includePending ? '' : 'AND n.ZDATA IS NOT NULL'}
+      AND ${visibleNote}
   `;
   const params: unknown[] = [];
 
@@ -289,13 +294,14 @@ export function listNotes(
 }
 
 /**
- * 增量查询：返回修改时间晚于 since 的笔记。
+ * 增量查询：返回修改时间晚于 since 的笔记，以及同步较晚才到达的旧笔记。
  */
 export function listNotesModifiedSince(
   db: Database.Database,
   schema: SchemaVersion,
   since: number, // Core Data epoch
   accountZpks?: number[],
+  lateUuids: string[] = [],
 ): AppleNote[] {
   let sql = `
     SELECT
@@ -308,11 +314,11 @@ export function listNotesModifiedSince(
     FROM ZICCLOUDSYNCINGOBJECT c
     JOIN ZICNOTEDATA n ON c.ZNOTEDATA = n.Z_PK
     WHERE n.ZDATA IS NOT NULL
-      AND (c.ZCRYPTOTAG IS NULL)
-      AND (c.ZMARKEDFORDELETION IS NOT 1)
-      AND c.${schema.modificationDateCol} > ?
+      AND ${visibleNote}
+      AND (c.${schema.modificationDateCol} > ? ${lateUuids.length ? 'OR c.ZIDENTIFIER IN (SELECT value FROM json_each(?))' : ''})
   `;
   const params: unknown[] = [since];
+  if (lateUuids.length) params.push(JSON.stringify(lateUuids));
 
   if (accountZpks && accountZpks.length > 0) {
     const placeholders = accountZpks.map(() => '?').join(',');
@@ -370,7 +376,7 @@ export function preloadNoteTags(
     const noteZpksJson = JSON.stringify(noteZpks);
 
     const sql = `
-      SELECT ZDISPLAYTEXT, ZNOTE, ZNOTE1
+      SELECT ZDISPLAYTEXT, ZNOTE ${hasZNote1 ? ', ZNOTE1' : ''}
       FROM ZICCLOUDSYNCINGOBJECT
       WHERE ${noteJoinCol}
         AND ZTYPEUTI1 = ?
@@ -446,20 +452,20 @@ export function preloadNoteAttachmentTexts(
 
 /**
  * 轻量查询：只返回所有当前存在（非加密、非删除）笔记的 UUID 集合。
- * 用于增量同步时检测被用户删除的笔记。
+ * 正文未到达的记录仅保留 UUID，不进入增量版本表；正文恢复时按新增处理。
  */
 export function listAllNoteUuids(
   db: Database.Database,
   schema: SchemaVersion,
   accountZpks?: number[],
+  revisions?: Map<string, number>,
 ): Set<string> {
   let sql = `
-    SELECT c.ZIDENTIFIER
+    SELECT c.ZIDENTIFIER, c.${schema.modificationDateCol} AS modified, n.ZDATA IS NOT NULL AS available
     FROM ZICCLOUDSYNCINGOBJECT c
-    JOIN ZICNOTEDATA n ON c.ZNOTEDATA = n.Z_PK
-    WHERE n.ZDATA IS NOT NULL
-      AND (c.ZCRYPTOTAG IS NULL)
-      AND (c.ZMARKEDFORDELETION IS NOT 1)
+    LEFT JOIN ZICNOTEDATA n ON c.ZNOTEDATA = n.Z_PK
+    WHERE c.ZNOTEDATA IS NOT NULL
+      AND ${visibleNote}
   `;
   const params: unknown[] = [];
 
@@ -469,8 +475,12 @@ export function listAllNoteUuids(
     params.push(...accountZpks);
   }
 
-  const rows = db.prepare(sql).all(...params) as Array<{ ZIDENTIFIER: string }>;
-  return new Set(rows.map(r => r.ZIDENTIFIER));
+  const uuids = new Set<string>();
+  for (const row of db.prepare(sql).iterate(...params) as Iterable<{ ZIDENTIFIER: string; modified: number; available: number }>) {
+    uuids.add(row.ZIDENTIFIER);
+    if (row.available) revisions?.set(row.ZIDENTIFIER, row.modified);
+  }
+  return uuids;
 }
 
 /**
@@ -486,8 +496,7 @@ export function countNotes(
     FROM ZICCLOUDSYNCINGOBJECT c
     JOIN ZICNOTEDATA n ON c.ZNOTEDATA = n.Z_PK
     WHERE n.ZDATA IS NOT NULL
-      AND (c.ZCRYPTOTAG IS NULL)
-      AND (c.ZMARKEDFORDELETION IS NOT 1)
+      AND ${visibleNote}
   `;
   const params: unknown[] = [];
 

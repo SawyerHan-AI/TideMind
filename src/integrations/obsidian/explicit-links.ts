@@ -7,13 +7,12 @@ import { extractAliasesQuick } from './frontmatter.js';
 import { readVaultConfig } from './vault-config.js';
 import { classifyFiles } from './classifier.js';
 import { segmentContent } from './segmenter.js';
-import { retireNodeWithoutReplacement } from '../../db/node-lifecycle.js';
 import { getAllFileStates, computeContentHash } from './sync-state.js';
 import { safeReadVaultTextFileSync } from '../../utils/safe-fs.js';
 import { createLink, linkExists, deleteLink } from '../../db/links.js';
-import { updateNode } from '../../db/nodes.js';
-import { SqliteRepository } from '../../db/sqlite-repository.js';
-import { digest } from '../../tools/digest.js';
+import { clearTagNodeCache, createTagNodeScope, getOrCreateReferenceTag } from '../shared/property-promote.js';
+
+export { clearTagNodeCache as clearDanglingTagCache };
 
 interface NoteReferences {
   aliases: string[];
@@ -65,7 +64,7 @@ export function linksNeedRefresh(db: Database.Database, sourceId: string | undef
 export async function refreshObsidianLinks(db: Database.Database, vaultRoot: string, sourceId?: string, shouldStop?: () => boolean, offlinePaths: readonly string[] = []): Promise<{ created: number; dangling: number }> {
   const checkStopped = () => { if (shouldStop?.()) throw new Error('Obsidian 引用同步已停止'); };
   checkStopped();
-  clearDanglingTagCache();
+  clearTagNodeCache();
   const marker = `obsidian_explicit_links_v1_${sourceId ?? '__default__'}`;
   // A failure after writing some edges must remain retryable even if the note hashes did not change.
   db.prepare('DELETE FROM metadata WHERE key = ?').run(marker);
@@ -257,16 +256,23 @@ async function reconcileExplicitLinks(
         if (pageName.startsWith('/')) { dangling++; continue; }
         if (!pageName.trim()) continue;
         dangling++;
-        const tagId = await createDanglingTagNode(db, pageName, checkStopped);
-        const from = sourceNodeIds[0];
-        if (from !== tagId && !hasLink(from, tagId)) {
-          createLink(db, {
-            from_id: from, to_id: tagId,
-            relation: [{ type: 'tagged', confidence: 0.5 }],
-            strength: 0.7, note: `Obsidian 悬空引用: [[${pageName}]]`,
-            auto: true, status: 'pending',
-          });
-          created++;
+        checkStopped();
+        const scope = createTagNodeScope(db);
+        try {
+          const tagId = await getOrCreateReferenceTag(db, pageName, scope);
+          checkStopped();
+          const from = sourceNodeIds[0];
+          if (from !== tagId && !hasLink(from, tagId)) {
+            createLink(db, {
+              from_id: from, to_id: tagId,
+              relation: [{ type: 'tagged', confidence: 0.5 }],
+              strength: 0.7, note: `Obsidian 悬空引用: [[${pageName}]]`,
+              auto: true, status: 'pending',
+            });
+            created++;
+          }
+        } finally {
+          scope.finish();
         }
       }
     }
@@ -282,56 +288,4 @@ async function reconcileExplicitLinks(
     }
   }
   return { created, dangling };
-}
-
-// 悬空引用 tag 节点缓存
-// 注意：模块级 Map，必须在每次全量运行的入口清空，避免跨 vault / 跨轮次污染
-const danglingTagCache = new Map<string, string>();
-
-/** 清空悬空引用 tag 缓存（runInitialization / triggerFullRescan 入口调用） */
-export function clearDanglingTagCache(): void {
-  danglingTagCache.clear();
-}
-
-async function createDanglingTagNode(db: Database.Database, name: string, checkStopped: () => void): Promise<string> {
-  const repo = new SqliteRepository(db);
-  // cache key 与 DB 查询的大小写必须一致。原版用 lower-case 做 cache key 但 DB
-  // 查询用原始 case(content/title 大小写敏感精确匹配)→ `[[Foo]]` 和 `[[foo]]`
-  // 共享 cache 但分别命中 DB 两个不同节点,cache 第一次填啥后续就稳定指错一个。
-  // 对齐 property-promote.ts:42-49 的同模式修复。
-  const cacheKey = name.trim();
-  if (danglingTagCache.has(cacheKey)) return danglingTagCache.get(cacheKey)!;
-
-  const existing = db.prepare(
-    "SELECT id FROM nodes WHERE is_tag = 1 AND (content = ? OR title = ?) AND archived = 0 AND is_superseded = 0 LIMIT 1",
-  ).get(name, name) as { id: string } | undefined;
-
-  if (existing) {
-    danglingTagCache.set(cacheKey, existing.id);
-    return existing.id;
-  }
-
-  checkStopped();
-  const result = await digest(repo, {
-    content: name,
-    title: name,
-    source: { tool: 'obsidian' },
-    context: `Obsidian 悬空引用 tag: ${name}`,
-    tags: [name],
-    async: false,
-    // 身份由精确匹配 + 缓存负责（上方已查过 existing）
-    skipDedupMerge: true,
-  });
-
-  try { checkStopped(); } catch (err) {
-    for (const node of result.created_nodes ?? []) retireNodeWithoutReplacement(db, node.id);
-    throw err;
-  }
-  const nodeId = result.created_nodes?.[0]?.id;
-  if (nodeId) {
-    updateNode(db, nodeId, { is_tag: 1 });
-    danglingTagCache.set(cacheKey, nodeId);
-    return nodeId;
-  }
-  throw new Error('Obsidian reference did not produce a tag node');
 }

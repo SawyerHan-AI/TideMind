@@ -200,6 +200,16 @@ describe('runCliLLM model observations (design §5.3 / §5.4 / §7.1)', () => {
     expect(observation(state, PINNED)).toMatchObject({ lastOutcome: 'mismatch', actualModel: 'claude-haiku-4-5' });
   }, 30_000);
 
+  it('a failed retest cannot downgrade a pinned mismatch to a temporary cooldown', async () => {
+    const state = await setup();
+    await expect(run(state, PINNED, 'ACTUAL=claude-opus-4-1 x', 'background'))
+      .rejects.toMatchObject({ kind: 'model_mismatch' });
+    await expect(run(state, PINNED, 'QUOTA', 'connection_test')).rejects.toMatchObject({ kind: 'quota' });
+    expect(observation(state, PINNED)).toMatchObject({ lastOutcome: 'mismatch', actualModel: 'claude-opus-4-1' });
+    await expect(run(state, PINNED, 'ACTUAL=ECHO work', 'background')).rejects.toMatchObject({ kind: 'model_mismatch' });
+    expect(invocationCount(state)).toBe(2);
+  }, 30_000);
+
   it('a pinned background call with an unknown actual is a protocol success but no mismatch', async () => {
     const state = await setup();
     await expect(run(state, PINNED, 'NOMODEL hi', 'background')).resolves.toMatchObject({ actualModel: null });

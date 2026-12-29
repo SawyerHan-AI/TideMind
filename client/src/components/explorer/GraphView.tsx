@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState, useCallback, useMemo } from 'react'
+import { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 // d3 子包按需 import(perf-optimization-2026-05-17 P0-4):原 `import * as d3
 // from 'd3'` 拉整个 d3 主包 ~400KB,实际只用 force / zoom / selection / drag。
@@ -30,7 +30,7 @@ import { GraphToolbar } from './GraphToolbar'
 import { DERIVED_CATEGORY_COLORS, RELATION_COLORS, RELATION_LINE_STYLES } from '../../lib/constants'
 import { deriveCategory } from '../../lib/dimensions'
 import { brand, semantic } from '../../lib/tokens'
-import type { ExplorerFilter, GraphNodeData, GraphLinkData, StructureHole } from '../../lib/api'
+import type { ExplorerFilter, StructureHole } from '../../lib/api'
 
 /* ---------- types ---------- */
 
@@ -47,6 +47,7 @@ interface SimNode extends SimulationNodeDatum {
   id: string
   type: string
   content: string
+  title?: string | null
   heat: number
   refinement: number
   connectivity: number
@@ -59,6 +60,8 @@ interface SimNode extends SimulationNodeDatum {
   is_crystal: number
   is_tag: number
   is_meta: number
+  color: string
+  dimmedColor: string
   // d3 adds x, y, vx, vy, fx, fy
 }
 
@@ -74,6 +77,9 @@ interface SimLink extends SimulationLinkDatum<SimNode> {
   relation: LinkRelation[]
   strength: number
   status: string
+  color: string
+  highlightedColor: string
+  dash: number[]
 }
 
 /* ---------- helpers ---------- */
@@ -82,17 +88,19 @@ function nodeRadius(node: SimNode): number {
   return 4 + Math.min(node.connectivity * 2, 12)
 }
 
-function primaryRelationType(relation: LinkRelation[]): string {
-  if (!Array.isArray(relation) || relation.length === 0) return 'analogous'
-  return relation.reduce((best, r) => r.confidence > best.confidence ? r : best, relation[0]).type
-}
-
-function lineDashForRelation(relation: LinkRelation[]): number[] {
-  const relType = primaryRelationType(relation)
-  const style = RELATION_LINE_STYLES[relType] ?? 'dashed'
-  if (style === 'dashed') return [5, 5]
-  if (style === 'dotted') return [2, 2]
-  return [] // solid
+// Link colors and dash patterns do not change during the simulation.
+function linkStyle(relation: LinkRelation[]) {
+  const valid = Array.isArray(relation) ? relation.filter(r => r && typeof r.type === 'string') : []
+  const type = valid.length
+    ? valid.reduce((best, r) => r.confidence > best.confidence ? r : best).type
+    : 'analogous'
+  const color = RELATION_COLORS[type] ?? RELATION_COLORS.analogous
+  const style = RELATION_LINE_STYLES[type] ?? 'dashed'
+  return {
+    color: hexWithAlpha(color, 0.4),
+    highlightedColor: hexWithAlpha(color, 0.8),
+    dash: style === 'dashed' ? [5, 5] : style === 'dotted' ? [2, 2] : [],
+  }
 }
 
 function truncate(s: string, len: number): string {
@@ -112,7 +120,7 @@ function drawStar(ctx: CanvasRenderingContext2D, cx: number, cy: number, r: numb
 
 /* ---------- component ---------- */
 
-export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGraphLimitChange }: GraphViewProps) {
+export function GraphView({ filter, selectedId: detailId, onSelect, graphLimit = 500, onGraphLimitChange }: GraphViewProps) {
   const { t } = useTranslation('explorer')
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -121,21 +129,18 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
   const nodesRef = useRef<SimNode[]>([])
   const linksRef = useRef<SimLink[]>([])
   const sizeRef = useRef({ width: 0, height: 0 })
+  const labelColors = useRef({ primary: 'currentColor', secondary: 'currentColor' })
   const rafRef = useRef<number>(0)
   const zoomBehaviorRef = useRef<ZoomBehavior<HTMLCanvasElement, unknown> | null>(null)
   const draggedNodeRef = useRef<SimNode | null>(null)
-  // track mounted state to guard async setState calls
-  const mountedRef = useRef(true)
-  useEffect(() => {
-    return () => { mountedRef.current = false }
-  }, [])
+  const pathRequest = useRef(0)
 
   // toolbar state
   const [neighborhoodDepth, setNeighborhoodDepth] = useState(0)
   const [pathMode, setPathMode] = useState(false)
   const [pathFrom, setPathFrom] = useState<string | null>(null)
   const [showStructureHoles, setShowStructureHoles] = useState(false)
-  const [connectivityThreshold, setConnectivityThreshold] = useState(0)
+  const [requestedThreshold, setConnectivityThreshold] = useState(0)
   const [highlightedPath, setHighlightedPath] = useState<Set<string>>(new Set())
   const [structureHoles, setStructureHoles] = useState<StructureHole[]>([])
 
@@ -151,17 +156,34 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
   // 节点上限(500/2000)时 IPC 不重取,图始终是初次的节点数,性能优化的限流控件失效。
   // 注:deps 只列 filter 各字段而非 filter 对象本身,因为父组件每次渲染都会
   // 新建 filter 对象引用 — 若依赖 filter,IPC 会被不必要地重取。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   const fetchGraph = useCallback(() => window.api.nodes.graph(filter), [
     filter.type, filter.tags, filter.heatMin, filter.heatMax, filter.search,
     filter.archived, filter.sortBy, filter.sortDir,
     filter.createdAfter, filter.createdBefore,
     filter.graphLimit,
   ])
-  const { data: graphData } = useIPC(fetchGraph, rev)
-
-  // fetch structure holes when toggled
+  // 换查询或关闭路径工具时，旧图上的请求和起点都不应影响新图。
   useEffect(() => {
+    setPathFrom(null)
+    setHighlightedPath(path => path.size ? new Set() : path)
+    return () => { pathRequest.current++ }
+  }, [fetchGraph])
+  const { data, error } = useIPC(fetchGraph, rev)
+  // 参数不合法时 IPC 会返回结构化错误，不能把它当成图数据迭代。
+  const graphData = data && Array.isArray(data.nodes) && Array.isArray(data.links) ? data : null
+  const maxConnectivity = useMemo(() =>
+    graphData?.nodes.reduce((max, node) => Math.max(max, node.connectivity), 0) ?? 0, [graphData])
+  const connectivityThreshold = Math.min(requestedThreshold, maxConnectivity)
+  // 详情可以来自列表或外部链接。图上没有这个节点时，不用它裁剪整张图。
+  const selectedId = useMemo(() => {
+    if (!detailId) return null
+    const selected = graphData?.nodes.find(node => node.id === detailId)
+    return selected && selected.connectivity >= connectivityThreshold ? detailId : null
+  }, [graphData, detailId, connectivityThreshold])
+
+  // Start the async read as soon as the toggle or Worker notification commits.
+  // This does not wait for the Worker or perform graph computation on the UI thread.
+  useLayoutEffect(() => {
     if (showStructureHoles) {
       let cancelled = false
       window.api.nodes.structureHoles(10)
@@ -169,7 +191,7 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
         .catch(() => { if (!cancelled) setStructureHoles([]) })
       return () => { cancelled = true }
     } else {
-      setStructureHoles([])
+      setStructureHoles(previous => previous.length ? [] : previous)
     }
     // structureHolesRev:后台 worker 预计算完成后 emit 的 data-changed 会 bump 它,
     // 触发本 effect 重取(冷启首次 cache miss 返回空之后的自动刷新)。
@@ -191,18 +213,15 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
   // compute N-hop neighborhood of selected node
   const neighborhoodSet = useMemo(() => {
     if (!selectedId || neighborhoodDepth === 0) return null
-    const visited = new Set<string>()
+    const visited = new Set([selectedId])
     let frontier = [selectedId]
-    for (let d = 0; d <= neighborhoodDepth; d++) {
+    for (let d = 0; d < neighborhoodDepth && frontier.length; d++) {
       const next: string[] = []
-      for (const nid of frontier) {
-        if (visited.has(nid)) continue
-        visited.add(nid)
-        const neighbors = adjacency.get(nid)
-        if (neighbors) {
-          for (const nb of neighbors) {
-            if (!visited.has(nb)) next.push(nb)
-          }
+      for (const id of frontier) {
+        for (const neighbor of adjacency.get(id) ?? []) {
+          if (visited.has(neighbor)) continue
+          visited.add(neighbor)
+          next.push(neighbor)
         }
       }
       frontier = next
@@ -216,10 +235,13 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     return adjacency.get(selectedId) ?? new Set<string>()
   }, [selectedId, adjacency])
 
-  const maxConnectivity = useMemo(() => {
-    if (!graphData) return 0
-    return Math.max(0, ...graphData.nodes.map(n => n.connectivity))
-  }, [graphData])
+  // 所有画布操作共用一套可见性规则，隐藏节点也不能命中或影响缩放边界。
+  const isVisible = useCallback((node: SimNode) => {
+    return node.connectivity >= connectivityThreshold && (!neighborhoodSet || neighborhoodSet.has(node.id))
+  }, [connectivityThreshold, neighborhoodSet])
+
+  const holeNodeIds = useMemo(() =>
+    new Set(structureHoles.flatMap(hole => [hole.nodeA, hole.nodeB])), [structureHoles])
 
   // O(1) lookup map for nodes — rebuilt when simulation nodes change
   const nodesByIdRef = useRef<Map<string, SimNode>>(new Map())
@@ -239,28 +261,17 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     ctx.save()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, width, height)
+    if (!graphData) {
+      ctx.restore()
+      return
+    }
     ctx.translate(transform.x, transform.y)
     ctx.scale(transform.k, transform.k)
 
     const nodes = nodesRef.current
     const links = linksRef.current
     const pathSet = highlightedPath
-    const holeNodeIds = new Set<string>()
-    for (const h of structureHoles) {
-      holeNodeIds.add(h.nodeA)
-      holeNodeIds.add(h.nodeB)
-    }
-
-    // Determine visibility — O(1) via Map
     const nodesById = nodesByIdRef.current
-    const isVisible = (id: string): boolean => {
-      if (connectivityThreshold > 0) {
-        const n = nodesById.get(id)
-        if (n && n.connectivity < connectivityThreshold) return false
-      }
-      if (neighborhoodSet && !neighborhoodSet.has(id)) return false
-      return true
-    }
 
     // Draw structure hole dashed lines
     if (structureHoles.length > 0) {
@@ -268,9 +279,9 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
       ctx.lineWidth = 1.5
       ctx.setLineDash([4, 4])
       for (const hole of structureHoles) {
-        const a = nodes.find(n => n.id === hole.nodeA)
-        const b = nodes.find(n => n.id === hole.nodeB)
-        if (a && b && a.x != null && a.y != null && b.x != null && b.y != null) {
+        const a = nodesById.get(hole.nodeA)
+        const b = nodesById.get(hole.nodeB)
+        if (a && b && isVisible(a) && isVisible(b) && a.x != null && a.y != null && b.x != null && b.y != null) {
           ctx.beginPath()
           ctx.moveTo(a.x, a.y)
           ctx.lineTo(b.x, b.y)
@@ -281,22 +292,22 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     }
 
     // Draw links
+    let lastDash: number | undefined
     for (const link of links) {
       const source = link.source as SimNode
       const target = link.target as SimNode
       if (source.x == null || source.y == null || target.x == null || target.y == null) continue
-      if (!isVisible(source.id) || !isVisible(target.id)) continue
+      if (!isVisible(source) || !isVisible(target)) continue
 
       const inPath = pathSet.size > 0 && pathSet.has(source.id) && pathSet.has(target.id)
       const baseThickness = 1 + link.strength * 3
       const thickness = inPath ? baseThickness * 2 : baseThickness
-      const relType = primaryRelationType(link.relation)
-      const baseColor = RELATION_COLORS[relType] ?? RELATION_COLORS.analogous
-      const alpha = inPath ? 0.8 : 0.4
-
       ctx.beginPath()
-      ctx.setLineDash(lineDashForRelation(link.relation))
-      ctx.strokeStyle = hexWithAlpha(baseColor, alpha)
+      if (lastDash !== link.dash[0]) {
+        ctx.setLineDash(link.dash)
+        lastDash = link.dash[0]
+      }
+      ctx.strokeStyle = inPath ? link.highlightedColor : link.color
       ctx.lineWidth = thickness
       ctx.moveTo(source.x, source.y)
       ctx.lineTo(target.x, target.y)
@@ -308,7 +319,7 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     const showLabelsZoom = transform.k > 1.2
     for (const node of nodes) {
       if (node.x == null || node.y == null) continue
-      if (!isVisible(node.id)) continue
+      if (!isVisible(node)) continue
 
       const r = nodeRadius(node)
       const isSelected = node.id === selectedId
@@ -316,19 +327,18 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
       const isHoleNode = holeNodeIds.has(node.id)
 
       // opacity: if something is selected, dim nodes outside the active neighborhood
-      let alpha = 0.3 + node.heat * 0.7
+      let dimmed = false
       if (selectedId) {
         const inNeighborhood = neighborhoodSet
           ? neighborhoodSet.has(node.id)  // N-hop mode: use full depth set
           : isNeighbor                     // default: 1-hop neighbors
-        if (!isSelected && !inNeighborhood) alpha *= 0.3
+        dimmed = !isSelected && !inNeighborhood
       }
 
       // node circle
       ctx.beginPath()
       ctx.arc(node.x, node.y, r, 0, Math.PI * 2)
-      const cat = deriveCategory(node.specificity ?? 0.5, node.subjectivity ?? 0.5, node.actuality ?? 0.5)
-      ctx.fillStyle = hexWithAlpha(DERIVED_CATEGORY_COLORS[cat] ?? semantic.gray, alpha)
+      ctx.fillStyle = dimmed ? node.dimmedColor : node.color
       ctx.fill()
 
       // selected ring
@@ -360,7 +370,7 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
 
       // keystone star
       if (node.is_keystone) {
-        ctx.fillStyle = hexWithAlpha('#fbbf24', alpha)
+        ctx.fillStyle = hexWithAlpha('#fbbf24', (0.3 + node.heat * 0.7) * (dimmed ? 0.3 : 1))
         drawStar(ctx, node.x + r + 4, node.y - r - 2, 4)
         ctx.fill()
       }
@@ -378,16 +388,16 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
 
       // labels: show for selected, neighbors, or when zoomed in
       if (isSelected || isNeighbor || showLabelsZoom) {
-        ctx.fillStyle = `rgba(255, 255, 255, ${isSelected || isNeighbor ? 0.9 : 0.5})`
+        ctx.fillStyle = isSelected || isNeighbor ? labelColors.current.primary : labelColors.current.secondary
         ctx.font = '10px ui-sans-serif, system-ui, sans-serif'
         ctx.textAlign = 'center'
         ctx.textBaseline = 'top'
-        ctx.fillText(truncate(node.content, 10), node.x, node.y + r + 3)
+        ctx.fillText(truncate(node.content || node.title || '', 10), node.x, node.y + r + 3)
       }
     }
 
     ctx.restore()
-  }, [selectedId, selectedNeighbors, highlightedPath, neighborhoodSet, connectivityThreshold, structureHoles, pathFrom])
+  }, [graphData, selectedId, selectedNeighbors, highlightedPath, neighborhoodSet, isVisible, structureHoles, holeNodeIds, pathFrom])
 
   /*
    * KEY FIX: use a ref so simulation ticks / zoom / resize always call
@@ -409,41 +419,40 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     }
   }, [])
 
-  // Re-render when visual state changes
-  useEffect(() => {
-    scheduleRender()
-  }, [render]) // render changes when any visual dep changes; scheduleRender is stable
-
   /* ---- Convert raw data into SimNode/SimLink, preserving positions ---- */
-  useEffect(() => {
-    if (!graphData) return
-
-    const oldPositions = new Map<string, { x: number; y: number }>()
-    for (const n of nodesRef.current) {
-      if (n.x != null && n.y != null) oldPositions.set(n.id, { x: n.x, y: n.y })
+  useLayoutEffect(() => {
+    if (!graphData) {
+      simulationRef.current?.stop()
+      return
     }
 
     const nodes: SimNode[] = graphData.nodes.map(n => {
-      const old = oldPositions.get(n.id)
+      const old = nodesByIdRef.current.get(n.id)
+      const cat = deriveCategory(n.specificity ?? 0.5, n.subjectivity ?? 0.5, n.actuality ?? 0.5)
+      const base = DERIVED_CATEGORY_COLORS[cat] ?? semantic.gray
+      const alpha = 0.3 + n.heat * 0.7
       return {
         ...n,
+        color: hexWithAlpha(base, alpha),
+        dimmedColor: hexWithAlpha(base, alpha * 0.3),
         x: old?.x ?? sizeRef.current.width / 2 + (Math.random() - 0.5) * 200,
         y: old?.y ?? sizeRef.current.height / 2 + (Math.random() - 0.5) * 200,
       }
     })
 
-    const nodeIds = new Set(nodes.map(n => n.id))
+    const nodesById = new Map(nodes.map(n => [n.id, n]))
     const links: SimLink[] = graphData.links
-      .filter(l => nodeIds.has(l.from_id) && nodeIds.has(l.to_id))
+      .filter(l => nodesById.has(l.from_id) && nodesById.has(l.to_id))
       .map(l => ({
         ...l,
-        source: l.from_id as any,
-        target: l.to_id as any,
+        ...linkStyle(l.relation),
+        source: l.from_id,
+        target: l.to_id,
       }))
 
     nodesRef.current = nodes
     linksRef.current = links
-    nodesByIdRef.current = new Map(nodes.map(n => [n.id, n]))
+    nodesByIdRef.current = nodesById
 
     const { width, height } = sizeRef.current
 
@@ -481,6 +490,13 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     simulationRef.current = sim
   }, [graphData, scheduleRender])
 
+  // React has committed a visual change. Draw it before paint instead of
+  // waiting for an additional frame. D3 ticks and zoom still coalesce via RAF.
+  useLayoutEffect(() => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    render()
+  }, [render])
+
   // simulation 只在组件 unmount 时销毁(见上方 P2-2 注释)
   useEffect(() => {
     return () => {
@@ -514,39 +530,28 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
       scheduleRender()
     }
 
+    // Canvas 不会像 DOM 文字一样随主题重绘。只在主题变化时读取 CSS，避免每帧强制布局。
+    const updateColors = () => {
+      const style = getComputedStyle(canvas)
+      labelColors.current = {
+        primary: style.getPropertyValue('--fg-primary').trim() || 'currentColor',
+        secondary: style.getPropertyValue('--fg-secondary').trim() || 'currentColor',
+      }
+      scheduleRender()
+    }
+    const theme = new MutationObserver(updateColors)
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
     const observer = new ResizeObserver(resizeCanvas)
     observer.observe(container)
+    updateColors()
     resizeCanvas()
 
-    return () => observer.disconnect()
-  }, [scheduleRender])
-
-  /* ---- Zoom/pan behavior ---- */
-  useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-
-    const zoom = d3Zoom<HTMLCanvasElement, unknown>()
-      .scaleExtent([0.1, 8])
-      .on('zoom', (event: D3ZoomEvent<HTMLCanvasElement, unknown>) => {
-        transformRef.current = event.transform
-        scheduleRender() // stable ref, always calls latest render
-      })
-
-    zoomBehaviorRef.current = zoom
-    const sel = select(canvas)
-    sel.call(zoom)
-
-    // Disable default double-click zoom (we handle it ourselves)
-    sel.on('dblclick.zoom', null)
-
-    return () => {
-      sel.on('.zoom', null)
-    }
+    return () => { observer.disconnect(); theme.disconnect() }
   }, [scheduleRender])
 
   /* ---- Hit test ---- */
   const hitTest = useCallback((px: number, py: number): SimNode | null => {
+    if (!graphData) return null
     const t = transformRef.current
     const x = (px - t.x) / t.k
     const y = (py - t.y) / t.k
@@ -555,14 +560,14 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     const nodes = nodesRef.current
     for (let i = nodes.length - 1; i >= 0; i--) {
       const node = nodes[i]
-      if (node.x == null || node.y == null) continue
+      if (node.x == null || node.y == null || !isVisible(node)) continue
       const r = nodeRadius(node) + 2
       const dx = node.x - x
       const dy = node.y - y
       if (dx * dx + dy * dy <= r * r) return node
     }
     return null
-  }, [])
+  }, [graphData, isVisible])
 
   /* ---- Click (via pointerup to avoid D3 drag suppression) ---- */
   const pointerDownRef = useRef<{ x: number; y: number; time: number } | null>(null)
@@ -592,13 +597,14 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
 
       if (node) {
         if (pathMode) {
+          const request = ++pathRequest.current
           if (!pathFrom) {
+            setHighlightedPath(new Set())
             setPathFrom(node.id)
           } else {
-            // find path
             window.api.nodes.path(pathFrom, node.id)
-              .then(result => { if (mountedRef.current) setHighlightedPath(new Set(result.path)) })
-              .catch(() => { if (mountedRef.current) setHighlightedPath(new Set()) })
+              .then(result => { if (request === pathRequest.current) setHighlightedPath(new Set(result.path)) })
+              .catch(() => { if (request === pathRequest.current) setHighlightedPath(new Set()) })
             setPathFrom(null)
             // Keep pathMode on so user can see the result and toggle off manually
           }
@@ -629,12 +635,10 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     if (!canvas) return
     const sel = select(canvas)
 
-    const drag = d3Drag<HTMLCanvasElement, unknown>()
+    const drag = d3Drag<HTMLCanvasElement, unknown, { x: number; y: number; node: SimNode } | null>()
+      .container(canvas)
       .subject((event) => {
-        const rect = canvas.getBoundingClientRect()
-        const px = event.sourceEvent.clientX - rect.left
-        const py = event.sourceEvent.clientY - rect.top
-        const node = hitTest(px, py)
+        const node = hitTest(event.x, event.y)
         if (node) {
           // Return the node as subject with screen coords for d3
           const t = transformRef.current
@@ -643,7 +647,7 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
         return null
       })
       .on('start', (event) => {
-        const node = (event.subject as any).node as SimNode
+        const node: SimNode = event.subject.node
         // Don't restart simulation here — wait for actual drag movement
         node.fx = node.x
         node.fy = node.y
@@ -668,12 +672,20 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
         draggedNodeRef.current = null
       })
 
-    sel.call(drag as any)
+    // d3-zoom 会截断 mousedown 的后续监听。先尝试拖拽节点，空白处再交给平移。
+    const zoom = d3Zoom<HTMLCanvasElement, unknown>()
+      .scaleExtent([0.1, 8])
+      .on('zoom', (event: D3ZoomEvent<HTMLCanvasElement, unknown>) => {
+        transformRef.current = event.transform
+        scheduleRender()
+      })
+    zoomBehaviorRef.current = zoom
+    sel.call(drag).call(zoom).on('dblclick.zoom', null)
 
     return () => {
-      sel.on('.drag', null)
+      sel.on('.drag', null).on('.zoom', null)
     }
-  }, [hitTest])
+  }, [hitTest, scheduleRender])
 
   /* ---- Double-click: center on node ---- */
   useEffect(() => {
@@ -721,11 +733,11 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     const canvas = canvasRef.current
     if (!canvas || !zoomBehaviorRef.current) return
     const nodes = nodesRef.current
-    if (nodes.length === 0) return
+    if (!graphData || nodes.length === 0) return
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
     for (const n of nodes) {
-      if (n.x == null || n.y == null) continue
+      if (n.x == null || n.y == null || !isVisible(n)) continue
       const r = nodeRadius(n)
       minX = Math.min(minX, n.x - r)
       minY = Math.min(minY, n.y - r)
@@ -739,6 +751,7 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
     const padding = 40
     const gw = maxX - minX || 1
     const gh = maxY - minY || 1
+    if (width <= padding * 2 || height <= padding * 2) return
     const scale = Math.min((width - padding * 2) / gw, (height - padding * 2) / gh, 4)
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
@@ -747,17 +760,13 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
 
     const newTransform = zoomIdentity.translate(tx, ty).scale(scale)
     select(canvas).transition().duration(500).call(zoomBehaviorRef.current.transform, newTransform)
-  }, [])
+  }, [graphData, isVisible])
 
   const handlePathModeToggle = useCallback(() => {
-    setPathMode(m => {
-      if (m) {
-        // turning off
-        setPathFrom(null)
-        setHighlightedPath(new Set())
-      }
-      return !m
-    })
+    pathRequest.current++
+    setPathFrom(null)
+    setHighlightedPath(new Set())
+    setPathMode(m => !m)
   }, [])
 
   return (
@@ -788,7 +797,9 @@ export function GraphView({ filter, selectedId, onSelect, graphLimit = 500, onGr
       {/* Loading indicator */}
       {!graphData && (
         <div className="absolute inset-0 flex items-center justify-center">
-          <div className="text-gray-500 text-sm">{t('explorer:graph.loading')}</div>
+          <div className="text-gray-500 text-sm">
+            {error || data ? t('common:errors.somethingWentWrong') : t('explorer:graph.loading')}
+          </div>
         </div>
       )}
       {graphData && graphData.nodes.length === 0 && (

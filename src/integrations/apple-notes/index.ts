@@ -1,7 +1,7 @@
 // ============================================================
 // Apple Notes 适配器入口
 //
-// 轮询 NoteStore.sqlite 的 mtime，增量同步变更笔记。
+// 轮询 NoteStore.sqlite 和 WAL，增量同步变更笔记。
 // 与 Logseq/Obsidian 的关键差异：
 // - 数据源是 SQLite 数据库而非文件系统目录
 // - 不用 fs.watch，用 setInterval 轮询
@@ -15,7 +15,6 @@ import { clearTagNodeCache } from '../shared/property-promote.js';
 import { logTimelineEvent } from '../../db/log.js';
 import { updateLastSynced } from '../shared/note-sources.js';
 import { archiveNodeWithVectors } from '../../db/node-lifecycle.js';
-import { SourceSyncLock } from '../shared/source-sync-lock.js';
 import {
   openNoteStoreDb,
   detectSchemaVersion,
@@ -38,13 +37,26 @@ const log = createLogger('apple-notes');
 
 // ======== 多实例状态 ========
 
-const pollingTimers = new Map<string, NodeJS.Timeout>();
-const lastDbMtimes = new Map<string, number>();
-const lastSyncTimestamps = new Map<string, number>(); // Core Data epoch
-/** 已被显式停止的源 ID，避免首次同步后仍启动轮询 */
-const stoppedSources = new Set<string>();
-/** 正在执行 runSync 的源 ID，用于防止 pollForChanges 与其并发 */
-const syncLock = new SourceSyncLock();
+// 每次启动捕获独立实例。重启只会创建新实例，不能把旧队列的 stopped 改回 false。
+interface AppleSource {
+  start?: { db: Database.Database; path: string; interval: number; ready: Promise<void> };
+  timer?: NodeJS.Timeout;
+  work?: Promise<void>;
+  stopped?: boolean;
+  checkpoint?: { version?: string; since: number; revisions: Map<string, number> };
+}
+const sources = new Map<string, AppleSource>();
+
+/** 首扫、手动重扫与轮询共用一条串行链。停止时等待链尾，排队期间不再接纳新轮询。 */
+function enqueue(source: AppleSource, run: () => Promise<void>): Promise<void> {
+  const work = (source.work ?? Promise.resolve()).then(() => {
+    if (!source.stopped) return run();
+  }).finally(() => {
+    if (source.work === work) source.work = undefined;
+  });
+  source.work = work;
+  return work;
+}
 
 // ======== 入口函数 ========
 
@@ -56,81 +68,75 @@ const syncLock = new SourceSyncLock();
  * @param sourcePath - 格式：/path/to/NoteStore.sqlite?accounts=1,3
  * @param pollInterval - 轮询间隔（秒），默认 60
  */
-export async function startAppleNotesSource(
+export function startAppleNotesSource(
   db: Database.Database,
   sourceId: string,
   sourcePath: string,
   pollInterval?: number,
 ): Promise<void> {
-  const { dbPath, accountZpks } = parseAccountsFromPath(sourcePath);
+  const interval = pollInterval ?? DEFAULT_POLL_INTERVAL;
+  const existing = sources.get(sourceId)?.start;
+  if (existing?.db === db && existing.path === sourcePath && existing.interval === interval) return existing.ready;
 
-  if (!fs.existsSync(dbPath)) {
-    log.error(`NoteStore.sqlite 不存在: ${dbPath} (source=${sourceId})`);
-    return;
-  }
+  // 首次 await 前先登记。即使还在等旧队列退出或预加载 protobuf，stopAll 也能取消。
+  const source: AppleSource = { work: stopAppleNotesSource(sourceId) };
+  sources.set(sourceId, source);
+  const ready = enqueue(source, async () => {
+    const { dbPath, accountZpks } = parseAccountsFromPath(sourcePath);
+    if (!fs.existsSync(dbPath)) {
+      log.error(`NoteStore.sqlite 不存在: ${dbPath} (source=${sourceId})`);
+      return;
+    }
 
-  // 清除历史 stopped 标记（例如 unarchive 后重新启动）
-  stoppedSources.delete(sourceId);
+    log.info(`初始化 Apple Notes 集成: ${dbPath} (source=${sourceId}, accounts=${accountZpks?.join(',') ?? 'all'})`);
+    ensureSyncSchema(db);
+    await initProto();
+    if (source.stopped) return;
 
-  log.info(`初始化 Apple Notes 集成: ${dbPath} (source=${sourceId}, accounts=${accountZpks?.join(',') ?? 'all'})`);
+    try {
+      await runSync(db, dbPath, accountZpks, sourceId, source);
+    } catch (err) {
+      if (source.stopped) throw err;
+      // 首扫失败仍启动轮询，用户修正问题后下次 tick 会重试。
+      log.error(`Apple Notes 首次同步失败 (source=${sourceId}):`, (err as Error).message);
+    }
+    if (source.stopped) return;
 
-  // 1. 确保同步表存在
-  ensureSyncSchema(db);
-
-  // 2. 预加载 protobuf 定义
-  await initProto();
-
-  // 3. 首次同步 + 启动轮询（顺序执行，避免竞态）
-  //    runSync 完成后才启动 setInterval，防止首次扫描尚未结束时
-  //    轮询并发调用 processNoteQueue 造成进度混乱和重复处理
-  //    注意：必须 await runSync 完成后再注册 timer，否则外层 await 会在首次同步尚未开始时就 resolve，
-  //    造成调用方误以为启动已就绪。
-  try {
-    await runSync(db, dbPath, accountZpks, sourceId);
-  } catch (err) {
-    log.error(`Apple Notes 首次同步失败 (source=${sourceId}):`, (err as Error).message);
-    // 不 rethrow：即使首次同步失败也启动轮询，用户修正问题后下次 tick 会重试
-  }
-
-  // 启动轮询前检查源是否已被停止（避免 stopAppleNotesSource 后仍然启动）
-  if (!stoppedSources.has(sourceId)) {
-    const interval = (pollInterval ?? DEFAULT_POLL_INTERVAL) * 1000;
-    const timer = setInterval(() => {
-      const work = pollForChanges(db, dbPath, accountZpks, sourceId).catch(err =>
+    source.timer = setInterval(() => {
+      if (source.stopped || source.work) return;
+      const work = enqueue(source, () => pollForChanges(db, dbPath, accountZpks, sourceId, source)).catch(err =>
         log.error(`Apple Notes 轮询失败 (source=${sourceId}):`, (err as Error).message),
       );
       void trackBackgroundWork(work);
-    }, interval);
-    pollingTimers.set(sourceId, timer);
-    log.info(`Apple Notes 轮询已启动: 每 ${pollInterval ?? DEFAULT_POLL_INTERVAL} 秒 (source=${sourceId})`);
-  }
+    }, interval * 1000);
+    log.info(`Apple Notes 轮询已启动: 每 ${interval} 秒 (source=${sourceId})`);
+  }).finally(() => {
+    // 路径缺失或初始化失败时可按相同配置重试。
+    if (!source.timer) source.start = undefined;
+  });
+  source.start = { db, path: sourcePath, interval, ready };
+  return ready;
 }
 
-/**
- * 停止指定源的轮询
- */
-export function stopAppleNotesSource(sourceId: string): void {
-  stoppedSources.add(sourceId);
-  const timer = pollingTimers.get(sourceId);
-  if (timer) {
-    clearInterval(timer);
-    pollingTimers.delete(sourceId);
+/** 同步取消，返回的 promise 在已进入的队列及其补偿操作都退出后才完成。 */
+export function stopAppleNotesSource(sourceId: string): Promise<void> {
+  const source = sources.get(sourceId);
+  if (!source) {
+    sources.set(sourceId, { stopped: true });
+    return Promise.resolve();
   }
-  lastDbMtimes.delete(sourceId);
-  lastSyncTimestamps.delete(sourceId);
+  source.stopped = true;
+  if (source.timer) clearInterval(source.timer);
+  source.timer = undefined;
+  source.start = undefined;
+  source.checkpoint = undefined;
+  return source.work ?? Promise.resolve();
 }
 
-/**
- * 停止所有 Apple Notes 实例
- */
-export function stopAppleNotesIntegration(): void {
-  for (const [sourceId, timer] of pollingTimers.entries()) {
-    stoppedSources.add(sourceId);
-    clearInterval(timer);
-    pollingTimers.delete(sourceId);
-  }
-  lastDbMtimes.clear();
-  lastSyncTimestamps.clear();
+export async function stopAppleNotesIntegration(): Promise<void> {
+  const results = await Promise.allSettled([...sources.keys()].map(stopAppleNotesSource));
+  const errors = results.filter(r => r.status === 'rejected').map(r => r.reason);
+  if (errors.length) throw new AggregateError(errors, 'Apple Notes 停止失败');
 }
 
 /**
@@ -148,12 +154,23 @@ export async function triggerFullRescan(
 
   const { dbPath, accountZpks } = parseAccountsFromPath(sourcePath);
 
-  if (sourceId) {
+  const key = sourceId ?? '';
+  const source = sources.get(key) ?? {};
+  if (source.stopped) return;
+  if (source.start && (source.start.db !== db || source.start.path !== sourcePath)) {
+    throw new Error('Apple Notes 来源配置已变更，取消旧路径的重扫');
+  }
+  sources.set(key, source);
+  await enqueue(source, async () => {
+    // 独立重扫可能早于首次启动。没有加载 proto 时每条解码都会被当作跳过。
+    ensureSyncSchema(db);
+    await initProto();
+    if (source.stopped) return;
     resetFullScanState(db, sourceId);
     resetProgress(sourceId);
-  }
-
-  await runSync(db, dbPath, accountZpks, sourceId);
+    source.checkpoint = undefined;
+    await runSync(db, dbPath, accountZpks, sourceId, source);
+  });
 }
 
 /**
@@ -165,46 +182,27 @@ export function getImportProgress(sourceId?: string) {
 
 // ======== 同步逻辑 ========
 
-/**
- * 执行一次完整同步
- */
 /** 归档孤立节点（外部笔记被删除时调用）
  *
  * 走 archiveNode() 统一清理 nodes_vec / node_segments——防止已删除笔记
  * 残留在向量召回里（向量搜索只看 nodes_vec 表，不过滤 archived）。
  */
-function archiveOrphanNodes(db: Database.Database, nodeIds: string[]): void {
-  for (const id of nodeIds) {
-    archiveNodeWithVectors(db, id);
-  }
+function archiveMissingNotes(db: Database.Database, currentUuids: Set<string>, sourceId?: string): void {
+  db.transaction(() => {
+    const { removed, orphanNodeIds } = removeStaleNotes(db, currentUuids, sourceId ?? '');
+    for (const id of orphanNodeIds) archiveNodeWithVectors(db, id);
+    if (removed) log.info(`已删除笔记 ${removed} 条，归档 ${orphanNodeIds.length} 个节点`);
+  }).immediate();
 }
 
 async function runSync(
   db: Database.Database,
   dbPath: string,
   accountZpks: number[] | undefined,
-  sourceId?: string,
+  sourceId: string | undefined,
+  source: AppleSource,
 ): Promise<void> {
-  if (!syncLock.tryAcquire(sourceId)) {
-    log.warn(`Apple Notes 同步已在进行中，跳过重复调用 (source=${sourceId})`);
-    return;
-  }
-
-  try {
-    await runSyncInner(db, dbPath, accountZpks, sourceId);
-  } finally {
-    syncLock.release(sourceId);
-  }
-}
-
-async function runSyncInner(
-  db: Database.Database,
-  dbPath: string,
-  accountZpks: number[] | undefined,
-  sourceId?: string,
-): Promise<void> {
-  // 判定当前源是否已被停止（source 为 undefined 时视为默认源，不会被 stop）
-  const isStopped = (): boolean => sourceId !== undefined && stoppedSources.has(sourceId);
+  const isStopped = () => !!source.stopped;
 
   const isFirstRun = !hasCompletedFullScan(db, sourceId);
   log.info(`Apple Notes 同步开始 (firstRun=${isFirstRun}, source=${sourceId})`);
@@ -240,7 +238,7 @@ async function runSyncInner(
     let allNotes: ReturnType<typeof listNotes>;
     try {
       folders = listFolders(noteStoreDb, schema);
-      allNotes = listNotes(noteStoreDb, schema, accountZpks);
+      allNotes = listNotes(noteStoreDb, schema, accountZpks, true);
     } catch (err) {
       log.warn(`Apple Notes 读取失败,跳过本轮 stale cleanup (source=${sourceId}): ${(err as Error).message}`);
       return;
@@ -254,12 +252,7 @@ async function runSyncInner(
     }
 
     // 清理已不存在的笔记
-    const currentUuids = new Set(allNotes.map(n => n.uuid));
-    const { removed, orphanNodeIds } = removeStaleNotes(db, currentUuids, sourceId);
-    if (removed > 0) {
-      log.info(`清理 ${removed} 条已删除笔记, ${orphanNodeIds.length} 个孤立节点`);
-      archiveOrphanNodes(db, orphanNodeIds);
-    }
+    archiveMissingNotes(db, new Set(allNotes.map(n => n.uuid)), sourceId);
 
     if (isStopped()) {
       log.info(`Apple Notes 同步被中止 (source=${sourceId})`);
@@ -274,7 +267,7 @@ async function runSyncInner(
     const attachTextsByNote = preloadNoteAttachmentTexts(noteStoreDb, noteZpks);
 
     // 处理笔记（传入 shouldStop 回调，让 queue 在 batch 之间检查中断）
-    await processNoteQueue(
+    const result = await processNoteQueue(
       db, allNotes, folderPathMap, tagsByNote, attachTextsByNote, sourceId ?? '',
       undefined, isStopped,
     );
@@ -284,16 +277,8 @@ async function runSyncInner(
       return;
     }
 
-    // 更新同步时间
-    if (sourceId) {
-      updateLastSynced(db, sourceId);
-    }
-
-    // 记录最后同步时间戳（Core Data epoch）
-    const maxModDate = allNotes.reduce((max, n) => Math.max(max, n.modificationDate), 0);
-    if (sourceId) {
-      lastSyncTimestamps.set(sourceId, maxModDate);
-    }
+    // 队列按笔记隔离异常。只有整批都成功才能越过最早的失败笔记。
+    if (result.notesFailed) return;
 
     const progress = getImportProgress(sourceId);
     log.info(
@@ -321,69 +306,58 @@ async function runSyncInner(
       });
     }
 
-    if (isFirstRun) {
-      markFullScanCompleted(db, sourceId);
+    if (isFirstRun) markFullScanCompleted(db, sourceId);
+    if (sourceId) {
+      updateLastSynced(db, sourceId);
+      source.checkpoint = {
+        revisions: new Map(allNotes.filter(n => n.zdata !== null).map(n => [n.uuid, n.modificationDate])),
+        since: allNotes.reduce((max, n) => Math.max(max, n.modificationDate), 0),
+      };
     }
   } finally {
     noteStoreDb.close();
   }
 }
 
-/**
- * 轮询变更检测
- *
- * 两层检测：
- * 1. 外层：NoteStore.sqlite 文件 mtime
- * 2. 内层：ZMODIFICATIONDATE1 增量查询
- */
+// WAL 模式下新增内容可能长时间只写 -wal。主文件和 WAL 任一替换、增长或
+// 改写都要重新查询；无法确认文件状态时也不允许用上轮结果跳过查询。
+function storeVersion(dbPath: string): string | undefined {
+  const stamp = (file: string): string => {
+    const stat = fs.statSync(file, { bigint: true });
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  };
+  try {
+    const main = stamp(dbPath);
+    try { return main + '/' + stamp(dbPath + '-wal'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return main;
+    }
+  } catch { /* 只读连接将决定文件是否可用 */ }
+  return undefined;
+}
+
 async function pollForChanges(
   db: Database.Database,
   dbPath: string,
   accountZpks: number[] | undefined,
   sourceId: string,
+  source: AppleSource,
 ): Promise<void> {
-  // 守卫：如果正在执行 runSync 或已被停止，跳过此次轮询
-  if (stoppedSources.has(sourceId)) {
-    return;
-  }
-  if (!syncLock.tryAcquire(sourceId)) {
-    return;
-  }
+  const isStopped = () => !!source.stopped;
 
-  try {
-    await pollForChangesInner(db, dbPath, accountZpks, sourceId);
-  } finally {
-    syncLock.release(sourceId);
-  }
-}
-
-async function pollForChangesInner(
-  db: Database.Database,
-  dbPath: string,
-  accountZpks: number[] | undefined,
-  sourceId: string,
-): Promise<void> {
-  const isStopped = (): boolean => stoppedSources.has(sourceId);
-
-  // 外层：检查数据库文件 mtime
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(dbPath);
-  } catch {
-    return; // 文件不可访问
-  }
-
-  const currentMtime = Math.floor(stat.mtimeMs);
-  const lastMtime = lastDbMtimes.get(sourceId) ?? 0;
-
-  if (currentMtime === lastMtime) {
-    return; // 数据库文件未变化
-  }
-  // 历史 bug(2026-05-09 修 M16):mtime 在尝试打开 noteStoreDb 之前就被记录,
-  // openNoteStoreDb 抛错(用户撤销 Full Disk Access、SQLITE_BUSY 等)时 catch
-  // 只 return,但 mtime 已被推进 → 下次轮询发现 mtime 与上次记录相等 → 直接
-  // skip,直到 Apple Notes 又一次写入才会重试。期间用户的删除/修改可能漏判。
-  // 修复:把 lastDbMtimes.set 移到成功路径末尾(updateLastSynced 之后)。
+  const version = storeVersion(dbPath);
+  const previous = source.checkpoint;
+  if (version && previous?.version === version) return;
+  const since = previous?.since ?? 0;
+  const revisions = new Map<string, number>();
+  const checkpoint = (through: number) => {
+    db.transaction(() => {
+      updateLastSynced(db, sourceId);
+      // 首扫失败后首个成功的轮询已覆盖全库，补记完成以免重启时再当成首次导入。
+      if (!previous && !hasCompletedFullScan(db, sourceId)) markFullScanCompleted(db, sourceId);
+    }).immediate();
+    source.checkpoint = { version, since: through, revisions };
+  };
 
   if (isStopped()) return;
 
@@ -397,7 +371,6 @@ async function pollForChangesInner(
 
   try {
     const schema = detectSchemaVersion(noteStoreDb);
-    const since = lastSyncTimestamps.get(sourceId) ?? 0;
 
     if (isStopped()) return;
 
@@ -405,35 +378,21 @@ async function pollForChangesInner(
     // cleanup，避免 DB locked / 权限错误被误判为所有笔记都删除。
     let currentUuids: Set<string>;
     try {
-      currentUuids = listAllNoteUuids(noteStoreDb, schema, accountZpks);
+      currentUuids = listAllNoteUuids(noteStoreDb, schema, accountZpks, revisions);
     } catch (err) {
       log.warn(`Apple Notes UUID 扫描失败,跳过 stale cleanup (source=${sourceId}): ${(err as Error).message}`);
       return;
     }
-    const { removed, orphanNodeIds } = removeStaleNotes(db, currentUuids, sourceId);
-    if (removed > 0) {
-      log.info(`增量同步清理 ${removed} 条已删除笔记, ${orphanNodeIds.length} 个孤立节点 (source=${sourceId})`);
-      archiveOrphanNodes(db, orphanNodeIds);
+    archiveMissingNotes(db, currentUuids, sourceId);
+    // iCloud 补到本机的旧笔记、同时间戳新增、较早的编辑都可能落在全局时间戳以前。
+    // 复用删除检测的轻量清单，只补读这些 UUID 的正文，整批成功才推进清单。
+    const lateUuids: string[] = [];
+    for (const [uuid, modified] of revisions) {
+      if (modified <= since && previous?.revisions.get(uuid) !== modified) lateUuids.push(uuid);
     }
-
-    const changedNotes = listNotesModifiedSince(noteStoreDb, schema, since, accountZpks);
-
-    if (changedNotes.length === 0 && removed === 0) {
-      // 无变更也要推进 lastDbMtimes,否则外层 mtime 比较(currentMtime === lastMtime)
-      // 在 lastDbMtimes 未初始化(=0,如首次全量同步后)时永远命中不了,导致每次轮询都
-      // 重新 openNoteStoreDb + listAllNoteUuids(打 Full Disk Access),浪费 IO。
-      // 仅在完整一轮读取(openNoteStoreDb + listAllNoteUuids + listNotesModifiedSince)
-      // 全部成功后才推进,保持 M16 不变量。M16 删除-only 路径的对偶面。
-      updateLastSynced(db, sourceId);
-      lastDbMtimes.set(sourceId, currentMtime);
-      return;
-    }
-    if (changedNotes.length === 0) {
-      // 只有删除，没有变更，仍然要更新 last_synced + lastDbMtimes;否则下次轮询
-      // 仍会判 currentMtime > lastDbMtimes 触发 openNoteStoreDb + listAllNoteUuids
-      // (打 Full Disk Access),浪费 IO。M16 修复点的对偶面。
-      updateLastSynced(db, sourceId);
-      lastDbMtimes.set(sourceId, currentMtime);
+    const changedNotes = listNotesModifiedSince(noteStoreDb, schema, since, accountZpks, lateUuids);
+    if (!changedNotes.length) {
+      checkpoint(since);
       return;
     }
 
@@ -453,21 +412,12 @@ async function pollForChangesInner(
     const attachTextsByNote = preloadNoteAttachmentTexts(noteStoreDb, noteZpks);
 
     // 处理变更的笔记（传入 shouldStop 回调）
-    await processNoteQueue(
+    const result = await processNoteQueue(
       db, changedNotes, folderPathMap, tagsByNote, attachTextsByNote, sourceId,
       undefined, isStopped,
     );
 
-    if (isStopped()) return;
-
-    // 更新时间戳
-    const maxModDate = changedNotes.reduce((max, n) => Math.max(max, n.modificationDate), since);
-    lastSyncTimestamps.set(sourceId, maxModDate);
-
-    updateLastSynced(db, sourceId);
-    // 成功完成同步后再推进 lastDbMtimes(M16 修复)。失败路径不更新 → 下次
-    // 轮询仍能再尝试。
-    lastDbMtimes.set(sourceId, currentMtime);
+    if (isStopped() || result.notesFailed) return;
 
     const progress = getImportProgress(sourceId);
     if (progress.processedNotes > 0) {
@@ -486,6 +436,7 @@ async function pollForChangesInner(
         actor: 'brain',
       });
     }
+    checkpoint(changedNotes.reduce((max, n) => Math.max(max, n.modificationDate), since));
   } finally {
     noteStoreDb.close();
   }

@@ -75,6 +75,7 @@ vi.mock('../../../src/graph/dedup.js', () => ({
 vi.mock('../../../src/db/vectors.js', () => ({
   insertVector: vi.fn(),
   getVectorForNode: vi.fn().mockReturnValue(null),
+  hasVectors: vi.fn().mockReturnValue(false),
 }));
 
 // 代谢阶段（Phase 3.5 / 5 / 7 / 8）no-op，让测试聚焦 Phase 2 入库 + sync state。
@@ -100,12 +101,6 @@ vi.mock('../../../src/integrations/logseq/version-files.js', () => ({
   importVersionHistory: vi.fn().mockResolvedValue(0),
   scanVersionFiles: vi.fn().mockReturnValue(new Map()),
   deduplicateVersions: vi.fn().mockReturnValue([]),
-}));
-
-// 属性提升 no-op：regular fixture 无 property,但保险起见 mock 掉。
-vi.mock('../../../src/integrations/shared/property-promote.js', () => ({
-  promotePropertyValues: vi.fn().mockResolvedValue(undefined),
-  getOrCreateTagNode: vi.fn().mockResolvedValue('tag-node-id'),
 }));
 
 vi.mock('../../../src/stream/writer.js', () => ({
@@ -137,9 +132,9 @@ vi.mock('../../../src/integrations/logseq/sync-state.js', async (importOriginal)
 });
 
 import type Database from 'better-sqlite3';
-import { setupTestDb } from '../../helpers/test-db.js';
+import { setupTestDb, seedNode } from '../../helpers/test-db.js';
 import { runInitialization } from '../../../src/integrations/logseq/initialization.js';
-import { ensureSyncSchema, getFileState, isFileChanged } from '../../../src/integrations/logseq/sync-state.js';
+import { ensureSyncSchema, getFileState, isFileChanged, hasCompletedFullScan } from '../../../src/integrations/logseq/sync-state.js';
 import { appendToStream } from '../../../src/stream/writer.js';
 import type { InitSessionContext } from '../../../src/integrations/shared/init-session.js';
 
@@ -294,8 +289,8 @@ describe('F3: 初始化写入 segment_hashes（与 node_ids 等长）', () => {
     expect(state!.node_ids.length).toBeGreaterThan(0);
     // 修复前 updateSyncState 不传 segment_hashes → setFileState 写空数组 → 首次编辑 oldHashes=[]
     // 全量重 digest。修复后严格等长 node_ids,首次编辑能段级命中复用。
-    expect(state!.segment_hashes.length).toBe(state!.node_ids.length);
-    expect(state!.segment_hashes.every(h => typeof h === 'string' && h.length > 0)).toBe(true);
+    expect(state!.segment_hashes?.length).toBe(state!.node_ids.length);
+    expect(state!.segment_hashes?.every(h => typeof h === 'string' && h.length > 0)).toBe(true);
   });
 });
 
@@ -361,4 +356,177 @@ describe('dataless→readable 真实 race: 入口 null + read-time 补抓成功�
     // read-time snapshot = 真实 mtime/size,与磁盘一致 → 下轮跳过,不重复 digest。回归守卫(bug B)。
     expect(isFileChanged(absPath, state)).toBe(false);
   });
+});
+
+describe('来源初始化的中断与断点', () => {
+  const sourceId = 'synthetic-init';
+  const rel = 'pages/a.md';
+  const content = '- Synthetic graph note for the initialization test.';
+
+  function activeIds(): unknown[] {
+    return db.prepare("SELECT id FROM nodes WHERE source_tool='logseq' AND is_superseded=0 AND archived=0").pluck().all();
+  }
+
+  it.each(['note', 'report'])('在 %s 落库后收到取消，补偿未提交的节点并且不写完成标志', async kind => {
+    if (kind === 'note') writeMd(rel, content);
+    const digestModule = await import('../../../src/tools/digest.js');
+    const abort = new AbortController();
+    const spy = vi.spyOn(digestModule, 'digest').mockImplementationOnce(async (repo, input) => {
+      const node = repo.nodes.createNode({ content: input.content, source_tool: 'logseq' });
+      abort.abort(new Error('fixture cancelled'));
+      return { status: 'processed', trace_id: 'fixture', created_nodes: [node] };
+    });
+    try {
+      const ctx = { ...makeCtx(sourceId), signal: abort.signal };
+      await expect(runInitialization(db, ctx, tmpDir)).rejects.toThrow('fixture cancelled');
+      expect(getFileState(db, rel, sourceId)).toBeNull();
+      expect(activeIds()).toEqual([]);
+      expect(hasCompletedFullScan(db, sourceId)).toBe(false);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('正常完成时绑定来源报告，未下载文件回流前不标记全量完成', async () => {
+    writeMd('pages/.offline.md.icloud', 'placeholder');
+    await runInitialization(db, makeCtx(sourceId), tmpDir);
+    const [id] = activeIds();
+    expect(id).toBeDefined();
+    expect(db.prepare('SELECT value FROM metadata WHERE key=?').pluck().get(
+      `logseq_init_report:${sourceId}:${id}`,
+    )).toBe(id);
+    expect(hasCompletedFullScan(db, sourceId)).toBe(false);
+  });
+
+  it('写报告身份失败时取消整次完成提交，已入库文件保留可恢复断点', async () => {
+    writeMd(rel, content);
+    db.exec(`CREATE TRIGGER fail_report BEFORE INSERT ON metadata
+      WHEN NEW.key LIKE 'logseq_init_report:%'
+      BEGIN SELECT RAISE(ABORT, 'fixture report'); END`);
+    await expect(runInitialization(db, makeCtx(sourceId), tmpDir)).rejects.toThrow('fixture report');
+    expect(hasCompletedFullScan(db, sourceId)).toBe(false);
+    expect(activeIds()).toEqual(getFileState(db, rel, sourceId)?.node_ids);
+    expect(activeIds()).toHaveLength(1);
+    db.exec('DROP TRIGGER fail_report');
+    writeMd(rel, '- This edit changes a note after its first partial import.');
+    await runInitialization(db, makeCtx(sourceId), tmpDir);
+    expect(hasCompletedFullScan(db, sourceId)).toBe(true);
+    expect(isFileChanged(path.join(tmpDir, rel), getFileState(db, rel, sourceId))).toBe(false);
+    expect(activeIds()).toHaveLength(2); // 修订后的一篇文件及本次报告
+  });
+
+  it.each(['', 'label:: alpha-property\n- ' + 'A'.repeat(250) + '\n- ' + 'B'.repeat(250)])(
+    '同步记录提交失败不留下孤儿，重试只生成一套文件节点', async text => {
+      const target = 'pages/fixture-node.md';
+      writeMd(target, text);
+      db.exec("CREATE TRIGGER fail_file BEFORE INSERT ON logseq_sync BEGIN SELECT RAISE(ABORT, 'fixture file'); END");
+      await expect(runInitialization(db, makeCtx(sourceId), tmpDir)).rejects.toThrow(/入库失败/);
+      expect(activeIds()).toEqual([]);
+      expect(hasCompletedFullScan(db, sourceId)).toBe(false);
+      expect(getFileState(db, target, sourceId)).toBeNull();
+      expect(db.prepare('SELECT id FROM links WHERE deleted = 0').all()).toHaveLength(0);
+      db.exec('DROP TRIGGER fail_file');
+      await runInitialization(db, makeCtx(sourceId), tmpDir);
+      expect(getFileState(db, target, sourceId)?.node_ids.length).toBeGreaterThan(0);
+      expect(hasCompletedFullScan(db, sourceId)).toBe(true);
+    },
+  );
+
+  it('图谱目录不可读时初始化报错，避免把空结果记成成功', async () => {
+    const original = fs.readdirSync.bind(fs);
+    const spy = vi.spyOn(fs, 'readdirSync').mockImplementation(((directory: string, opts: {withFileTypes: true}) => {
+      if (directory === tmpDir) throw new Error('fixture EIO');
+      return original(directory, opts);
+    }) as typeof fs.readdirSync);
+    try {
+      await expect(runInitialization(db, makeCtx(sourceId), tmpDir)).rejects.toThrow(/扫描不完整/);
+      expect(hasCompletedFullScan(db, sourceId)).toBe(false);
+      expect(activeIds()).toEqual([]);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('历史版本保存中取消，只退休刚创建的历史节点，不处理后续版本', async () => {
+    const history = await vi.importActual<typeof import('../../../src/integrations/logseq/version-files.js')>(
+      '../../../src/integrations/logseq/version-files.js',
+    );
+    const current = seedNode(db, { source_tool: 'logseq' });
+    const controller = new AbortController();
+    for (const day of ['01', '02']) {
+      writeMd(`logseq/version-files/local/pages/Example/2026-01-${day}T10_00_00.000Z.Host.md`, content + day);
+    }
+    const digestModule = await import('../../../src/tools/digest.js');
+    const spy = vi.spyOn(digestModule, 'digest').mockImplementation(async (repo, input) => {
+      const node = repo.nodes.createNode({ content: input.content, source_tool: 'logseq' });
+      controller.abort(new Error('cancel history'));
+      return { status: 'processed', trace_id: 'fixture', created_nodes: [node] };
+    });
+    try {
+      const sources = new Map([['Example', [current.id]]]);
+      await expect(history.importVersionHistory(db, tmpDir, sources, controller.signal)).rejects.toThrow('cancel history');
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(activeIds()).toEqual([current.id]);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('向量扩展不可用时仍能完成普通文本导入', async () => {
+    db.exec('DROP TABLE nodes_vec');
+    writeMd(rel, content);
+    const report = await runInitialization(db, makeCtx(sourceId), tmpDir);
+    expect(report.nodesCreated).toBe(1);
+    expect(getFileState(db, rel, sourceId)?.node_ids).toHaveLength(1);
+  });
+
+  function seedEmbeddedNodes() {
+    return Array.from({ length: 18 }, (_, index) => {
+      const id = seedNode(db, { content: 'Synthetic article ' + index }).id;
+      db.prepare('INSERT INTO node_segments VALUES (?, ?, 0)').run(id + '#0', id);
+      db.prepare('INSERT INTO nodes_vec (id) VALUES (?)').run(id + '#0');
+      return id;
+    });
+  }
+
+  it('Landing 调整批大小后连续遍历每个节点一次', async () => {
+    const vectors = await import('../../../src/db/vectors.js');
+    const ids = seedEmbeddedNodes();
+    vi.mocked(vectors.hasVectors).mockReturnValue(true);
+    vi.mocked(vectors.getVectorForNode).mockClear();
+    try {
+      await runInitialization(db, makeCtx(sourceId), tmpDir);
+      const observed = vi.mocked(vectors.getVectorForNode).mock.calls.map(args => args[1]);
+      expect(observed.sort()).toEqual(ids.sort());
+    } finally { vi.mocked(vectors.hasVectors).mockReturnValue(false); }
+  });
+
+  it('同步批处理之间允许取消请求进入，不再继续写链接或报告', async () => {
+    const vectors = await import('../../../src/db/vectors.js');
+    const ids = seedEmbeddedNodes();
+    const controller = new AbortController();
+    const ctx = { ...makeCtx(sourceId), signal: controller.signal };
+    ctx.reportPhase = phase => {
+      if (phase === 5) setImmediate(() => controller.abort(new Error('cancel batch')));
+    };
+    vi.mocked(vectors.hasVectors).mockReturnValue(true);
+    vi.mocked(vectors.getVectorForNode).mockClear();
+    try {
+      await expect(runInitialization(db, ctx, tmpDir)).rejects.toThrow('cancel batch');
+      expect(vi.mocked(vectors.getVectorForNode).mock.calls.length).toBeLessThan(ids.length);
+      expect(hasCompletedFullScan(db, sourceId)).toBe(false);
+    } finally { vi.mocked(vectors.hasVectors).mockReturnValue(false); }
+  });
+});
+
+it('扫描、索引和时间推断共用首次读取，入库仍按最新内容重新取快照', async () => {
+  const safe = await import('../../../src/utils/safe-fs.js');
+  const rel = 'pages/readable.md';
+  const file = writeMd(rel, '- A synthetic first note with enough content for processing.');
+  const read = vi.spyOn(safe, 'safeReadTextFileSync');
+  const ctx = makeCtx('read-once');
+  ctx.reportPhase = phase => {
+    if (phase === 2) fs.writeFileSync(file, '- Revised text after classification but before the initial commit.');
+  };
+  try {
+    await runInitialization(db, ctx, tmpDir);
+    expect(read.mock.calls.filter(args => args[0] === file)).toHaveLength(2);
+    const state = getFileState(db, rel, 'read-once')!;
+    expect(state.node_ids).toHaveLength(1);
+    expect(isFileChanged(file, state)).toBe(false);
+  } finally { read.mockRestore(); }
 });

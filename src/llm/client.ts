@@ -5,6 +5,7 @@ import type Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { fetch as undiciFetch, Agent } from 'undici';
 import { getConfig, getDataDir } from '../config.js';
 import { createLogger } from '../utils/logger.js';
@@ -35,49 +36,20 @@ import {
 
 const log = createLogger('llm');
 
-// ─────────────────────────────────────────────────────────────
-// 长生成 fetch 路径 (2026-05-21 问题 A 修复)
-// ─────────────────────────────────────────────────────────────
-//
-// 真相: Vertex AI `rawPredict` 和 Gemini `generateContent` 是**非流式** API——
-// 客户端必须等服务端把所有 max_tokens 生成完才返回 HTTP response headers。
-// Sonnet-4-6 生成速度约 40 tokens/秒,所以 max_tokens >= 2500 几乎必然超 60 秒。
-//
-// Node 22+ 内置 fetch 是基于 undici 的 fetch shim,但**shim 自己写死 `headersTimeout
-// = 60_000`**(跟 npm undici 默认 300_000 不同)。触发后抛 `fetch failed`,被
-// Anthropic SDK 包装成 `Connection error.` **没有 HTTP 状态码**——光看错误根本
-// 无法诊断,会以为是网络/region/SDK 问题。
-//
-// daemon 内部 callLLM 的 `setTimeout(() => controller.abort(), timeoutMs)`
-// (standard tier 180s / heavy tier 300s) 永远等不到——内置 fetch 在 60s 时已经先 kill。
-//
-// 修复: 用 npm undici 包的 fetch + 自定义 Agent dispatcher,把 headersTimeout /
-// bodyTimeout 拉高到 1500_000ms (25 分钟,heavy tier 1200s + 300s buffer)。
-//
-// 2026-05-21:数值从 360_000 → 1500_000。tier timeout 全档抬高
-// (60/180/300 → 360/600/1200)给慢 provider 更宽余量,避免 LLM 长生成误触超时;
-// dispatcher 同步抬到 heavy + 5min。
-//
-// 为什么自定义 fetch 而不是 fetchOptions.dispatcher: npm 装的 undici 的 Agent 跟
-// `globalThis.fetch` (Node 内置 undici shim) 的 Agent 是不同的 JS class——internal
-// Symbol 不互通,通过 RequestInit.dispatcher 传 npm Agent 给内置 fetch 会被 silently
-// 忽略或 internal validation 失败。custom fetch 让整条调用链全走 npm undici,dispatcher
-// 一致。
-//
-// 复现实验: tests/manual/maxtokens-timeout.mjs (max_tokens=50/1000/4000/10000 阶梯,
-// 4000/10000 恰好在 60.5s/60.9s timeout)。
-//
-// 复杂度评估: 给 SDK 传 `fetch: longRunningFetch` 即可,SDK 内部其他逻辑
-// (重试、序列化、错误包装) 不受影响。**注意**:
-//   - 5 处 SDK 构造 (Anthropic / Vertex × legacy 单例 + per-connection 路径) 都
-//     需要 `fetch: longRunningFetch`
-//   - 2 处裸 fetch (`callGeminiLLM` / `callOpenAICompatibleLLM`) 都需要 `undiciFetch`
-//     + `dispatcher: longRunningDispatcher`
-//   任何一处遗漏都会复现 60s timeout。Vertex auth (OAuth token 刷新) 走
-//   google-auth-library 的 gaxios,不经过此 fetch,不受影响 (实测确认)。
+// 每次调用由对应档位的计时器取消。保留历史长生成预算，避免慢速服务过早熔断。
+export const TIMEOUT_MS_BY_TIER: Record<'light' | 'standard' | 'heavy', number> = {
+  light: 360_000,
+  standard: 600_000,
+  heavy: 1200_000,
+};
+
+// 非流式生成在模型完成之前可能一直收不到响应头。SDK 和传输层都要覆盖最长
+// 档位并保留 5 分钟余量，防止先于调用计时器超时。各 SDK 统一使用下面的
+// undici fetch 和 dispatcher，裸请求也走相同组合。见 tests/manual/maxtokens-timeout.mjs。
+const TRANSPORT_TIMEOUT_MS = Math.max(...Object.values(TIMEOUT_MS_BY_TIER)) + 300_000;
 const longRunningDispatcher = new Agent({
-  headersTimeout: 1500_000,
-  bodyTimeout: 1500_000,
+  headersTimeout: TRANSPORT_TIMEOUT_MS,
+  bodyTimeout: TRANSPORT_TIMEOUT_MS,
   // keepAliveTimeout 保持 undici 默认 (4_000ms),不破坏 socket 复用语义。
   // clientTtl: 24h 后空闲 Pool 自动释放——daemon 长跑时避免用户切多个 region 累积
   // origin Pool(每个 Pool ~ KB 级,理论上无限增长,实际影响微小但顺手加)。
@@ -184,14 +156,21 @@ export class LLMServiceError extends Error {
   }
 }
 
-let usageDb: Database.Database | null = null;
+/** Keep HTTP metadata until the service-vs-request classification is known. */
+class ProviderHttpError extends Error {
+  constructor(message: string, readonly statusCode: number, readonly retryAfter: string | null) {
+    super(message);
+  }
+}
+
+let currentUsageDb: Database.Database | null = null;
 
 export function setUsageDb(db: Database.Database): void {
-  usageDb = db;
+  currentUsageDb = db;
 }
 
 export function clearUsageDb(expected?: Database.Database): void {
-  if (expected === undefined || usageDb === expected) usageDb = null;
+  if (expected === undefined || currentUsageDb === expected) currentUsageDb = null;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -314,7 +293,7 @@ export function fingerprintCreds(obj: unknown, credPath?: string): string {
   if (credPath) {
     try {
       const stat = fs.statSync(credPath);
-      s += `:${stat.mtimeMs}:${stat.size}`;
+      s += `:${stat.dev}:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}:${stat.size}`;
     } catch {
       // 文件不存在 / 不可读时用 base 指纹,保持向后兼容
     }
@@ -335,7 +314,7 @@ function getLegacyAnthropicClient(): Anthropic {
     apiKey: currentKey || undefined,
     maxRetries: 0,
     fetch: longRunningFetch, // 见模块顶部 longRunningFetch 注释:避免 undici 60s headersTimeout 截断长生成请求
-    timeout: 1500_000, // 跟 longRunningDispatcher 的 1500s 对齐,避免 SDK 默认 600s 永远跑不到
+    timeout: TRANSPORT_TIMEOUT_MS,
   });
   legacyAnthropicKey = currentKey;
   return legacyAnthropicClient;
@@ -357,7 +336,7 @@ async function getLegacyVertexClient(): Promise<AnthropicVertex> {
       region: config.vertex.region || 'us-central1',
       maxRetries: 0,
       fetch: longRunningFetch, // 见模块顶部 longRunningFetch 注释
-      timeout: 1500_000, // 跟 longRunningDispatcher 1500s 对齐
+      timeout: TRANSPORT_TIMEOUT_MS,
       googleAuth: new GoogleAuth({
         ...(frozenCredential ? { credentials: frozenCredential } : { keyFile: credPath }),
         scopes: 'https://www.googleapis.com/auth/cloud-platform',
@@ -369,7 +348,7 @@ async function getLegacyVertexClient(): Promise<AnthropicVertex> {
       region: config.vertex.region || 'us-central1',
       maxRetries: 0,
       fetch: longRunningFetch, // 见模块顶部 longRunningFetch 注释
-      timeout: 1500_000, // 跟 longRunningDispatcher 1500s 对齐
+      timeout: TRANSPORT_TIMEOUT_MS,
     });
   }
   legacyVertexProject = currentProject;
@@ -378,8 +357,8 @@ async function getLegacyVertexClient(): Promise<AnthropicVertex> {
 
 /** 连接解析结果 */
 interface ConnectionInfo {
-  client: Anthropic | AnthropicVertex;
-  providerType: string;
+  client?: Anthropic | AnthropicVertex;
+  vertexCredentialCurrent?: (db: Database.Database) => boolean;
   geminiApiKey?: string;
   openaiBaseUrl?: string;
   openaiApiKey?: string;
@@ -391,8 +370,23 @@ interface ConnectionInfo {
   cacheKey?: string;
 }
 
-/** 根据 connection_id 获取或创建 client */
-async function getClientByConnection(connectionId: string): Promise<ConnectionInfo> {
+type ProviderConnection = { provider_type: string; credentials: string };
+
+function vertexCredentialPath(connectionId: string): string | undefined {
+  const dataDir = getDataDir();
+  const specific = path.join(dataDir, `vertex-credentials-${connectionId}.json`);
+  const fallback = path.join(dataDir, 'vertex-credentials.json');
+  return fs.existsSync(specific) ? specific : fs.existsSync(fallback) ? fallback : undefined;
+}
+
+function sameCredentials(left: string, right: string): boolean {
+  if (left === right) return true;
+  // Worker snapshots sort keys. Do not log parser errors containing credential fragments.
+  try { return isDeepStrictEqual(JSON.parse(left), JSON.parse(right)); }
+  catch { return false; }
+}
+
+function readProviderConnection(usageDb: Database.Database | null, connectionId: string): ProviderConnection {
   const workerRuntime = getMetabolismWorkerRuntimeContext();
   const frozenConnection = workerRuntime?.connections.get(connectionId);
   // Worker generation使用冻结的provider/credential；health/circuit等live事实仍由DB读取。
@@ -400,38 +394,45 @@ async function getClientByConnection(connectionId: string): Promise<ConnectionIn
   const conn = frozenConnection ? {
     provider_type: frozenConnection.providerType,
     credentials: JSON.stringify(frozenConnection.credentials),
-  } : usageDb!.prepare('SELECT provider_type, credentials FROM model_connections WHERE id = ?').get(connectionId) as {
-    provider_type: string; credentials: string;
-  } | undefined;
+  } : usageDb!.prepare('SELECT provider_type, credentials FROM model_connections WHERE id = ?')
+    .get(connectionId) as ProviderConnection | undefined;
   if (!conn) throw new Error(`模型连接 ${connectionId} 不存在`);
+  return conn;
+}
 
+/** 根据 connection_id 获取或创建 client */
+async function getClientByConnection(connectionId: string, conn: ProviderConnection): Promise<ConnectionInfo> {
   // 加 try/catch:credentials 列若被外部修改/损坏(手工 SQL / 迁移 bug),裸 JSON.parse
   // 抛 SyntaxError → callLLM 走的不是 LLMServiceError 分支,scheduler 当作"代码 bug"
   // 让任务 fail 而不进熔断。包装成 LLMServiceError 让熔断逻辑接管。
   let creds: Record<string, string>;
   try {
     creds = JSON.parse(conn.credentials);
-  } catch (err) {
-    throw new LLMServiceError(`credentials 解析失败 connection=${connectionId}: ${(err as Error).message}`);
+    if (!creds || typeof creds !== 'object' || Array.isArray(creds)) throw new Error();
+  } catch {
+    throw new LLMServiceError(`credentials 解析失败 connection=${connectionId}`);
+  }
+  if ((conn.provider_type === 'anthropic' || conn.provider_type === 'gemini')
+    && (typeof creds.api_key !== 'string' || !creds.api_key.trim())) {
+    throw new LLMServiceError(`${conn.provider_type} API key 未配置`);
   }
 
   // Gemini 不使用 Anthropic SDK，返回特殊标记
   if (conn.provider_type === 'gemini') {
-    return { client: null as unknown as Anthropic, providerType: 'gemini', geminiApiKey: creds.api_key };
+    return { geminiApiKey: creds.api_key };
   }
 
   // Ollama LLM 走 OpenAI 兼容端点
   if (conn.provider_type === 'ollama') {
-    const baseUrl = (creds.url || 'http://localhost:11434') + '/v1';
-    return { client: null as unknown as Anthropic, providerType: 'ollama', openaiBaseUrl: baseUrl };
+    const baseUrl = normalizeBaseUrl(creds.url || 'http://localhost:11434');
+    return { openaiBaseUrl: baseUrl };
   }
 
   // OpenAI Compatible — 规范化 base URL，确保包含 /v1 后缀
   if (conn.provider_type === 'openai-compatible') {
-    const baseUrl = normalizeBaseUrl(creds.base_url || '');
+    if (!creds.base_url?.trim()) throw new LLMServiceError('OpenAI-compatible base URL 未配置');
+    const baseUrl = normalizeBaseUrl(creds.base_url);
     return {
-      client: null as unknown as Anthropic,
-      providerType: 'openai-compatible',
       openaiBaseUrl: baseUrl,
       openaiApiKey: creds.api_key,
     };
@@ -441,24 +442,29 @@ async function getClientByConnection(connectionId: string): Promise<ConnectionIn
   // F8: Vertex 需要把外部 key file 的 mtime/size 纳入指纹,以便重新上传后失效缓存。
   let credsFp: string;
   let vertexActualPath: string | undefined;
+  let vertexCredentialCurrent: ConnectionInfo['vertexCredentialCurrent'];
   let frozenVertexCredential: Readonly<Record<string, string>> | null = null;
   if (conn.provider_type === 'vertex') {
     frozenVertexCredential = getMetabolismWorkerVertexCredential(connectionId);
-    if (getMetabolismWorkerRuntimeContext()) {
+    const worker = getMetabolismWorkerRuntimeContext();
+    if (worker) {
       credsFp = fingerprintCreds({ credentials: creds, vertexCredential: frozenVertexCredential });
+      vertexCredentialCurrent = db => {
+        const revision = db.prepare("SELECT value FROM metadata WHERE key = 'metabolism_worker_runtime_revision'")
+          .get() as { value: string } | undefined;
+        return revision?.value === String(worker.runtimeRevision);
+      };
     } else {
-      const dataDir = getDataDir();
-      const credPath = path.join(dataDir, `vertex-credentials-${connectionId}.json`);
-      const fallbackPath = path.join(dataDir, 'vertex-credentials.json');
-      vertexActualPath = fs.existsSync(credPath) ? credPath : (fs.existsSync(fallbackPath) ? fallbackPath : undefined);
+      vertexActualPath = vertexCredentialPath(connectionId);
       credsFp = fingerprintCreds(creds, vertexActualPath);
+      vertexCredentialCurrent = () => fingerprintCreds(creds, vertexCredentialPath(connectionId)) === credsFp;
     }
   } else {
     credsFp = fingerprintCreds(creds);
   }
   const cacheKey = `${connectionId}:${credsFp}`;
   const cached = clientCache.get(cacheKey);
-  if (cached) return { client: cached, providerType: conn.provider_type, cacheKey };
+  if (cached) return { client: cached, cacheKey, vertexCredentialCurrent };
 
   // 清掉同 connectionId 的旧 fingerprint entry — daemon 长跑 + 频繁改凭证
   // 会让 Map 持续增长(每个 SDK 实例 ~1 MB)。新 fingerprint 命中前先剔旧。
@@ -471,7 +477,7 @@ async function getClientByConnection(connectionId: string): Promise<ConnectionIn
   if (conn.provider_type === 'anthropic') {
     // maxRetries: 0 → 关闭 SDK 内置重试,详见上方 getLegacyAnthropicClient 注释
     // fetch: longRunningFetch → 见模块顶部注释,避免 undici 60s headersTimeout 截断
-    client = new Anthropic({ apiKey: creds.api_key || undefined, maxRetries: 0, fetch: longRunningFetch, timeout: 1500_000 });
+    client = new Anthropic({ apiKey: creds.api_key || undefined, maxRetries: 0, fetch: longRunningFetch, timeout: TRANSPORT_TIMEOUT_MS });
   } else if (conn.provider_type === 'vertex') {
     if (frozenVertexCredential || vertexActualPath) {
       const { GoogleAuth } = await import('google-auth-library');
@@ -480,7 +486,7 @@ async function getClientByConnection(connectionId: string): Promise<ConnectionIn
         region: creds.region || 'us-central1',
         maxRetries: 0,
         fetch: longRunningFetch, // 见模块顶部 longRunningFetch 注释
-        timeout: 1500_000, // 跟 longRunningDispatcher 1500s 对齐
+        timeout: TRANSPORT_TIMEOUT_MS,
         googleAuth: new GoogleAuth({
           ...(frozenVertexCredential
             ? { credentials: frozenVertexCredential }
@@ -494,7 +500,7 @@ async function getClientByConnection(connectionId: string): Promise<ConnectionIn
         region: creds.region || 'us-central1',
         maxRetries: 0,
         fetch: longRunningFetch, // 见模块顶部 longRunningFetch 注释
-      timeout: 1500_000, // 跟 longRunningDispatcher 1500s 对齐
+      timeout: TRANSPORT_TIMEOUT_MS,
       });
     }
   } else {
@@ -502,7 +508,7 @@ async function getClientByConnection(connectionId: string): Promise<ConnectionIn
   }
 
   clientCache.set(cacheKey, client);
-  return { client, providerType: conn.provider_type, cacheKey };
+  return { client, cacheKey, vertexCredentialCurrent };
 }
 
 async function getClaudeClient(provider: 'anthropic' | 'vertex'): Promise<Anthropic | AnthropicVertex> {
@@ -517,12 +523,11 @@ async function callGeminiLLM(options: {
   system?: string;
   maxTokens: number;
   timeoutMs: number;
-  apiKeyOverride?: string;
+  apiKey?: string;
   signal?: AbortSignal;
-}): Promise<{ text: string; inputTokens: number; outputTokens: number }> {
-  const config = getConfig();
-  const apiKey = options.apiKeyOverride || config.gemini.api_key;
-  if (!apiKey) throw new Error('Gemini API key 未配置');
+}): Promise<{ text: string; inputTokens: number; outputTokens: number; thinkingTokens: number }> {
+  const apiKey = options.apiKey;
+  if (!apiKey) throw new LLMServiceError('Gemini API key 未配置');
 
   // 用 x-goog-api-key header 而非 ?key= query string,避免 API key 出现在
   // 错误日志、URL 截图或 fetch 错误堆栈里(高危泄漏面)。
@@ -563,13 +568,13 @@ async function callGeminiLLM(options: {
 
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new LLMServiceError(`Gemini API error: ${resp.status} ${errText}`, resp.status);
+    throw new ProviderHttpError(`Gemini API error: ${resp.status} ${errText}`, resp.status, resp.headers.get('retry-after'));
   }
 
   const data = await resp.json() as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> }; finishReason?: string }>;
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>;
     promptFeedback?: { blockReason?: string };
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
   };
 
   // Gemini 对 safety 拦截返回 HTTP 200 + 空 candidates + promptFeedback.blockReason。
@@ -580,7 +585,8 @@ async function callGeminiLLM(options: {
     throw new LLMServiceError(`Gemini prompt blocked: ${data.promptFeedback.blockReason}`);
   }
 
-  const text = candidate?.content?.parts?.[0]?.text ?? '';
+  const text = candidate?.content?.parts
+    ?.map(part => !part.thought && typeof part.text === 'string' ? part.text : '').join('') ?? '';
   // 思考模型(2.5/3.x)的内部 thoughts 计入 maxOutputTokens,预算耗尽时
   // finishReason=MAX_TOKENS 且 content.parts 缺失 → 空文本。与 Claude 路径的
   // missing-text-block warn 对齐,留可诊断信号。
@@ -588,9 +594,10 @@ async function callGeminiLLM(options: {
     log.warn(`Gemini 响应无文本 finishReason=${candidate?.finishReason ?? 'unknown'} blockReason=${data.promptFeedback?.blockReason ?? 'none'}`);
   }
   const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
-  const outputTokens = data.usageMetadata?.candidatesTokenCount ?? 0;
+  const thinkingTokens = data.usageMetadata?.thoughtsTokenCount ?? 0;
+  const outputTokens = (data.usageMetadata?.candidatesTokenCount ?? 0) + thinkingTokens;
 
-  return { text, inputTokens, outputTokens };
+  return { text, inputTokens, outputTokens, thinkingTokens };
 }
 
 // ---- OpenAI Compatible LLM (Ollama / vLLM / LM Studio / OpenRouter 等) ----
@@ -639,7 +646,7 @@ async function callOpenAICompatibleLLM(options: {
 
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new LLMServiceError(`OpenAI-compatible API error: ${resp.status} ${errText}`, resp.status);
+    throw new ProviderHttpError(`OpenAI-compatible API error: ${resp.status} ${errText}`, resp.status, resp.headers.get('retry-after'));
   }
 
   const data = await resp.json() as {
@@ -649,15 +656,11 @@ async function callOpenAICompatibleLLM(options: {
 
   const rawText = data.choices?.[0]?.message?.content ?? '';
   const inputTokens = data.usage?.prompt_tokens ?? 0;
-  const rawOutputTokens = data.usage?.completion_tokens ?? 0;
+  const outputTokens = data.usage?.completion_tokens ?? 0;
 
   // 提取 <think>...</think> 标签 + 处理 max_tokens 截断在 <think> 内部的孤立形态。
   // 抽到 thinking.ts 让 S8 修复路径可测;行为与旧 inline 实现完全一致。
   const { text, thinkingTokens } = processThinkTags(rawText);
-  // 避免下溢:某些 provider 不把 <think> 计入 completion_tokens,thinkingTokens
-  // 估算值可能大于 rawOutputTokens。此时把 output 视为 0,thinking 保留。
-  const outputTokens = Math.max(0, rawOutputTokens - thinkingTokens);
-
   return { text, inputTokens, outputTokens, thinkingTokens };
 }
 
@@ -665,33 +668,6 @@ async function callOpenAICompatibleLLM(options: {
 
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
-
-/**
- * 按模型档位分层设置 LLM 调用超时（等待模型响应的总时长）。
- *
- * 2026-05-21 重订(60/180/300 → 360/600/1200):
- *   外脑所有 LLM 调用都是后台异步任务(crystal/bridge/embedding 准备/批量回填),
- *   没有用户在 UI 同步等的 chat 形态,**对延迟不敏感**。原 60/180/300 是按
- *   "Haiku/Flash 直调 < 15s / Sonnet 直调 < 60s / Opus thinking < 4min" 的
- *   快路径假设设的;遇到慢 provider 时 light tier 60s 容易撞,放宽余量更稳。
- *
- * 新档位都给极宽余量,P99 不会误杀:
- * - light: 360s 余量
- * - standard: 600s 余量
- * - heavy: 1200s 余量(Opus extended thinking 4-5min 也容得下)
- *
- * 代价:LLM 真挂时 daemon 等的久(light 6min, heavy 20min)才能 abort 触发熔断器。
- * 但外脑熔断器逻辑本来就是按"连续 N 次失败"开,单次 timeout 不致命。
- *
- * 注意:scheduler 本身没有 tick 级 timeout,只依赖这里作为唯一的"等模型响应"
- * 上限。dispatcher (longRunningDispatcher) 的 headersTimeout/bodyTimeout 同步
- * 抬到 1500s(heavy + 5min buffer),改这里时记得同步那边。
- */
-export const TIMEOUT_MS_BY_TIER: Record<'light' | 'standard' | 'heavy', number> = {
-  light: 360_000,
-  standard: 600_000,
-  heavy: 1200_000,
-};
 
 /**
  * 规范化 OpenAI-compatible base URL：
@@ -732,7 +708,7 @@ export function isRetryable(err: unknown): boolean {
   if (err instanceof Anthropic.APIError) {
     return err.status === 429 || err.status >= 500;
   }
-  if (err instanceof LLMServiceError) {
+  if (err instanceof LLMServiceError || err instanceof ProviderHttpError) {
     return err.statusCode === 429 || (err.statusCode != null && err.statusCode >= 500);
   }
   if (err instanceof Error) {
@@ -770,7 +746,7 @@ export function isServiceError(err: unknown): boolean {
     if (err.status === 400) return false;
     return true;
   }
-  if (err instanceof LLMServiceError) {
+  if (err instanceof LLMServiceError || err instanceof ProviderHttpError) {
     const code = err.statusCode;
     if (code === undefined) {
       // 无 status 的 LLMServiceError 通常是 provider 侧字符串错误(例如 Ollama "not ok"),
@@ -792,7 +768,17 @@ export function isServiceError(err: unknown): boolean {
 
 function getErrorStatus(err: unknown): number | undefined {
   if (err instanceof Anthropic.APIError) return err.status;
+  if (err instanceof ProviderHttpError || err instanceof LLMServiceError) return err.statusCode;
   return undefined;
+}
+
+function retryAfterMs(error: unknown): number {
+  const raw = error instanceof Anthropic.APIError
+    ? error.headers?.get('retry-after')
+    : error instanceof ProviderHttpError ? error.retryAfter : null;
+  if (!raw) return 0;
+  const ms = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : 0;
 }
 
 export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -835,6 +821,7 @@ export function manualThinkingUnsupported(modelId: string): boolean {
 }
 
 function logUsage(
+  usageDb: Database.Database | null,
   route: ResolvedLLMRoute,
   actualModel: string | null,
   operationName: string | undefined,
@@ -845,7 +832,7 @@ function logUsage(
   cacheReadTokens = 0,
   reasoningTokens = 0,
 ): void {
-  if (!usageDb) return;
+  if (!usageDb?.open) return;
   try {
     const pricedModel = actualModel ?? route.modelAlias;
     let estimatedCost: number | null = null;
@@ -859,7 +846,7 @@ function logUsage(
       const estimate = estimateVersionedCost(
         pricedModel,
         inputTokens,
-        outputTokens,
+        Math.max(0, outputTokens - thinkingTokens),
         thinkingTokens,
         cacheCreateTokens,
         cacheReadTokens,
@@ -878,6 +865,7 @@ function logUsage(
     // input_tokens 列记完整 prompt 规模:Anthropic 的 usage.input_tokens 只是未缓存
     // 余量,prompt caching 命中时大头在 cache_creation/cache_read 两项,不折算进去
     // 用量面板的 token 数会系统性低估。成本已按 write 1.25x / read 0.1x 分档折算。
+    const totalInput = (inputTokens ?? 0) + (route.providerType === 'codex-cli' ? 0 : cacheCreateTokens + cacheReadTokens);
     usageDb.prepare(
       `INSERT INTO llm_usage_log (
         model, operation, input_tokens, output_tokens, thinking_tokens,
@@ -889,7 +877,7 @@ function logUsage(
     ).run(
       pricedModel,
       operationName ?? null,
-      inputTokens ?? 0,
+      totalInput,
       outputTokens ?? 0,
       thinkingTokens ?? 0,
       estimatedCost,
@@ -907,7 +895,7 @@ function logUsage(
   } catch { /* 用量记录失败不影响主流程 */ }
 }
 
-function healthErrorFrom(error: unknown): {
+function healthErrorFrom(error: unknown, connectionId: string | null): {
   kind: LLMConnectionErrorKind;
   message: string;
   needsUserAction?: boolean;
@@ -944,10 +932,15 @@ function healthErrorFrom(error: unknown): {
   }
   const status = getErrorStatus(error);
   const message = (error as Error)?.message ?? String(error);
-  if (status === 401 || status === 403) {
-    return { kind: 'not_authenticated', message, needsUserAction: true };
+  // A generic 403 can also mean a model or policy restriction. Only named
+  // connections have a user-facing reset for a permanent authentication pause.
+  if (status === 401) {
+    return { kind: 'not_authenticated', message, needsUserAction: connectionId !== null };
   }
-  if (status === 429) return { kind: 'rate_limit', message };
+  if (status === 429) {
+    const delay = retryAfterMs(error);
+    return { kind: 'rate_limit', message, retryAt: delay > 0 ? Date.now() + delay : null };
+  }
   if (/abort/i.test((error as Error)?.name ?? '')) return { kind: 'aborted', message };
   if (/timeout|timed out|UND_ERR_HEADERS_TIMEOUT/i.test(message)) {
     return { kind: 'timeout', message };
@@ -1000,6 +993,8 @@ export async function callLLM(options: {
     : runtimeAbortController.signal;
   const config = getConfig();
   const tier = options.model ?? 'standard';
+  // Pin usage, health and the probe lease to the DB that admitted this call.
+  const usageDb = currentUsageDb;
   const route = resolveLLMRoute(tier, usageDb);
   assertRouteCallable(route);
   const routeIsCli = route.providerType === 'claude-cli' || route.providerType === 'codex-cli';
@@ -1045,48 +1040,61 @@ export async function callLLM(options: {
   // 给非 Claude provider 用的完整 system 字符串(拼接形态)
   const system = stableSystem ? stableSystem + '\n\n' + timeSuffix : timeSuffix;
 
-  // 解析实际使用的 provider 类型和 client（connection 优先，循环外一次性解析）
-  let resolvedProvider = provider;
-  let resolvedGeminiApiKey: string | undefined;
-  let resolvedOpenaiBaseUrl: string | undefined;
-  let resolvedOpenaiApiKey: string | undefined;
-  let resolvedClient: Anthropic | AnthropicVertex | null = null;
-  let resolvedCacheKey: string | null = null;
-  if (
-    connectionId
-    && resolvedProvider !== 'claude-cli'
-    && resolvedProvider !== 'codex-cli'
-  ) {
-      const connInfo = await getClientByConnection(connectionId);
-      resolvedProvider = connInfo.providerType as typeof provider;
-      resolvedGeminiApiKey = connInfo.geminiApiKey;
-      resolvedOpenaiBaseUrl = connInfo.openaiBaseUrl;
-      resolvedOpenaiApiKey = connInfo.openaiApiKey;
-      resolvedClient = connInfo.client;
-      resolvedCacheKey = connInfo.cacheKey ?? null;
-  }
+  const connection = connectionId && !routeIsCli ? readProviderConnection(usageDb, connectionId) : null;
+  if (connection && connection.provider_type !== provider) throw new Error('模型连接 provider 已更改');
+  let clientInfo: ConnectionInfo | undefined;
+  const recordHealth = (details: Pick<LLMCallEvent, 'outcome' | 'actualModel' | 'error'>): void => {
+    if (!usageDb?.open) return;
+    const event: LLMCallEvent = {
+      scopeId: route.scopeId, connectionId, providerType: provider, modelAlias: modelId,
+      probeToken: healthProbeToken, ...details,
+    };
+    const save = () => event.outcome === 'success'
+      ? recordConnectionSuccessBestEffort(usageDb, event, provider)
+      : recordConnectionFailure(usageDb, event);
+    try {
+      if (!connection) return save();
+      // An older API response must not pause (or heal) newly saved credentials.
+      usageDb.transaction(() => {
+        const live = usageDb.prepare(`
+          SELECT credentials FROM model_connections WHERE id = ? AND provider_type = ? AND archived = 0
+        `).get(connectionId, provider) as { credentials: string } | undefined;
+        if (live && sameCredentials(live.credentials, connection.credentials)
+          && clientInfo?.vertexCredentialCurrent?.(usageDb) !== false) save();
+      }).immediate();
+    } catch (error) {
+      log.error(`连接健康状态记录失败: ${(error as Error).message}`);
+    }
+  };
+  const recordSuccess = (actualModel: string | null): void => {
+    recordCallResult(clientInfo?.cacheKey ?? null, true);
+    recordHealth({ outcome: 'success', actualModel });
+    if (connectionId === null && usageDb === currentUsageDb) notifyLLMSuccess();
+  };
 
   const timeoutMs = TIMEOUT_MS_BY_TIER[tier];
 
   let lastError: unknown;
   const callStart = Date.now();
-  log.debug(`调用 model=${modelId} provider=${resolvedProvider} connection=${connectionId ?? 'legacy'} op=${options.operationName ?? 'unknown'} tier=${tier} timeoutMs=${timeoutMs} promptLen=${options.prompt.length}`);
+  log.debug(`调用 model=${modelId} provider=${provider} connection=${connectionId ?? 'legacy'} op=${options.operationName ?? 'unknown'} tier=${tier} timeoutMs=${timeoutMs} promptLen=${options.prompt.length}`);
 
-  const isCliProvider = resolvedProvider === 'claude-cli' || resolvedProvider === 'codex-cli';
-  const maxAttempts = isCliProvider ? 1 : MAX_RETRIES;
+  const maxAttempts = routeIsCli ? 1 : MAX_RETRIES;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
+      if (connection && connectionId && !clientInfo) {
+        clientInfo = await getClientByConnection(connectionId, connection);
+      }
       if (callSignal.aborted) {
         throw callSignal.reason ?? new Error('LLM call aborted');
       }
       // ---- 本机订阅 CLI 路径（固定单次，不套 HTTP retry） ----
-      if (resolvedProvider === 'claude-cli' || resolvedProvider === 'codex-cli') {
+      if (provider === 'claude-cli' || provider === 'codex-cli') {
         if (!usageDb || !connectionId) {
           throw new CliLLMError('protocol', '本机订阅连接数据库尚未初始化');
         }
         const result = await runCliLLM(usageDb, getDataDir(), {
           connectionId,
-          providerType: resolvedProvider,
+          providerType: provider,
           modelAlias: modelId,
           system,
           prompt: options.prompt,
@@ -1108,78 +1116,62 @@ export async function callLLM(options: {
           },
         });
         try {
+          const cacheCreate = provider === 'claude-cli' ? result.providerUsage?.cache_creation_input_tokens : null;
           logUsage(
+            usageDb,
             route,
             result.actualModel,
             options.operationName,
             result.inputTokens,
             result.outputTokens,
             0,
-            0,
+            typeof cacheCreate === 'number' && Number.isFinite(cacheCreate) && cacheCreate > 0 ? cacheCreate : 0,
             result.cachedInputTokens ?? 0,
             result.reasoningTokens ?? 0,
           );
         } catch (error) {
           log.error(`CLI 调用已完成，但用量记录失败: ${(error as Error).message}`);
         }
-        const event: LLMCallEvent = {
-          scopeId: route.scopeId,
-          connectionId,
-          providerType: route.providerType,
-          modelAlias: modelId,
-          actualModel: result.actualModel,
-          outcome: 'success',
-          probeToken: healthProbeToken,
-        };
-        recordConnectionSuccessBestEffort(usageDb, event, 'CLI');
+        recordSuccess(result.actualModel);
         log.debug(`完成 CLI op=${options.operationName ?? 'unknown'} model=${result.actualModel ?? modelId} 耗时=${Date.now() - callStart}ms`);
         return result.text;
       }
 
       // ---- Gemini 路径 ----
-      if (resolvedProvider === 'gemini') {
-        const geminiOpts: Parameters<typeof callGeminiLLM>[0] = {
+      if (provider === 'gemini') {
+        const result = await callGeminiLLM({
           modelId, prompt: options.prompt, system, maxTokens, timeoutMs,
+          apiKey: connectionId ? clientInfo?.geminiApiKey : config.gemini.api_key,
           signal: callSignal,
-        };
-        if (resolvedGeminiApiKey) {
-          geminiOpts.apiKeyOverride = resolvedGeminiApiKey;
-        }
-        const result = await callGeminiLLM(geminiOpts);
-        logUsage(route, modelId, options.operationName, result.inputTokens, result.outputTokens, 0);
+        });
+        callSignal.throwIfAborted();
+        logUsage(usageDb, route, modelId, options.operationName, result.inputTokens, result.outputTokens, result.thinkingTokens);
         log.debug(`完成 op=${options.operationName ?? 'unknown'} tokens=${result.inputTokens}+${result.outputTokens} 耗时=${Date.now() - callStart}ms`);
-        recordCallResult(resolvedCacheKey, true);
-        if (usageDb) {
-          recordConnectionSuccessBestEffort(usageDb, {
-              scopeId: route.scopeId,
-              connectionId: route.connectionId,
-              providerType: route.providerType,
-              modelAlias: modelId,
-              actualModel: modelId,
-              outcome: 'success',
-              probeToken: healthProbeToken,
-            }, 'Gemini');
-        }
-        if (route.connectionId === null) notifyLLMSuccess();
+        recordSuccess(modelId);
         return result.text;
       }
 
       // ---- OpenAI Compatible 路径（Ollama / openai-compatible） ----
-      if (resolvedProvider === 'ollama' || resolvedProvider === 'openai-compatible') {
-        if (!resolvedOpenaiBaseUrl) {
-          throw new LLMServiceError(`OpenAI-compatible base URL 未配置 (provider=${resolvedProvider})`);
+      if (provider === 'ollama' || provider === 'openai-compatible') {
+        const baseUrl = !connectionId && provider === 'ollama' && config.ollama.url
+          ? normalizeBaseUrl(config.ollama.url)
+          : clientInfo?.openaiBaseUrl;
+        if (!baseUrl) {
+          throw new LLMServiceError(`OpenAI-compatible base URL 未配置 (provider=${provider})`);
         }
         const result = await callOpenAICompatibleLLM({
-          baseUrl: resolvedOpenaiBaseUrl,
+          baseUrl,
           modelId,
           prompt: options.prompt,
           system,
           maxTokens,
           timeoutMs,
-          apiKey: resolvedOpenaiApiKey,
+          apiKey: clientInfo?.openaiApiKey,
           signal: callSignal,
         });
+        callSignal.throwIfAborted();
         logUsage(
+          usageDb,
           route,
           modelId,
           options.operationName,
@@ -1188,24 +1180,12 @@ export async function callLLM(options: {
           result.thinkingTokens,
         );
         log.debug(`完成 op=${options.operationName ?? 'unknown'} tokens=${result.inputTokens}+${result.outputTokens} thinking=${result.thinkingTokens} 耗时=${Date.now() - callStart}ms`);
-        recordCallResult(resolvedCacheKey, true);
-        if (usageDb) {
-          recordConnectionSuccessBestEffort(usageDb, {
-              scopeId: route.scopeId,
-              connectionId: route.connectionId,
-              providerType: route.providerType,
-              modelAlias: modelId,
-              actualModel: modelId,
-              outcome: 'success',
-              probeToken: healthProbeToken,
-            }, 'OpenAI-compatible');
-        }
-        if (route.connectionId === null) notifyLLMSuccess();
+        recordSuccess(modelId);
         return result.text;
       }
 
       // ---- Claude 路径（Anthropic / Vertex） ----
-      const client = resolvedClient ?? await getClaudeClient(resolvedProvider as 'anthropic' | 'vertex');
+      const client = clientInfo?.client ?? await getClaudeClient(provider);
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       // 合并内部超时 signal 与外部 abort signal：任一触发都中止请求
@@ -1278,6 +1258,7 @@ export async function callLLM(options: {
           createParams,
           { signal: signalForCall },
         );
+        callSignal.throwIfAborted();
 
         const cacheCreate = (response.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0;
         const cacheRead = (response.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0;
@@ -1285,6 +1266,7 @@ export async function callLLM(options: {
         // cache 两项必须入账:input_tokens 只是未缓存余量,prompt cache 默认开启时
         // 漏记会让用量面板与成本估算系统性低估(write 1.25x / read 0.1x 计费,非 0)。
         logUsage(
+          usageDb,
           route,
           response.model,
           options.operationName,
@@ -1295,24 +1277,12 @@ export async function callLLM(options: {
           cacheRead,
         );
         log.debug(`完成 op=${options.operationName ?? 'unknown'} tokens=${response.usage.input_tokens}+${response.usage.output_tokens} cache_create=${cacheCreate} cache_read=${cacheRead} 耗时=${Date.now() - callStart}ms`);
-        const textBlock = response.content.find(b => b.type === 'text');
-        if (!textBlock) {
+        const text = response.content.map(block => block.type === 'text' ? block.text : '').join('');
+        if (!text) {
           log.warn(`LLM 响应不含 text block op=${options.operationName ?? 'unknown'} blocks=${response.content.map(b => b.type).join(',')}`);
         }
-        recordCallResult(resolvedCacheKey, true);
-        if (usageDb) {
-          recordConnectionSuccessBestEffort(usageDb, {
-              scopeId: route.scopeId,
-              connectionId: route.connectionId,
-              providerType: route.providerType,
-              modelAlias: modelId,
-              actualModel: response.model,
-              outcome: 'success',
-              probeToken: healthProbeToken,
-            }, 'Anthropic/Vertex');
-        }
-        if (route.connectionId === null) notifyLLMSuccess();
-        return textBlock ? textBlock.text : '';
+        recordSuccess(response.model);
+        return text;
       } finally {
         clearTimeout(timeout);
       }
@@ -1337,28 +1307,9 @@ export async function callLLM(options: {
       const backoffMs = BASE_DELAY_MS * Math.pow(2, attempt);
       const jitterMs = Math.floor(Math.random() * BASE_DELAY_MS);
       let waitMs = backoffMs + jitterMs;
-      if (err instanceof Anthropic.APIError && err.status === 429) {
-        // Retry-After 既可能是数字秒("60"),也可能是 HTTP-date ("Wed, 21 Oct 2015 07:28:00 GMT")
-        const retryAfter = (err.headers as Record<string, string> | undefined)?.['retry-after'];
-        let retryMs = 0;
-        if (retryAfter) {
-          const retrySeconds = parseInt(retryAfter, 10);
-          if (Number.isFinite(retrySeconds) && retrySeconds > 0) {
-            retryMs = retrySeconds * 1000;
-          } else {
-            const parsedDate = Date.parse(retryAfter);
-            if (Number.isFinite(parsedDate)) {
-              retryMs = Math.max(0, parsedDate - Date.now());
-            }
-          }
-          // 兜底封顶 600s(跟 standard tier 新值 600s 对齐)。原 180s 上限在
-          // standard tier 抬到 600s 后会让"标准 tier 任务的 Anthropic
-          // retry-after"被截断,触发提前重试再次 429。服务器明确指令 > 我们的
-          // 保守假设。
-          // 2026-05-21:从 180_000 → 600_000,跟 TIMEOUT_MS_BY_TIER.standard 对齐。
-          retryMs = Math.min(retryMs, 600_000);
-        }
-        if (retryMs > 0) waitMs = Math.max(waitMs, retryMs);
+      if (getErrorStatus(err) === 429) {
+        // SDK and REST both return Headers. Keep the per-attempt 600s cap.
+        waitMs = Math.max(waitMs, Math.min(retryAfterMs(err), 600_000));
       }
 
       // 失败诊断: 把 err.cause?.code 也打出来。Anthropic SDK 把 fetch 错误包装成
@@ -1374,7 +1325,7 @@ export async function callLLM(options: {
     }
   }
 
-  const finalCause = (lastError as { cause?: { code?: string } }).cause;
+  const finalCause = (lastError as { cause?: { code?: string } } | null)?.cause;
   const finalCauseInfo = finalCause?.code ? ` cause.code=${finalCause.code}` : '';
   if (lastError instanceof CliLLMError && lastError.kind === 'capacity') {
     // Account-scoped CLI calls are serialized; contention only defers this work.
@@ -1385,38 +1336,27 @@ export async function callLLM(options: {
 
   // 记录失败累计;>= FAILURE_RESET_THRESHOLD 时 evict cache entry,下次重建 SDK 实例
   // (避免 SDK 内部状态损坏后 daemon 无法自愈)。详见 recordCallResult 注释。
-  const evicted = recordCallResult(resolvedCacheKey, false);
+  const evicted = recordCallResult(clientInfo?.cacheKey ?? null, false);
   if (evicted) {
     log.warn(`LLM client 连续失败 ${FAILURE_RESET_THRESHOLD} 次,已 evict cache entry connection=${connectionId},下次调用将重建 SDK 实例`);
   }
 
-  if (usageDb && lastError) {
-    const healthError = healthErrorFrom(lastError);
-    try {
-      recordConnectionFailure(usageDb, {
-        scopeId: route.scopeId,
-        connectionId: route.connectionId,
-        providerType: route.providerType,
-        modelAlias: route.modelAlias,
-        outcome: healthError.kind === 'ambiguous_outcome'
-          ? 'ambiguous'
-          : healthError.kind === 'aborted'
-            ? 'aborted'
-            : healthError.kind === 'capacity'
-              ? 'capacity_deferred'
-              : 'definite_failure',
-        error: healthError,
-        probeToken: healthProbeToken,
-      });
-    } catch (error) {
-      log.error(`LLM 调用已失败，连接健康状态记录也失败: ${(error as Error).message}`);
-    }
+  const serviceFailure = isServiceError(lastError);
+  if (lastError instanceof CliLLMError || serviceFailure) {
+    const error = healthErrorFrom(lastError, connectionId);
+    recordHealth({
+      outcome: error.kind === 'ambiguous_outcome' ? 'ambiguous'
+        : error.kind === 'aborted' ? 'aborted'
+          : error.kind === 'capacity' ? 'capacity_deferred'
+            : 'definite_failure',
+      error,
+    });
   }
 
   if (lastError instanceof CliLLMError) throw lastError;
 
   // 包装为 LLMServiceError，便于 scheduler 区分
-  if (isServiceError(lastError)) {
+  if (serviceFailure) {
     throw new LLMServiceError(
       (lastError as Error).message,
       getErrorStatus(lastError),
@@ -1430,7 +1370,7 @@ export async function callLLM(options: {
       for (const resolve of activeCallDrainWaiters) resolve();
       activeCallDrainWaiters.clear();
     }
-    if (usageDb && healthProbeToken) {
+    if (usageDb?.open && healthProbeToken) {
       try {
         releaseConnectionHealthProbe(usageDb, route.scopeId, healthProbeToken);
       } catch (error) {

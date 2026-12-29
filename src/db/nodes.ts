@@ -1,4 +1,5 @@
-import { expandSourceKinds } from './node-provenance.js';
+import { nodeFilterSql } from './node-filter.js';
+import type { NodeUpdatePatch, NodeUpdateOptions } from './repository.js';
 import type Database from 'better-sqlite3';
 import type { BrainNode, NodeType } from '../types.js';
 import { generateId } from '../utils/id.js';
@@ -100,6 +101,20 @@ export function getNode(db: Database.Database, id: string): BrainNode | null {
   return db.prepare('SELECT * FROM nodes WHERE id = ?').get(id) as BrainNode | null;
 }
 
+/**
+ * 模型调用前后的乐观并发检查。必须在写入结果的同一事务内调用。
+ * 热度、连接数和更新时间可以由其他读者改变，不属于输入版本。
+ */
+export function isCurrentModelInput(db: Database.Database, expected: BrainNode): boolean {
+  const current = getNode(db, expected.id);
+  return !!current && !current.archived && !current.is_superseded
+    && current.version === expected.version && current.edit_seq === expected.edit_seq
+    && current.content === expected.content && current.title === expected.title
+    && current.tags === expected.tags && current.type === expected.type
+    && current.specificity === expected.specificity && current.subjectivity === expected.subjectivity
+    && current.actuality === expected.actuality;
+}
+
 export function getNodesByIds(db: Database.Database, ids: string[]): Map<string, BrainNode> {
   if (ids.length === 0) return new Map();
   // 长 ids 数组分批避免 SQLite SQLITE_MAX_VARIABLE_NUMBER 上限(默认 999):
@@ -120,9 +135,9 @@ export function getNodesByIds(db: Database.Database, ids: string[]): Map<string,
 export function updateNode(
   db: Database.Database,
   id: string,
-  patch: Partial<Pick<BrainNode, 'content' | 'title' | 'type' | 'heat' | 'refinement' | 'connectivity' | 'independence' | 'specificity' | 'subjectivity' | 'actuality' | 'tags' | 'archived' | 'is_keystone' | 'is_crystal' | 'is_tag' | 'is_meta' | 'maturity_score' | 'last_reconsolidated'>>,
+  patch: NodeUpdatePatch,
   changeReason?: string,
-  opts?: { skipEditSeqBump?: boolean },
+  opts?: NodeUpdateOptions,
 ): boolean {
   return db.transaction(() => {
     const node = getNode(db, id);
@@ -155,7 +170,7 @@ export function updateNode(
     if (fields.length === 0) return true;
 
     // 如果内容变更，保存版本历史并递增 version
-    if (patch.content && patch.content !== node.content) {
+    if (patch.content !== undefined && patch.content !== node.content) {
       db.prepare(`
         INSERT INTO node_versions (node_id, version, content, change_reason, changed_at)
         VALUES (?, ?, ?, ?, ?)
@@ -170,7 +185,11 @@ export function updateNode(
     // 必须可区分,否则本地代谢 bump 的 edit_seq 与用户编辑无法区分,跨设备并发时代谢会
     // 静默覆盖用户编辑(丢数据)。version 谱系门控仍 bump(上面),只 edit_seq 因果版本不动。
     if (touchedContent && !opts?.skipEditSeqBump) {
-      fields.push('edit_seq = edit_seq + 1');
+      // On legacy rows version was the effective sequence until the first user edit.
+      fields.push('edit_seq = COALESCE(NULLIF(edit_seq, 0), version, 0) + 1');
+    } else if (touchedContent && !node.edit_seq) {
+      // Freeze the legacy fallback before an automatic change advances version.
+      fields.push('edit_seq = version');
     }
 
     // 推 updated 时间戳：cloud reconcile 用 LWW 比较 updated 决定上传/下载，
@@ -249,6 +268,7 @@ export function listNodes(
   filter: {
     type?: NodeType;
     archived?: boolean;
+    is_meta?: boolean;
     createdAfter?: string;
     createdBefore?: string;
     tags?: string[];
@@ -258,13 +278,7 @@ export function listNodes(
     orderBy?: string;
   } = {},
 ): BrainNode[] {
-  const conditions: string[] = [];
-  const params: unknown[] = [];
-
-  if (filter.type) {
-    conditions.push('type = ?');
-    params.push(filter.type);
-  }
+  const { conditions, params } = nodeFilterSql(db, filter);
   if (filter.archived === false) {
     conditions.push('archived = 0');
     conditions.push('is_superseded = 0');
@@ -273,33 +287,6 @@ export function listNodes(
     // 导致传 true 时不加条件返回全部节点(见 P1-N)。
     conditions.push('archived = 1');
   }
-  if (filter.createdAfter) {
-    conditions.push('created >= ?');
-    params.push(filter.createdAfter);
-  }
-  if (filter.createdBefore) {
-    conditions.push('created <= ?');
-    params.push(filter.createdBefore);
-  }
-  if (filter.tags && filter.tags.length > 0) {
-    // 多值 AND：tags 以 JSON array string 存储，逐 tag 做 LIKE '%"tag"%'，全部命中才返回。
-    // 转义 %/_ 防止 tag 内含通配符误扩，与 recall.ts index_ref 分支同一套写法。
-    for (const tag of filter.tags) {
-      const escaped = tag.replace(/%/g, '\\%').replace(/_/g, '\\_');
-      conditions.push(`tags LIKE ? ESCAPE '\\'`);
-      params.push(`%"${escaped}"%`);
-    }
-  }
-  if (filter.fromAgents && filter.fromAgents.length > 0) {
-    // 多值 OR：source_tool 命中其一（brain_recall from_agents 维度）。
-    const marks = filter.fromAgents.map(() => '?').join(', ');
-    const kinds = expandSourceKinds(filter.fromAgents);
-    const provenance = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_provenance'").get()
-      ? ` OR id IN (SELECT node_id FROM node_provenance WHERE source_kind IN (${kinds.map(() => '?').join(', ')}))` : '';
-    conditions.push(`(source_tool IN (${marks})${provenance})`);
-    params.push(...filter.fromAgents, ...(provenance ? kinds : []));
-  }
-
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   // 白名单防止 SQL 注入
   const ALLOWED_ORDER = new Set([
@@ -311,8 +298,11 @@ export function listNodes(
   const limit = filter.limit ?? 50;
   const offset = filter.offset ?? 0;
 
+  // 召回按创建时间浏览时沿已有索引取足即停，避免遍历活跃节点再排序。
+  const source = order === 'created DESC' && filter.is_meta === false
+    ? 'nodes INDEXED BY idx_nodes_created' : 'nodes';
   return db.prepare(
-    `SELECT * FROM nodes ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
+    `SELECT * FROM ${source} ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
   ).all(...params, limit, offset) as BrainNode[];
 }
 
@@ -328,7 +318,7 @@ export function getNodeCount(db: Database.Database, archived?: boolean): number 
   return (db.prepare('SELECT COUNT(*) as cnt FROM nodes').get() as { cnt: number }).cnt;
 }
 
-export function bumpHeat(db: Database.Database, id: string, delta: number = 0.1): void {
+export function bumpHeat(db: Database.Database, id: string, delta = 0.1, preserveUpdated = false): void {
   // 更新 heat 的同时内联刷新 maturity_score，避免额外查询
   // maturity_score = wH * heat + wR * refinement + wC * connectivity + wI * independence
   // 修复(2026-05-19):heat 字段语义统一钳到 1.0。原版钳到 10 但 synaptic decay
@@ -348,7 +338,7 @@ export function bumpHeat(db: Database.Database, id: string, delta: number = 0.1)
                      + ? * refinement
                      + ? * connectivity
                      + ? * independence,
-      updated = ?
-    WHERE id = ? AND is_superseded = 0
-  `).run(delta, wH, delta, wR, wC, wI, now(), id);
+      updated = COALESCE(?, updated)
+    WHERE id = ? AND is_superseded = 0 AND archived = 0
+  `).run(delta, wH, delta, wR, wC, wI, preserveUpdated ? null : now(), id);
 }

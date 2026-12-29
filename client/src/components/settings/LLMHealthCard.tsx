@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Clock, Loader2, RotateCw } from 'lucide-react'
 import type { LLMHealthSnapshot } from '../../lib/api-contract'
@@ -8,29 +8,38 @@ import { formatHealthRelativeTime } from '../../lib/health-relative-time'
 export function LLMHealthCard() {
   const { t, i18n } = useTranslation('settings')
   const [health, setHealth] = useState<LLMHealthSnapshot | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+  const revision = useRef(0)
   const [expanded, setExpanded] = useState(false)
   const [retryingId, setRetryingId] = useState<string | null>(null)
 
-  useEffect(() => {
-    let cancelled = false
-    const fetchHealth = async () => {
-      try {
-        const snapshot = await window.api.llm.getHealth()
-        if (!cancelled) setHealth(snapshot)
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
+  const read = useCallback(async (request: () => Promise<LLMHealthSnapshot>) => {
+    const current = ++revision.current
+    try {
+      const snapshot = await request()
+      if (current !== revision.current) return
+      setHealth(snapshot)
+      setFailed(false)
+    } catch {
+      if (current === revision.current) setFailed(true)
     }
-    fetchHealth()
-    const unsubscribe = window.api.llm.onHealthChanged(snapshot => setHealth(snapshot))
+  }, [])
+
+  useEffect(() => {
+    const fetchHealth = () => read(() => window.api.llm.getHealth())
+    void fetchHealth()
+    const unsubscribe = window.api.llm.onHealthChanged(snapshot => {
+      revision.current++
+      setHealth(snapshot)
+      setFailed(false)
+    })
     const timer = setInterval(fetchHealth, 30_000)
     return () => {
-      cancelled = true
+      revision.current++
       clearInterval(timer)
       unsubscribe()
     }
-  }, [])
+  }, [read])
 
   const formatRelative = (timestamp: number) => formatHealthRelativeTime(timestamp, i18n.language, t('model.serviceStatus.never'))
 
@@ -51,7 +60,7 @@ export function LLMHealthCard() {
   const reset = async (connectionId: string) => {
     setRetryingId(connectionId || 'legacy')
     try {
-      setHealth(await window.api.llm.resetAndRetry(connectionId || undefined))
+      await read(() => window.api.llm.resetAndRetry(connectionId || undefined))
     } finally {
       setRetryingId(null)
     }
@@ -59,7 +68,13 @@ export function LLMHealthCard() {
 
   return (
     <Section title={t('model.serviceStatus.title')}>
-      {loading || !health ? (
+      {failed && (
+        <p role="alert" className="flex gap-2 text-xs text-red-400">
+          {t('common:errors.unexpectedError')}
+          <button className="underline" onClick={() => read(() => window.api.llm.getHealth())}>{t('common:errors.retry')}</button>
+        </p>
+      )}
+      {!health && failed ? null : !health ? (
         <div className="flex items-center gap-2 text-xs text-gray-500">
           <Loader2 size={12} className="animate-spin" />
           {t('common:loading')}

@@ -8,7 +8,7 @@
 
 import type Database from 'better-sqlite3';
 import type { BrainNode } from '../types.js';
-import { updateNode, getNode, parseTags } from '../db/nodes.js';
+import { updateNode, getNode, isCurrentModelInput, parseTags } from '../db/nodes.js';
 import { getVectorForNode, searchVectors } from '../db/vectors.js';
 import { createLink, linkExists, getRejectedTagNamesForNode, getRecentRejectedNodesAcrossTags } from '../db/links.js';
 import { isVecLoaded } from '../db/connection.js';
@@ -154,45 +154,48 @@ export async function runAnnotation(
         const ann = annByIndex.get(i + 1); // prompt 中编号从 1 开始
         if (!ann) continue;
 
-        // 合并标签：保留已有 + LLM 补充；过滤掉用户已拒绝的标签名（防止重新打上）
-        // 大小写无关比较——LLM 常返回不同大小写的同名标签（"React" vs "react"），
-        // 严格比较会让 rejection 被绕过。
-        const currentTags = parseTags(node.tags);
-        const rejectedNames = nodesWithContext[i].rejectedTagNames;
-        const lowerRejected = new Set(rejectedNames.map(n => n.toLowerCase()));
-        const filteredAnnTags = (ann.tags ?? []).filter(t => !lowerRejected.has(t.toLowerCase()));
-        const mergedTags = [...new Set([...currentTags, ...filteredAnnTags])];
+        db.transaction(() => {
+          if (!isCurrentModelInput(db, node) || getNode(db, node.id)?.refinement !== 0) return;
+          // 合并标签：保留已有 + LLM 补充；过滤掉用户已拒绝的标签名（防止重新打上）
+          // 大小写无关比较——LLM 常返回不同大小写的同名标签（"React" vs "react"），
+          // 严格比较会让 rejection 被绕过。
+          const currentTags = parseTags(node.tags);
+          const rejectedNames = getRejectedTagNamesForNode(db, node.id);
+          const lowerRejected = new Set(rejectedNames.map(n => n.toLowerCase()));
+          const filteredAnnTags = (ann.tags ?? []).filter(t => !lowerRejected.has(t.toLowerCase()));
+          const mergedTags = [...new Set([...currentTags, ...filteredAnnTags])];
 
-        // 校验维度分数在 0-1 范围
-        const clamp = (v: number) => Math.max(0, Math.min(1, v));
-        const specificity = typeof ann.specificity === 'number' ? clamp(ann.specificity) : undefined;
-        const subjectivity = typeof ann.subjectivity === 'number' ? clamp(ann.subjectivity) : undefined;
-        const actuality = typeof ann.actuality === 'number' ? clamp(ann.actuality) : undefined;
+          // 校验维度分数在 0-1 范围
+          const clamp = (v: number) => Math.max(0, Math.min(1, v));
+          const specificity = typeof ann.specificity === 'number' ? clamp(ann.specificity) : undefined;
+          const subjectivity = typeof ann.subjectivity === 'number' ? clamp(ann.subjectivity) : undefined;
+          const actuality = typeof ann.actuality === 'number' ? clamp(ann.actuality) : undefined;
 
-        // 双写：维度 + 从维度派生 legacy type + 标题
-        const patch: Parameters<typeof updateNode>[2] = {
-          tags: mergedTags.length > 0 ? JSON.stringify(mergedTags) : undefined,
-          refinement: 0.1,
-        };
-        // 仅在节点尚无标题时写入 LLM 生成的标题
-        if (ann.title && !node.title) {
-          patch.title = ann.title;
-        }
-        if (specificity !== undefined) patch.specificity = specificity;
-        if (subjectivity !== undefined) patch.subjectivity = subjectivity;
-        if (actuality !== undefined) patch.actuality = actuality;
-        if (specificity !== undefined && subjectivity !== undefined && actuality !== undefined) {
-          patch.type = dimensionsToLegacyType({ specificity, subjectivity, actuality }) as BrainNode['type'];
-        }
+          // 双写：维度 + 从维度派生 legacy type + 标题
+          const patch: Parameters<typeof updateNode>[2] = {
+            tags: mergedTags.length > 0 ? JSON.stringify(mergedTags) : undefined,
+            refinement: 0.1,
+          };
+          // 仅在节点尚无标题时写入 LLM 生成的标题
+          if (ann.title && !node.title) {
+            patch.title = ann.title;
+          }
+          if (specificity !== undefined) patch.specificity = specificity;
+          if (subjectivity !== undefined) patch.subjectivity = subjectivity;
+          if (actuality !== undefined) patch.actuality = actuality;
+          if (specificity !== undefined && subjectivity !== undefined && actuality !== undefined) {
+            patch.type = dimensionsToLegacyType({ specificity, subjectivity, actuality }) as BrainNode['type'];
+          }
 
-        updateNode(db, node.id, patch, undefined, { skipEditSeqBump: true });
+          updateNode(db, node.id, patch, undefined, { skipEditSeqBump: true });
 
-        // 即时建立 tagged 链接：检查标注后的 tags 是否有对应的已存在 tag 节点
-        if (mergedTags.length > 0) {
-          linkToExistingTagNodes(db, node.id, node.content, mergedTags);
-        }
+          // 即时建立 tagged 链接：检查标注后的 tags 是否有对应的已存在 tag 节点
+          if (mergedTags.length > 0) {
+            linkToExistingTagNodes(db, node.id, node.content, mergedTags);
+          }
 
-        annotated++;
+          annotated++;
+        }).immediate();
       }
 
       totalAnnotated += annotated;

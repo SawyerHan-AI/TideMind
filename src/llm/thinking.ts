@@ -27,24 +27,34 @@ export interface ProcessThinkResult {
  */
 export function processThinkTags(rawText: string): ProcessThinkResult {
   let thinkingChars = 0;
-  // 全局替换成对的 <think>...</think>。
-  // 注意:旧实现只匹配开头的(^锚点),会把正文中再插入的 <think> 原样返回给下游
-  // 污染用户可见内容。本版本放开为全局匹配。
-  let cleaned = rawText.replace(/<think>([\s\S]*?)<\/think>\s*/g, (_full, inner: string) => {
-    thinkingChars += inner.length;
-    return '';
-  });
+  const open = '<think>';
+  const close = '</think>';
+  const pieces: string[] = [];
+  let cursor = 0;
+  // Match pairs in order. If the closing tag is missing, searching again from
+  // every subsequent opening tag would repeatedly scan the same suffix.
+  while (cursor < rawText.length) {
+    const start = rawText.indexOf(open, cursor);
+    if (start < 0) break;
+    const end = rawText.indexOf(close, start + open.length);
+    if (end < 0) break;
+    pieces.push(rawText.slice(cursor, start));
+    thinkingChars += end - start - open.length;
+    cursor = end + close.length;
+    while (cursor < rawText.length && /\s/.test(rawText[cursor])) cursor++;
+  }
+  let cleaned = pieces.join('') + rawText.slice(cursor);
   // 历史 bug(S8, 2026-05-09):非贪婪 <think>...</think> 仅匹配成对标签,
   // 当 max_tokens 把响应截断在 <think> 内部时,孤立的 <think> 没有闭合,
   // replace 不会动它 → 整段未闭合的推理内容被当 text 返回上游(parseLLMJson
   // 把它当 garbage 抛出,但用户看不到失败,只看到诡异输出)。
   // 修复:检测残余孤立 <think>,从该位置到串尾的内容也算 thinking 剥离。
-  const orphan = cleaned.indexOf('<think>');
+  const orphan = cleaned.indexOf(open);
   if (orphan >= 0) {
     thinkingChars += cleaned.length - orphan;
     cleaned = cleaned.slice(0, orphan);
   }
-  const text = cleaned.replace(/^\s+/, '').replace(/\s+$/, '');
+  const text = cleaned.trim();
   const thinkingTokens = Math.ceil(thinkingChars / 4);
   return { text, thinkingChars, thinkingTokens };
 }

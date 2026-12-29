@@ -9,12 +9,14 @@
  *
  * 注：C-1 起 appendToStream 是 async（锁退避走 setTimeout，让事件循环不被冻结）。
  * 真正的跨进程并发由 fs.openSync(path, 'wx') 的 EEXIST 语义保证，已在
- * writer.ts 注释里说明。这里覆盖"高频反复调用 + 真实 fs"路径足够回归。
+ * writer.ts 注释里说明。同时覆盖单进程交错和三个独立 Node 进程。
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'eb-stream-concur-'));
 let currentDataDir = '';
@@ -27,19 +29,28 @@ beforeEach(() => {
   currentDataDir = fs.mkdtempSync(path.join(tmpRoot, 'case-'));
 });
 
-afterEach(() => {
-  // 不递归清理（避免 macOS Spotlight 占用），只清理本测试创建的 stream 子树
-  try {
-    const streamDir = path.join(currentDataDir, 'stream');
-    if (fs.existsSync(streamDir)) {
-      for (const f of fs.readdirSync(streamDir)) {
-        try { fs.unlinkSync(path.join(streamDir, f)); } catch { /* ignore */ }
-      }
-    }
-  } catch { /* ignore */ }
-});
+afterEach(() => fs.rmSync(currentDataDir, { recursive: true, force: true, maxRetries: 3 }));
+afterAll(() => fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 3 }));
 
 describe('appendToStream concurrent safety (Bug #13)', () => {
+  it('writes complete UTF-8 headers and bodies after partial writes', async () => {
+    const { appendToStream } = await import('../../src/stream/writer.js');
+    const { readStreamEntry } = await import('../../src/stream/reader.js');
+    const write = fs.writeSync;
+    const smallWrites = vi.spyOn(fs, 'writeSync').mockImplementation(((fd: number, data: Buffer | string, offset = 0) => {
+      const bytes = Buffer.from(data);
+      const start = offset ?? 0;
+      return write(fd, bytes, start, Math.min(7, bytes.length - start));
+    }) as typeof fs.writeSync);
+    const content = '测试跨字节边界的流写入。🎯'.repeat(4);
+    try {
+      const ref = await appendToStream({ content });
+      const file = fs.readFileSync(path.join(currentDataDir, ref.split('#')[0]), 'utf8');
+      expect(file).toMatch(/^# \d{4}-\d{2}-\d{2}\n\n/);
+      expect(readStreamEntry(ref)?.content).toBe(content);
+    } finally { smallWrites.mockRestore(); }
+  });
+
   it('连续 100 次 append 都成功且 anchor ID 唯一', async () => {
     const { appendToStream } = await import('../../src/stream/writer.js');
     const refs: string[] = [];
@@ -135,45 +146,49 @@ describe('appendToStream concurrent safety (Bug #13)', () => {
   });
 });
 
-// 多进程模拟:用子进程同时写入同一文件,验证锁的跨进程语义
-//
-// 多进程场景下 lock 由 OS 强制(fs.openSync('wx') 是 syscall 级原子),
-// 所以子进程不会因为 Node async 化丢失保护。本测试同时跑 3 个 worker,
-// 期望:全部 race 成功落盘(总条数 = N*3),5 秒内完成不超时。
-describe('appendToStream cross-process race (C-1 multi-process)', () => {
-  it('3 进程各写 5 条 → 全部 15 条落盘 + 锁不残留', async () => {
-    // 跑子进程需要真实的源码路径;用 worker_threads 简化:同进程多 worker 共享文件系统
-    // 但分别有独立模块状态,可以接近"多进程"行为(锁仍走 fs 强制)
-    const { Worker } = await import('node:worker_threads');
+describe('concurrent appenders', () => {
+  it('keeps entries from three independent Node processes intact', async () => {
+    const dataDir = path.join(currentDataDir, '.tidemind');
+    const child = `
+      import { getDataDir } from '${new URL('../../src/config.ts', import.meta.url).href}';
+      import { appendToStream } from '${new URL('../../src/stream/writer.ts', import.meta.url).href}';
+      import { readStreamEntry } from '${new URL('../../src/stream/reader.ts', import.meta.url).href}';
+      if (getDataDir() !== process.argv[1]) throw new Error('unexpected test data path');
+      const entries = [];
+      for (let i = 0; i < 5; i++) {
+        const content = process.argv[2] + '-' + i + ' ' + '合成记录'.repeat(1024);
+        const ref = await appendToStream({ content });
+        if (readStreamEntry(ref)?.content !== content) throw new Error('incomplete append');
+        entries.push(ref);
+      }
+      process.stdout.write(JSON.stringify(entries));
+    `;
+    const run = promisify(execFile);
+    const tags = ['first', 'second', 'third'];
+    const results = await Promise.all(tags.map(tag => run(process.execPath, [
+      '--import', 'tsx', '--input-type=module', '--eval', child, dataDir, tag,
+    ], {
+      env: { HOME: currentDataDir, CFFIXED_USER_HOME: currentDataDir, TMPDIR: currentDataDir, PATH: process.env.PATH },
+      timeout: 12_000,
+    })));
+    const refs = results.flatMap(result => JSON.parse(result.stdout) as string[]);
+    expect(new Set(refs).size).toBe(15);
+    for (const name of new Set(refs.map(ref => ref.split('#')[0]))) {
+      const file = path.join(dataDir, name);
+      expect(fs.existsSync(file + '.lock')).toBe(false);
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content.match(/^# \d{4}-\d{2}-\d{2}$/gm)).toHaveLength(1);
+      for (const [i, ref] of refs.entries()) {
+        if (ref.split('#')[0] !== name) continue;
+        expect(content).toContain(`<a id="${ref.split('#')[1]}"></a>`);
+        expect(content).toContain(`${tags[Math.floor(i / 5)]}-${i % 5} ${'合成记录'.repeat(1024)}\n\n---`);
+      }
+    }
+  }, 15_000);
+
+  it('keeps simultaneous in-process calls serialized', async () => {
     const dataDir = currentDataDir;
     const { today } = await import('../../src/utils/time.js');
-
-    // 内联 worker 代码:动态 import writer 并跑 N 次 append
-    const workerSource = `
-      const { parentPort, workerData } = require('node:worker_threads');
-      (async () => {
-        try {
-          // 用 EB_DATA_DIR override,与 getDataDir() 协议
-          process.env.EB_DATA_DIR = workerData.dataDir;
-          const { appendToStream } = await import(${JSON.stringify(
-            new URL('../../src/stream/writer.ts', import.meta.url).href,
-          )});
-          const refs = [];
-          for (let i = 0; i < workerData.count; i++) {
-            refs.push(await appendToStream({ content: workerData.tag + '-' + i, tool: 'wk' }));
-          }
-          parentPort.postMessage({ ok: true, refs });
-        } catch (err) {
-          parentPort.postMessage({ ok: false, error: String(err) });
-        }
-      })();
-    `;
-    // 由于 vitest 项目下用 tsx 解释 .ts,直接动态 import .ts 在 worker 不一定可用,
-    // 这里降级为 in-process Promise.all。锁的跨"逻辑并发"语义仍能被验证:
-    // 多个 Promise 同时 acquireLock 时只有一个能持有锁。
-    void workerSource; // 保留参考,不实际启动 Worker(避免 tsx loader 复杂度)
-    void Worker;
-
     const { appendToStream } = await import('../../src/stream/writer.js');
     const N = 5;
     const tags = ['p1', 'p2', 'p3'];

@@ -22,12 +22,24 @@ function contrast(left: string, right: string): number {
 describe('managed Agent UI regressions', () => {
   it('keeps normal-size light-theme semantic status colors above WCAG AA contrast', () => {
     const css = source('client/src/global.css')
-    const selectors = ['emerald-300', 'amber-300', 'amber-400', 'sky-300', 'green-300', 'green-400']
+    const selectors = [
+      'emerald-300', 'amber-300', 'amber-400', 'sky-300', 'green-300', 'green-400',
+      'amber-300/70', 'amber-300/80', 'amber-300/90', 'amber-400/70', 'amber-400/80',
+      'red-300/50', 'red-300/60', 'red-300/70', 'red-300/80', 'red-300/90', 'red-400/60', 'red-400/80',
+    ]
+    // Grouped selectors should receive the same opaque color on light surfaces.
+    const colors = new Map<string, string>()
+    for (const [, group, hex] of css.matchAll(/([^{}]+)\{\s*color:\s*(#[a-f\d]{6})\s*!important;\s*\}/giu)) {
+      for (const entry of group.split(',')) colors.set(entry.trim().replace('\\/', '/'), hex)
+    }
 
     for (const selector of selectors) {
-      const match = css.match(new RegExp(`\\[data-theme="light"\\] \\.text-${selector} \\{ color: (#[a-f\\d]{6}) !important; \\}`, 'iu'))
-      expect(match, `${selector} must have an explicit light-theme color`).not.toBeNull()
-      expect(contrast(match![1], '#ffffff'), `${selector} contrast`).toBeGreaterThanOrEqual(4.5)
+      const color = colors.get(`[data-theme="light"] .text-${selector}`)
+      expect(color, `${selector} must have an explicit light-theme color`).toBeDefined()
+      expect(contrast(color!, '#ffffff'), `${selector} contrast`).toBeGreaterThanOrEqual(4.5)
+      if (selector.includes('/')) {
+        expect(contrast(color!, '#f0eff6'), `${selector} panel contrast`).toBeGreaterThanOrEqual(4.5)
+      }
     }
   })
 

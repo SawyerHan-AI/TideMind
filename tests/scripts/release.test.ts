@@ -218,6 +218,16 @@ describe('release script helpers', () => {
     expect(resolveUpdatePreviousVersions('0.2.104')).toEqual(['0.2.103']);
   });
 
+  it('protects the 0.2.104 upgrade contract and the new 0.2.105 candidate', () => {
+    for (const [version, previous] of [['0.2.104', '0.2.103'], ['0.2.105', '0.2.104']] as const) {
+      expect(releaseMacArchitectures(version)).toEqual(['arm64']);
+      expect(resolveUpdatePreviousVersions(version)).toEqual([previous]);
+      expect(() => resolveUpdatePreviousVersions(version, '0.2.102')).toThrow();
+      expect(() => assertReleaseBypassesAllowed(version, { skipHealth: true })).toThrow();
+      expect(() => assertReleaseBypassesAllowed(version, { forceTag: true })).toThrow();
+    }
+  });
+
   it('rejects a stale local or remote release tag before external release writes', () => {
     const base = {
       localTagHead: '',

@@ -112,6 +112,7 @@ describe('refreshTokenIfNeeded inflight mutex (CRITICAL: rotating refresh-token)
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    vi.useRealTimers();
     try { fs.rmSync(state.tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
@@ -216,8 +217,13 @@ describe('refreshTokenIfNeeded inflight mutex (CRITICAL: rotating refresh-token)
     const authClient = await loadAuthClient();
     authClient.initAuth();
 
-    // 第一次:期望抛 transient
-    await expect(authClient.refreshTokenIfNeeded()).rejects.toThrow(/refresh_token transient/);
+    // 退避期间不得提前重试，精确推进到 500ms 后按临时失败处理。
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const failure = expect(authClient.refreshTokenIfNeeded()).rejects.toThrow(/refresh_token transient/);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(state.fetchCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
     // 503 内部会重试 1 次,所以 fetch 是 2(不是 1),但 mutex 仍只允许 1 个真实 caller 入场
     expect(state.fetchCalls).toBe(2);
     // 关键:登录态保留(不能被无声登出)

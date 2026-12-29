@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 版本号一致性守护:9 处版本号必须完全一致,CI 中跑,漂移立即 fail。
+ * 版本号一致性守护:10 处版本号必须完全一致,CI 中跑,漂移立即 fail。
  *
  * 追踪的位置:
  *   1. package.json (root)
@@ -10,10 +10,10 @@
  *   5. pro/cloud-server/package.json
  *   6. pro/cloud-server/package-lock.json
  *   7. pro/cloud-server/src/server.ts     ("status":"ok","version":"X.Y.Z")
- *   8. pro/cloud-server/src/mcp/handler.ts (version: 'X.Y.Z')
- *   9. client/src/components/settings/AboutSection.tsx (useState('X.Y.Z'))
- *   10. client/electron/agent-integration/release-manifest.ts
+ *   8. client/src/components/settings/AboutSection.tsx (useState('X.Y.Z'))
+ *   9. client/electron/agent-integration/release-manifest.ts
  *      (AGENT_INTEGRATION_RELEASE_MANIFEST_VERSION)
+ *   10. scripts/agent-integration-host-acceptance-requirements.json (appVersion)
  */
 
 import fs from 'node:fs';
@@ -80,6 +80,11 @@ export const checks = [
     file: 'client/electron/agent-integration/release-manifest.ts',
     extract: (content) =>
       content.match(/export\s+const\s+AGENT_INTEGRATION_RELEASE_MANIFEST_VERSION\s*=\s*['"]([\d.]+)['"]/)?.[1],
+  },
+  {
+    // A stale acceptance contract silently falls back to the generic release path.
+    file: 'scripts/agent-integration-host-acceptance-requirements.json',
+    extract: (content) => JSON.parse(content).appVersion,
   },
 ];
 

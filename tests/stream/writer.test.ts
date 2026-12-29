@@ -39,12 +39,7 @@ vi.mock('node:fs', async () => {
     ...actual,
     default: {
       ...actual,
-      accessSync: vi.fn((p: string) => {
-        // 只对目标 .md 文件生效；锁文件应总能走 EEXIST 分支
-        if (p.endsWith('.md') && !fileExists) {
-          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-        }
-      }),
+      fstatSync: vi.fn(() => ({ isFile: () => true, size: fileExists ? 100 : 0 })),
       mkdirSync: vi.fn(),
       openSync: vi.fn((p: string, flag: string) => {
         if (typeof flag === 'string' && flag === 'wx') {
@@ -58,18 +53,20 @@ vi.mock('node:fs', async () => {
         fdToPath.set(fd, p);
         return fd;
       }),
-      writeSync: vi.fn((fd: number, content: string) => {
+      writeSync: vi.fn((fd: number, bytes: Buffer, offset: number, length: number) => {
+        const content = bytes.toString('utf8', offset, offset + length);
         const p = fdToPath.get(fd) ?? '';
-        if (p.endsWith('.md.lock')) return content.length; // lock 内容忽略
+        if (p.endsWith('.md.lock')) return length; // lock 内容忽略
         if (p.endsWith('.md')) {
           // 第一次写入：判断是 header 还是 block
           if (content.startsWith('# ') && !writtenHeader) {
             writtenHeader = content;
+            fileExists = true;
           } else {
             appendedContent += content;
           }
         }
-        return content.length;
+        return length;
       }),
       fsyncSync: vi.fn(() => { fsyncCalls++; }),
       closeSync: vi.fn((fd: number) => {
@@ -153,8 +150,8 @@ describe('appendToStream', () => {
 
   it('每次 append 至少调用一次 fsyncSync（持久性保证）', async () => {
     await appendToStream({ content: '内容' });
-    // 新文件场景：header fsync + block fsync = 2 次
-    expect(fsyncCalls).toBeGreaterThanOrEqual(1);
+    // 标题与正文写入同一个 fd，返回前统一刷盘。
+    expect(fsyncCalls).toBe(1);
   });
 
   it('写完后释放锁文件', async () => {
@@ -259,6 +256,24 @@ describe('appendToStream - cross-process lock acquireLock retry', () => {
     vi.mocked(fs.unlinkSync).mockImplementation(originalUnlinkSync as any);
   });
 
+  it('过期锁无法清理时及时返回实际错误，不在主线程重复抢锁', async () => {
+    lockHeld = true;
+    const denied = Object.assign(new Error('cannot remove lock'), { code: 'EACCES' });
+    vi.mocked(fs.statSync).mockReturnValueOnce({ mtimeMs: Date.now() - 31_000 } as fs.Stats);
+    vi.mocked(fs.unlinkSync).mockImplementationOnce(() => {
+      lockHeld = false; // Limit a broken implementation to one retry.
+      throw denied;
+    });
+    await expect(appendToStream({ content: 'uncommitted' })).rejects.toBe(denied);
+    expect(appendedContent).toBe('');
+  });
+
+  it('zero-byte writes fail and release the lock', async () => {
+    vi.mocked(fs.writeSync).mockReturnValueOnce(0);
+    await expect(appendToStream({ content: 'not written' })).rejects.toThrow(/write/i);
+    expect(lockHeld).toBe(false);
+  });
+
   it('锁获取超过 5s deadline 时抛错(异步退避)', async () => {
     // C-1 起 acquireLock 用 `await sleep(delay)` 异步退避替代自旋。
     // mock Date.now() 让它每次调用都返回递增值,模拟时间快进越过 5s deadline。
@@ -361,7 +376,7 @@ describe('appendToStream - nanoid collision defense', () => {
 
 // ===== fsync 抛错 + fd 关闭兜底 =====
 describe('appendToStream - fsync error + fd close fallback', () => {
-  it('header fsyncSync 抛错时 closeSync 仍被调用(finally 保护)', async () => {
+  it('新文件 fsyncSync 抛错时 closeSync 仍被调用(finally 保护)', async () => {
     const originalFsync = vi.mocked(fs.fsyncSync).getMockImplementation();
     let fsyncErrorThrown = false;
     vi.mocked(fs.fsyncSync).mockImplementationOnce(() => {

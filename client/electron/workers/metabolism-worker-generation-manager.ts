@@ -31,6 +31,7 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
   private restartPromise: Promise<void> | null = null
   private startPromise: Promise<void> | null = null
   private restartRevision = 0
+  private controllerRevision = 0
   private stopped = false
   private degraded = false
   private mode: SchedulerWorkerMode
@@ -46,10 +47,14 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
     return this.generation
   }
 
+  private get controllerMode(): SchedulerWorkerMode {
+    return this.controllerRevision === this.restartRevision ? this.mode : 'paused'
+  }
+
   setScheduleContext(mode: SchedulerWorkerMode, cadence: SchedulerWorkerCadence): void {
     this.mode = mode
     this.cadence = cadence
-    this.controller?.setScheduleContext(mode, cadence)
+    this.controller?.setScheduleContext(this.controllerMode, cadence)
   }
 
   trigger(reason: SchedulerWorkerTriggerReason): void {
@@ -58,7 +63,7 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
 
   async start(): Promise<void> {
     if (this.controller || this.stopped) throw new Error('metabolism Worker generation manager cannot start')
-    const current = this.startNextGeneration().catch(error => {
+    const current = this.startNextGeneration(this.restartRevision).catch(error => {
       this.markDegraded(error)
       throw error
     }).finally(() => {
@@ -72,22 +77,27 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
     if (this.stopped) return Promise.reject(new Error('metabolism Worker generation manager stopped'))
     if (this.degraded) return Promise.reject(new Error('metabolism Worker generation manager degraded'))
     this.restartRevision += 1
-    if (this.restartPromise) return this.restartPromise
-    const current = this.restartUntilCurrent().catch(error => {
-      this.markDegraded(error)
-      throw error
-    }).finally(() => {
-      if (this.restartPromise === current) this.restartPromise = null
-    })
-    this.restartPromise = current
-    return current
+    // A booting controller cannot drain until ready. Pause its initial tick
+    // now and keep it paused through any intervening focus or resume events.
+    if (this.startPromise || this.restartPromise) this.controller?.setScheduleContext('paused', this.cadence)
+    this.restartPromise ??= this.restartUntilCurrent()
+    return this.restartPromise
   }
 
   private async restartUntilCurrent(): Promise<void> {
-    while (!this.stopped && !this.degraded) {
-      const targetRevision = this.restartRevision
-      await this.restartCurrentGeneration()
-      if (targetRevision === this.restartRevision) return
+    try {
+      while (!this.stopped && !this.degraded) {
+        const targetRevision = this.restartRevision
+        await this.restartCurrentGeneration(targetRevision)
+        if (targetRevision === this.restartRevision) return
+      }
+    } catch (error) {
+      this.markDegraded(error)
+      throw error
+    } finally {
+      // Clear in the same turn as the last revision check. A later .finally()
+      // would merge new requests into an already completed restart.
+      this.restartPromise = null
     }
   }
 
@@ -137,7 +147,7 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
     if (this.stopped) this.controller?.expediteShutdown?.()
   }
 
-  private async restartCurrentGeneration(): Promise<void> {
+  private async restartCurrentGeneration(targetRevision: number): Promise<void> {
     const starting = this.startPromise
     if (starting) await starting
     if (this.stopped || this.degraded) return
@@ -145,20 +155,15 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
     if (current) {
       const ended = this.waitForEnd(current)
       current.drainForRestart()
-      try {
-        await ended
-      } catch (error) {
-        // 普通runtime换代不能把未结算的同步SQL/CLI effect猜成已回滚。
-        // 仅session degraded并保留旧线程；应用shutdown的硬deadline才可terminate。
-        throw error
-      }
+      // 普通换代失败只标记降级并保留旧线程。只有应用退出的硬期限才允许强制终止。
+      await ended
       if (this.controller === current) this.controller = null
     }
     if (this.stopped) return
-    await this.startNextGeneration()
+    await this.startNextGeneration(targetRevision)
   }
 
-  private async startNextGeneration(): Promise<void> {
+  private async startNextGeneration(targetRevision: number): Promise<void> {
     if (this.stopped) return
     const nextGeneration = this.generation + 1
     const bootstrap = await this.options.buildBootstrap(nextGeneration)
@@ -166,6 +171,7 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
     if (bootstrap.lifecycleGeneration !== nextGeneration) throw new Error('runtime snapshot generation mismatch')
     const controller = this.options.createController(nextGeneration)
     this.controller = controller
+    this.controllerRevision = targetRevision
     controller.on('message', (message: MetabolismWorkerToMainMessage) => {
       if (this.controller !== controller) return
       if (message.kind === 'runtime_snapshot_invalidated') void this.requestRestart().catch(error => this.markDegraded(error))
@@ -181,7 +187,7 @@ export class MetabolismWorkerGenerationManager extends EventEmitter {
       if (this.controller === controller) this.controller = null
     })
     try {
-      await controller.start(bootstrap, this.mode, this.cadence)
+      await controller.start(bootstrap, this.controllerMode, this.cadence)
     } catch (error) {
       this.markDegraded(error)
       await controller.forceTerminate()

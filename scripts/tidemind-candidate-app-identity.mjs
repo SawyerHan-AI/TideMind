@@ -14,19 +14,41 @@ function run(command, args) {
   return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
 
-function bundleEntries(root, current = root) {
-  const entries = []
+// 'file' includes the pathname, which often contains 'mac-arm64' even for an x64 module.
+export function machArchitectures(binary) {
+  return run('/usr/bin/lipo', ['-archs', binary]).split(/\s+/u)
+}
+
+function hashBundleDirectory(root, current, hash, chunk) {
   for (const name of fs.readdirSync(current).sort()) {
     const absolute = path.join(current, name)
     const stat = fs.lstatSync(absolute)
     const relative = path.relative(root, absolute).split(path.sep).join('/')
     const mode = stat.mode & 0o777
-    if (stat.isDirectory()) entries.push({ relative, type: 'directory', mode, bytes: Buffer.alloc(0) }, ...bundleEntries(root, absolute))
-    else if (stat.isFile()) entries.push({ relative, type: 'file', mode, bytes: fs.readFileSync(absolute) })
-    else if (stat.isSymbolicLink()) entries.push({ relative, type: 'symlink', mode, bytes: Buffer.from(fs.readlinkSync(absolute)) })
-    else throw new Error(`candidate app contains unsupported filesystem entry: ${relative}`)
+    const type = stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : stat.isSymbolicLink() ? 'symlink' : null
+    if (!type) throw new Error(`candidate app contains unsupported filesystem entry: ${relative}`)
+    const link = type === 'symlink' ? Buffer.from(fs.readlinkSync(absolute)) : null
+    const size = type === 'file' ? stat.size : link?.length ?? 0
+    // Retain the exact historical byte order. Only file contents need chunking.
+    hash.update([relative, type, mode, size, ''].join('\0'))
+    if (link) hash.update(link)
+    if (type === 'file') {
+      const fd = fs.openSync(absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+      try {
+        let total = 0
+        for (;;) {
+          const count = fs.readSync(fd, chunk)
+          if (!count) break
+          total += count
+          if (total > size) break
+          hash.update(chunk.subarray(0, count))
+        }
+        if (total !== size) throw new Error(`candidate app file changed while hashing: ${relative}`)
+      } finally { fs.closeSync(fd) }
+    }
+    hash.update('\0')
+    if (type === 'directory') hashBundleDirectory(root, absolute, hash, chunk)
   }
-  return entries
 }
 
 /** Stable physical tree digest; it hashes paths, entry types, symlink targets and file bytes. */
@@ -38,10 +60,7 @@ export function hashPhysicalAppBundle(appPath) {
   }
   const root = fs.realpathSync(requested)
   const hash = crypto.createHash('sha256')
-  for (const entry of bundleEntries(root)) {
-    hash.update(entry.relative).update('\0').update(entry.type).update('\0').update(String(entry.mode)).update('\0')
-    hash.update(String(entry.bytes.length)).update('\0').update(entry.bytes).update('\0')
-  }
+  hashBundleDirectory(root, root, hash, Buffer.allocUnsafe(256 * 1024))
   return hash.digest('hex')
 }
 
@@ -73,7 +92,7 @@ export function inspectPhysicalTideMindCandidateApp(appPath, expectedVersion, ex
   if (executableStat.isSymbolicLink() || !executableStat.isFile()) throw new Error('candidate app executable is not a regular file')
   if (expectedArchitecture) {
     const expectedMachArchitecture = expectedArchitecture === 'x64' ? 'x86_64' : expectedArchitecture
-    const executableArchitectures = run('/usr/bin/lipo', ['-archs', executable]).split(/\s+/u)
+    const executableArchitectures = machArchitectures(executable)
     if (executableArchitectures.length !== 1 || executableArchitectures[0] !== expectedMachArchitecture) {
       throw new Error(`candidate app executable is not the exact ${expectedArchitecture} architecture`)
     }

@@ -73,15 +73,21 @@ export function formatRestSections(result: PrepareOutput): string {
   return sections.join('\n\n');
 }
 
+/** 预算以 UTF-16 单元计，不能把补充平面字符切成孤立的高代理项。 */
+function sliceWithinBudget(text: string, budget: number): string {
+  const last = text.charCodeAt(budget - 1);
+  return text.slice(0, last >= 0xD800 && last <= 0xDBFF ? budget - 1 : budget);
+}
+
 /** 在 maxLen 内、尽量在段落边界(\n\n)截断一段文本,并追加 marker。 */
 export function truncateAtParagraph(text: string, maxLen: number, marker: string): string {
   if (text.length <= maxLen) return text;
   // 防御:maxLen 小到放不下 marker 时,硬切到 maxLen、不追加 marker(保证输出 ≤ maxLen)。
   // 当前 G1 装配不会走到这里(调用方传的 maxLen 都 ≥ PROFILE_FLOOR_CHARS=500 ≫ marker),
   // 加这层是防未来复用时静默超界。
-  if (maxLen <= marker.length) return text.slice(0, Math.max(0, maxLen));
+  if (maxLen <= marker.length) return sliceWithinBudget(text, Math.max(0, maxLen));
   const budget = Math.max(0, maxLen - marker.length);
-  const slice = text.slice(0, budget);
+  const slice = sliceWithinBudget(text, budget);
   const para = slice.lastIndexOf('\n\n');
   // 段落边界存在且不至于把内容砍到太短(>一半预算)时,优先在边界截
   const body = para > budget * 0.5 ? slice.slice(0, para) : slice;
@@ -140,7 +146,7 @@ ${prepareText}
 
   // 极端兜底:整体仍超 → 在 HARD_CAP_CHARS 硬截断
   if (content.length > HARD_CAP_CHARS) {
-    content = content.slice(0, HARD_CAP_CHARS - HARD_CAP_MARKER.length).trimEnd() + HARD_CAP_MARKER;
+    content = sliceWithinBudget(content, HARD_CAP_CHARS - HARD_CAP_MARKER.length).trimEnd() + HARD_CAP_MARKER;
   }
   return content;
 }

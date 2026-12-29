@@ -36,6 +36,7 @@ import {
   connectionStatusPresentation,
   connectionSubtitleKey,
   nextRovingTabIndex,
+  primaryMember,
   requiredUserActionDetailKey,
   requiredUserActionPresentation,
   safeDisplayTarget,
@@ -44,6 +45,7 @@ import {
   summarizeExecutionResults,
   summarizeSnapshot,
 } from '../../client/src/components/settings/agent-integration-managed/presentation.ts'
+import { connectionFamilies } from '../../client/src/components/settings/agent-integration-managed/types.ts'
 
 function installation(
   id: string,
@@ -63,6 +65,7 @@ function installation(
     statusReason: 'verified',
     accessLevel: 'complete',
     accessIsHistorical: false,
+    unreadEventCount: 0,
     components: [
       { key: 'instruction', state: 'verified', implementationTypes: ['skill'], targetLabel: '~/.agents/skills/tidemind', lastVerifiedAt: '2026-08-25T00:00:00Z' },
       { key: 'memory_tools', state: 'verified', implementationTypes: ['mcp'], targetLabel: '~/.agent/mcp.json', lastVerifiedAt: '2026-08-25T00:00:00Z' },
@@ -86,6 +89,7 @@ function snapshot(installations: AgentIntegrationInstallationDto[]): AgentIntegr
       statusGroup: familyInstallations[0].statusGroup,
       accessLevels: [...new Set(familyInstallations.map(item => item.accessLevel))],
       needsAttentionCount: familyInstallations.filter(item => item.statusGroup === 'needs_attention').length,
+      unreadEventCount: familyInstallations.reduce((total, item) => total + item.unreadEventCount, 0),
     }
   })
   const connections = installations.map(item => projectConnection({
@@ -143,6 +147,30 @@ describe('managed Agent presentation', () => {
         installation('eligibility-lost', { manageable: false }),
       ],
     )).toEqual([])
+  })
+
+  it('keeps automatic installations out of the manual batch while preserving explicit review', () => {
+    const candidates = [
+      installation('manual', { desiredState: 'unmanaged', statusGroup: 'awaiting_connection' }),
+      installation('automatic', { desiredState: 'unmanaged', statusGroup: 'awaiting_connection', automaticConnectionEnabled: true }),
+    ]
+    expect(requestedConnectCandidateIds(undefined, candidates)).toEqual(['manual'])
+    expect(requestedConnectCandidateIds(['automatic'], candidates)).toEqual(['automatic'])
+  })
+
+  it('groups current members once and keeps tab order independent of status priority', () => {
+    const first = installation('first', { unreadEventCount: 2 })
+    const second = installation('second', { unreadEventCount: 3 })
+    const issue = installation('issue', { statusGroup: 'needs_attention', desiredState: 'unmanaged', unreadEventCount: 1 })
+    const current = snapshot([first, second, issue, installation('other')])
+    current.connections = [{ ...current.connections[0], installationIds: ['second', 'issue', 'first', 'absent'],
+      actionInstallationIds: ['issue'], shared: true }, current.connections[3]]
+    const [shared, other] = connectionFamilies(current)
+    expect(shared.installationIds).toEqual(['first', 'second', 'issue'])
+    expect(shared.unreadEventCount).toBe(6)
+    expect(primaryMember(shared.members)).toBe(issue)
+    expect(shared.members).toEqual([first, second, issue])
+    expect(other.members.map(item => item.id)).toEqual(['other'])
   })
 
   it('keeps current status and connection level orthogonal', () => {

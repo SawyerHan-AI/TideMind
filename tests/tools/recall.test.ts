@@ -68,7 +68,7 @@ vi.mock('../../src/graph/expansion.js', () => ({
 import type Database from 'better-sqlite3';
 import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js';
 import { recall } from '../../src/tools/recall.js';
-import { getNode, bumpHeat } from '../../src/db/nodes.js';
+import { getNode } from '../../src/db/nodes.js';
 import { searchHybrid } from '../../src/search/hybrid.js';
 import { perceptualReadOnRecall } from '../../src/metabolism/reconsolidate.js';
 import { callLLM } from '../../src/llm/client.js';
@@ -78,7 +78,17 @@ const followups = (database: Database.Database) => database.prepare(
 import { expandFromNode } from '../../src/graph/expansion.js';
 import { invalidateGateCache } from '../../src/db/stats.js';
 import { SqliteRepository } from '../../src/db/sqlite-repository.js';
-import type { BrainNode } from '../../src/types.js';
+import type { BrainNode, RecallIndexItem, RecallNode } from '../../src/types.js';
+
+function detailNode(node: RecallNode | RecallIndexItem | undefined): RecallNode {
+  if (!node || !('content' in node)) throw new Error('Expected a detailed recall node');
+  return node;
+}
+
+function indexItem(node: RecallNode | RecallIndexItem | undefined): RecallIndexItem {
+  if (!node || !('snippet' in node)) throw new Error('Expected a recall index item');
+  return node;
+}
 
 let db: Database.Database;
 let repo: InstanceType<typeof SqliteRepository>;
@@ -111,6 +121,37 @@ beforeEach(() => {
   invalidateGateCache();
 });
 
+describe('recall heat and content synchronization', () => {
+  const dirty = () => db.prepare("SELECT id FROM cloud_dirty WHERE tbl='nodes' ORDER BY id").pluck().all();
+  const state = (id: string) => db.prepare('SELECT updated, edit_seq, version FROM nodes WHERE id=?').get(id);
+
+  it('warms a synced result without uploading its body or changing its edit clock', async () => {
+    const read = seedNode(db, { content: 'local reading', heat: 0.3 });
+    db.prepare("UPDATE nodes SET updated='2025-01-01T00:00:00Z' WHERE id=?").run(read.id);
+    db.exec("DELETE FROM cloud_dirty; INSERT INTO metadata VALUES ('cloud_last_synced_version','0')");
+    const pending = seedNode(db, { content: 'unsent edit', heat: 0.4 });
+    const before = state(read.id);
+    await recall(repo, { node_id: read.id });
+    await recall(repo, { node_id: pending.id });
+    expect(getNode(db, read.id)!.heat).toBeCloseTo(0.4);
+    expect(getNode(db, pending.id)!.heat).toBeCloseTo(0.5);
+    expect(dirty()).toEqual([pending.id]);
+    expect(state(read.id)).toEqual(before);
+    repo.nodes.updateNode(read.id, { content: 'actual edit' });
+    expect(dirty()).toEqual([read.id, pending.id].sort());
+  });
+
+  it('retains the original activity timestamp behavior before the first cloud transfer', async () => {
+    const read = seedNode(db, { heat: 0.3 });
+    db.prepare("UPDATE nodes SET updated='2025-01-01' WHERE id=?").run(read.id);
+    db.exec('DELETE FROM cloud_dirty');
+    const before = state(read.id);
+    await recall(repo, { node_id: read.id });
+    expect(dirty()).toEqual([read.id]);
+    expect(state(read.id)).not.toEqual(before);
+  });
+});
+
 // ===== query 模式 =====
 
 describe('recall - query mode', () => {
@@ -128,7 +169,7 @@ describe('recall - query mode', () => {
       expect.objectContaining({ limit: 8 }),
     );
     expect(result.nodes.length).toBe(1);
-    expect(result.nodes[0].content).toBe('test fact about TypeScript');
+    expect(detailNode(result.nodes[0]).content).toBe('test fact about TypeScript');
   });
 
   it('should respect limit parameter', async () => {
@@ -143,20 +184,17 @@ describe('recall - query mode', () => {
     );
   });
 
-  it('should filter by scope (tag-based, post-search)', async () => {
-    // scope 过滤现在是 searchHybrid 返回后按标签过滤
-    const nodeWithTag = seedNode(db, { content: 'test with tag', tags: ['my-app'] });
-    const nodeWithout = seedNode(db, { content: 'test no tag' });
-    vi.mocked(searchHybrid).mockResolvedValueOnce([
-      { node: nodeWithTag, score: 0.9, source: 'hybrid' },
-      { node: nodeWithout, score: 0.8, source: 'hybrid' },
-    ]);
+  it('should filter by legacy scope before selecting hybrid results', async () => {
+    seedNode(db, { content: 'test with tag', tags: ['my-app'] });
+    seedNode(db, { content: 'test no tag' });
+    const search = await vi.importActual<typeof import('../../src/search/hybrid.js')>('../../src/search/hybrid.js');
+    vi.mocked(searchHybrid).mockImplementationOnce(search.searchHybrid);
 
     const result = await recall(repo, { query: 'test', scope: 'project:my-app' });
 
     // 只保留 tags 中包含 'my-app' 的节点
     expect(result.nodes.length).toBe(1);
-    expect(result.nodes[0].content).toBe('test with tag');
+    expect(detailNode(result.nodes[0]).content).toBe('test with tag');
   });
 
   it('should return summary for empty results', async () => {
@@ -194,7 +232,7 @@ describe('recall - node_id mode', () => {
 
     expect(result.nodes.length).toBe(1);
     expect(result.nodes[0].id).toBe(node.id);
-    expect(result.nodes[0].content).toBe('specific node lookup');
+    expect(detailNode(result.nodes[0]).content).toBe('specific node lookup');
   });
 
   it('should return empty for nonexistent node_id', async () => {
@@ -219,10 +257,11 @@ describe('recall - node_id mode', () => {
 
     const result = await recall(repo, { node_id: node.id });
 
-    expect(result.nodes[0].maturity).toBeDefined();
+    const { maturity } = detailNode(result.nodes[0]);
+    expect(maturity).toBeDefined();
     // Response uses the in-memory node object (pre-bump value), DB is bumped separately
-    expect(result.nodes[0].maturity.heat).toBe(0.5);
-    expect(result.nodes[0].maturity.refinement).toBe(0.5);
+    expect(maturity.heat).toBe(0.5);
+    expect(maturity.refinement).toBe(0.5);
     // But the DB value should be bumped
     const afterDb = getNode(db, node.id);
     expect(afterDb!.heat).toBeCloseTo(0.6, 5);
@@ -365,7 +404,7 @@ describe('recall - source_file mode', () => {
     const result = await recall(repo, { source_file: 'folder/main.md' });
 
     expect(result.nodes.length).toBe(1);
-    expect(result.nodes[0].content).toBe('source file node');
+    expect(detailNode(result.nodes[0]).content).toBe('source file node');
   });
 
   it('should normalize backslash path separators to match stored forward slashes', async () => {
@@ -375,7 +414,7 @@ describe('recall - source_file mode', () => {
     const result = await recall(repo, { source_file: 'sub\\dir\\note.md' });
 
     expect(result.nodes.length).toBe(1);
-    expect(result.nodes[0].content).toBe('win path node');
+    expect(detailNode(result.nodes[0]).content).toBe('win path node');
   });
 
   it('should merge node_ids across logseq and obsidian sync tables', async () => {
@@ -386,7 +425,7 @@ describe('recall - source_file mode', () => {
 
     const result = await recall(repo, { source_file: 'shared.md' });
 
-    const contents = result.nodes.map(n => n.content).sort();
+    const contents = result.nodes.map(n => detailNode(n).content).sort();
     expect(contents).toEqual(['logseq node', 'obsidian node']);
   });
 
@@ -452,13 +491,10 @@ describe('recall - from_node mode', () => {
     const related = seedNode(db, { content: 'related node' });
     const unrelated = seedNode(db, { content: 'unrelated node' });
 
-    seedLink(db, start.id, related.id, { relation: 'supports' });
-    seedLink(db, start.id, unrelated.id, { relation: 'contradicts' });
-
-    vi.mocked(expandFromNode).mockReturnValueOnce([
-      getNode(db, related.id)!,
-      getNode(db, unrelated.id)!,
-    ]);
+    seedLink(db, start.id, related.id, { relation: [{ type: 'supports', confidence: 1 }] });
+    seedLink(db, start.id, unrelated.id, { relation: [{ type: 'contradicts', confidence: 1 }] });
+    const graph = await vi.importActual<typeof import('../../src/graph/expansion.js')>('../../src/graph/expansion.js');
+    vi.mocked(expandFromNode).mockImplementationOnce(graph.expandFromNode);
 
     const result = await recall(repo, {
       from_node: start.id,
@@ -466,7 +502,7 @@ describe('recall - from_node mode', () => {
     });
 
     expect(result.nodes.length).toBe(1);
-    expect(result.nodes[0].content).toBe('related node');
+    expect(detailNode(result.nodes[0]).content).toBe('related node');
   });
 });
 
@@ -514,9 +550,10 @@ describe('recall - response format', () => {
 
     const result = await recall(repo, { node_id: n1.id });
 
-    expect(result.nodes[0].links.length).toBe(1);
-    expect(result.nodes[0].links[0].relation).toEqual([{ type: 'supports', confidence: 0.7 }]);
-    expect(result.nodes[0].links[0].to_id).toBe(n2.id);
+    const { links } = detailNode(result.nodes[0]);
+    expect(links).toHaveLength(1);
+    expect(links[0].relation).toEqual([{ type: 'supports', confidence: 0.7 }]);
+    expect(links[0].to_id).toBe(n2.id);
   });
 
   it('should include tags when present', async () => {
@@ -541,7 +578,7 @@ describe('recall - response format', () => {
     const result = await recall(repo, { node_id: node.id });
     expect(result.mode).toBe('detail');
     // detail 模式包含完整 content
-    expect((result.nodes[0] as any).content).toBe('test');
+    expect(detailNode(result.nodes[0]).content).toBe('test');
   });
 
   it('should skip orphan links (dangling to_id)', async () => {
@@ -558,7 +595,22 @@ describe('recall - response format', () => {
     const result = await recall(repo, { node_id: node.id });
 
     // 悬空链接应被过滤
-    expect((result.nodes[0] as any).links).toEqual([]);
+    expect(detailNode(result.nodes[0]).links).toEqual([]);
+  });
+
+  it('无效目标不占用关联名额，保留有效的入边、待定关系和标题回退', async () => {
+    const root = seedNode(db);
+    const hidden = seedNode(db);
+    db.prepare('UPDATE nodes SET archived=1 WHERE id=?').run(hidden.id);
+    for (let i = 0; i < 5; i++) seedLink(db, root.id, hidden.id);
+    seedLink(db, root.id, seedNode(db, { heat: 0.01 }).id);
+    const pending = seedNode(db, { content: 'linked title' });
+    seedLink(db, pending.id, root.id, { status: 'pending', note: 'pending note' });
+    seedLink(db, root.id, seedNode(db).id, { status: 'rejected_by_user' });
+    const result = await recall(repo, { node_id: root.id, limit: 1 });
+    expect(result.nodes[0]).toMatchObject({
+      links: [{ to_id: pending.id, to_title: 'linked title', note: 'pending note' }],
+    });
   });
 
   it('detail mode link should include to_type instead of to_content_preview', async () => {
@@ -568,9 +620,9 @@ describe('recall - response format', () => {
 
     const result = await recall(repo, { node_id: n1.id });
 
-    const link = (result.nodes[0] as any).links[0];
+    const link = detailNode(result.nodes[0]).links[0];
     expect(link.to_type).toBe('idea');
-    expect(link.to_content_preview).toBeUndefined();
+    expect(link).not.toHaveProperty('to_content_preview');
   });
 });
 
@@ -588,15 +640,15 @@ describe('recall - index mode', () => {
 
     expect(result.mode).toBe('index');
     expect(result.nodes.length).toBe(1);
-    const item = result.nodes[0] as any;
+    const item = indexItem(result.nodes[0]);
     expect(item.id).toBe(node.id);
     expect(item.type).toBe('fact');
     expect(item.snippet).toContain('detailed content');
     expect(item.tags).toEqual(['alpha']);
     // Index mode should not include content/maturity/links
-    expect(item.content).toBeUndefined();
-    expect(item.maturity).toBeUndefined();
-    expect(item.links).toBeUndefined();
+    expect(item).not.toHaveProperty('content');
+    expect(item).not.toHaveProperty('maturity');
+    expect(item).not.toHaveProperty('links');
   });
 
   it('should truncate snippet to configured length', async () => {
@@ -605,7 +657,7 @@ describe('recall - index mode', () => {
 
     const result = await recall(repo, { node_id: node.id, mode: 'index' });
 
-    const item = result.nodes[0] as any;
+    const item = indexItem(result.nodes[0]);
     // 默认 snippet 长度 80
     expect(item.snippet.length).toBeLessThanOrEqual(80);
   });
@@ -615,7 +667,7 @@ describe('recall - index mode', () => {
 
     const result = await recall(repo, { node_id: node.id, mode: 'index' });
 
-    const item = result.nodes[0] as any;
+    const item = indexItem(result.nodes[0]);
     expect(item.snippet).not.toContain('\n');
     expect(item.snippet).toContain('line 1');
   });
@@ -778,7 +830,7 @@ describe('recall v0.2.77 - 5-22 regression', () => {
 
 describe('recall v0.2.77 - diagnostics', () => {
   it('exact 充足时 diagnostics 不带 fallback_chain', async () => {
-    const nodes: any[] = [];
+    const nodes: BrainNode[] = [];
     for (let i = 0; i < 5; i++) {
       nodes.push(seedNode(db, { content: `n${i}`, heat: 0.5 }));
     }
@@ -823,7 +875,7 @@ describe('recall v0.2.77 - 副作用分级 (设计 doc §7.4)', () => {
     expect(lastCallNodes.length).toBe(1);
     expect(lastCallNodes[0].id).toBe(exactNode.id);
     // relatedNode 不应在 reconsolidate 的 nodes 列表里
-    expect(lastCallNodes.find((n: any) => n.id === relatedNode.id)).toBeUndefined();
+    expect(lastCallNodes.find(n => n.id === relatedNode.id)).toBeUndefined();
     const queued = followups(db).flatMap(row => JSON.parse(row.node_ids_json) as string[]);
     expect(queued).toContain(exactNode.id);
     expect(queued).not.toContain(relatedNode.id);
@@ -847,3 +899,21 @@ describe('recall v0.2.77 - 副作用分级 (设计 doc §7.4)', () => {
     expect(updated!.heat).toBeLessThan(0.6);
   });
 });
+
+it('超长文件清单按仓库连接全局排序，读写都不触碰默认个人库', async () => {
+  const other = setupTestDb();
+  mockGetDb.mockReturnValue(other);
+  try {
+    const target = seedNode(db, { content: 'the last segment', heat: 0.3 });
+    const ids = Array.from({ length: 35000 }, (_, i) => 'removed-' + i);
+    seedSyncFile(db, 'obsidian_sync', 'notes/long.md', [...ids, target.id]);
+    const result = await recall(repo, { source_file: 'notes/long.md', limit: 1 });
+    expect(result.nodes.map(n => n.id)).toEqual([target.id]);
+    expect(getNode(db, target.id)!.heat).toBeGreaterThan(0.3);
+    expect(followups(db)).toHaveLength(1);
+    expect(followups(other)).toEqual([]);
+    expect(mockGetDb).not.toHaveBeenCalled();
+  } finally {
+    other.close();
+  }
+}, 30_000);

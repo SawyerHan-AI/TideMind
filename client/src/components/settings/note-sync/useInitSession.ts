@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { checkWrite } from '../useSettingsAutosave'
 import type { NoteSourceInitSnapshot } from '../../../lib/api-contract'
 
 /**
@@ -38,134 +39,141 @@ export function useInitSession(
   const { onTerminal, pollIntervalMs = 5000 } = options
   const [snapshot, setSnapshot] = useState<NoteSourceInitSnapshot | null>(null)
   const [loaded, setLoaded] = useState(false)
-  // aborting / discarding 各自的瞬时 busy（UI 禁用按钮用），互不阻塞 start。
+  const [starting, setStarting] = useState(false)
   const [aborting, setAborting] = useState(false)
   const [discarding, setDiscarding] = useState(false)
+  const [actionError, setActionError] = useState<'start' | 'operation' | null>(null)
+  const [loadError, setLoadError] = useState(false)
   const onTerminalRef = useRef(onTerminal)
   onTerminalRef.current = onTerminal
-  const lastTerminalKeyRef = useRef<string | null>(null)
-  const sourceIdRef = useRef(sourceId)
-  sourceIdRef.current = sourceId
+  const lastTerminalKey = useRef<string | null>(null)
+  const revision = useRef(0)
+  const lifetime = useRef(0)
 
-  // 拉取一次 snapshot
-  const refresh = useCallback(async () => {
-    if (!sourceId) return null
-    try {
-      const snap = await window.api.noteSources.initSnapshot(sourceId)
-      if (sourceIdRef.current !== sourceId) return null
-      setSnapshot(snap)
-      setLoaded(true)
-      return snap
-    } catch {
-      if (sourceIdRef.current !== sourceId) return null
-      setSnapshot(null)
-      setLoaded(true)
-      return null
+  // Push, poll and command refreshes must all pass through the same transition.
+  // An accepted push invalidates any older reads, even for the same source.
+  const applySnapshot = useCallback((snap: NoteSourceInitSnapshot | null) => {
+    if (snap && snap.sourceId !== sourceId) return
+    revision.current++
+    setSnapshot(snap)
+    setLoaded(true)
+    setLoadError(false)
+    if (snap && (snap.status === 'done' || snap.status === 'aborted' || snap.status === 'error')) {
+      const key = `${snap.sourceId}:${snap.status}:${snap.progress.startedAt ?? ''}`
+      if (lastTerminalKey.current !== key) {
+        lastTerminalKey.current = key
+        onTerminalRef.current?.(snap)
+      }
+    } else {
+      lastTerminalKey.current = null
     }
   }, [sourceId])
 
-  // 首次加载 + 推送 + 兜底轮询
+  const refresh = useCallback(async () => {
+    if (!sourceId) return null
+    const request = ++revision.current
+    try {
+      const snap = await window.api.noteSources.initSnapshot(sourceId)
+      if (request !== revision.current) return null
+      if (snap && snap.sourceId !== sourceId) throw new Error('Invalid session snapshot')
+      applySnapshot(snap)
+      return snap
+    } catch {
+      // A failed lookup cannot establish that the session is idle.
+      if (request === revision.current) setLoadError(true)
+      return null
+    }
+  }, [applySnapshot, sourceId])
+
   useEffect(() => {
-    if (!sourceId) {
-      setSnapshot(null)
-      setLoaded(true)
-      return
-    }
     setSnapshot(null)
-    lastTerminalKeyRef.current = null
-    setLoaded(false)
-    let cancelled = false
-    let timer: ReturnType<typeof setInterval> | null = null
-
-    const handleSnapshot = (snap: NoteSourceInitSnapshot | null) => {
-      if (cancelled || !snap) return
-      // 仅处理与本 hook 相关的 sourceId（推送是全局广播）
-      if (snap.sourceId !== sourceId) return
-      setSnapshot(snap)
-      setLoaded(true)
-      if (
-        snap.status === 'done' || snap.status === 'aborted' || snap.status === 'error'
-      ) {
-        const key = `${snap.sourceId}:${snap.status}:${snap.progress.startedAt ?? ''}`
-        if (lastTerminalKeyRef.current !== key) {
-          lastTerminalKeyRef.current = key
-          onTerminalRef.current?.(snap)
-        }
-      } else if (snap.status === 'running' || snap.status === 'aborting') {
-        lastTerminalKeyRef.current = null
-      }
-    }
-
-    const tick = async () => {
-      if (cancelled) return
-      const snap = await refresh()
-      handleSnapshot(snap)
-    }
-
-    // 推送订阅（主路径）
-    const unsubscribe = window.api.noteSources.onSessionEvent((snap) => {
-      handleSnapshot(snap as NoteSourceInitSnapshot)
+    setLoaded(!sourceId)
+    setLoadError(false)
+    setActionError(null)
+    setStarting(false)
+    setAborting(false)
+    setDiscarding(false)
+    lastTerminalKey.current = null
+    if (!sourceId) return
+    const unsubscribe = window.api.noteSources.onSessionEvent(value => {
+      const snap = value as NoteSourceInitSnapshot | null
+      if (snap?.sourceId === sourceId) applySnapshot(snap)
     })
-
-    // mount 拉一次完整 snapshot（推送可能错过当前状态）
-    tick()
-    // 兜底轮询
-    if (pollIntervalMs > 0) {
-      timer = setInterval(tick, pollIntervalMs)
-    }
+    void refresh()
+    const timer = pollIntervalMs > 0 ? setInterval(refresh, pollIntervalMs) : null
     return () => {
-      cancelled = true
+      lifetime.current++
+      revision.current++
       if (timer) clearInterval(timer)
       unsubscribe()
     }
-  }, [pollIntervalMs, refresh, sourceId])
+  }, [applySnapshot, pollIntervalMs, refresh, sourceId])
 
-  // 操作
-  // start: 不 await—— logseq 分支的 IPC 会一直阻塞到终态，由 polling 接管状态更新。
-  // 同时立即 refresh 让 UI 尽快从 idle 切到 running。
-  const start = useCallback((): void => {
-    if (!sourceId) return
+  const uiState: InitUiState = loaded ? snapshot?.status ?? 'idle' : 'loading'
+  const available = !!sourceId && loaded && !starting && !discarding && !aborting
+  const canStart = available && (snapshot?.canStart ?? true)
+  const canDiscard = available && (snapshot?.canDiscard ?? true)
+
+  // initStart resolves at the end of the run. Do not block abort while it runs.
+  const start = () => {
+    if (!sourceId || !canStart) return false
+    const owner = lifetime.current
+    setStarting(true)
+    setActionError(null)
     void window.api.noteSources.initStart(sourceId)
-      .catch(() => null)
+      .then(checkWrite)
+      .catch(() => { if (owner === lifetime.current) setActionError('start') })
       .finally(() => {
+        if (owner !== lifetime.current) return
+        setStarting(false)
         void refresh()
       })
     void refresh()
-  }, [refresh, sourceId])
+    return true
+  }
 
-  const abort = useCallback(async (): Promise<void> => {
-    if (!sourceId || aborting) return
+  const abort = async () => {
+    if (!sourceId || aborting || !snapshot?.canAbort) return
+    const owner = lifetime.current
     setAborting(true)
+    setActionError(null)
     try {
-      await window.api.noteSources.initAbort(sourceId)
-      await refresh()
+      checkWrite(await window.api.noteSources.initAbort(sourceId))
+      if (owner === lifetime.current) await refresh()
+    } catch {
+      if (owner === lifetime.current) setActionError('operation')
     } finally {
-      setAborting(false)
+      if (owner === lifetime.current) setAborting(false)
     }
-  }, [aborting, refresh, sourceId])
+  }
 
-  const discard = useCallback(async (): Promise<void> => {
-    if (!sourceId || discarding) return
+  const discard = async () => {
+    if (!sourceId || !canDiscard) return false
+    const owner = lifetime.current
     setDiscarding(true)
+    setActionError(null)
     try {
-      await window.api.noteSources.rollback(sourceId)
-      await refresh()
+      checkWrite(await window.api.noteSources.rollback(sourceId))
+      return owner === lifetime.current
+    } catch {
+      if (owner === lifetime.current) setActionError('operation')
+      return false
     } finally {
-      setDiscarding(false)
+      if (owner === lifetime.current) setDiscarding(false)
     }
-  }, [discarding, refresh, sourceId])
-
-  const uiState: InitUiState = useMemo(() => {
-    if (!loaded) return 'loading'
-    if (!snapshot) return 'idle'
-    return snapshot.status as InitUiState
-  }, [loaded, snapshot])
+  }
 
   return {
     snapshot,
     uiState,
+    starting,
     aborting,
     discarding,
+    canStart,
+    canDiscard,
+    loadError,
+    // A terminal abort or error is already represented by the session itself.
+    actionError: actionError === 'operation' || (actionError === 'start' && uiState === 'idle'),
     start,
     abort,
     discard,

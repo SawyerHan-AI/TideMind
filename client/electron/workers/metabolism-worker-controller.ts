@@ -91,7 +91,7 @@ export class MetabolismWorkerController extends EventEmitter {
   }
 
   trigger(reason: SchedulerWorkerTriggerReason): void {
-    if (!this.worker || !this.state || this.state.lifecycle !== 'ready') return
+    if (!this.worker || !this.state || this.state.lifecycle !== 'ready' || this.state.mode === 'paused') return
     this.worker.postMessage({ protocolVersion: 1, lifecycleGeneration: this.state.lifecycleGeneration, kind: 'trigger', reason })
   }
 

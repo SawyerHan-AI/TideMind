@@ -109,11 +109,9 @@ const entries = [
 
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true })
-  fs.writeFileSync(path.join(OUT_DIR, 'build-provenance.json'), `${JSON.stringify({
-    schemaVersion: 1,
-    appVersion: bundledTideMindVersion,
-    sourceCommit: bundledSourceCommit,
-  })}\n`)
+  const provenance = path.join(OUT_DIR, 'build-provenance.json')
+  // A failed rebuild may have overwritten only part of the previous output.
+  fs.rmSync(provenance, { force: true })
 
   for (const { entry, out } of entries) {
     if (!fs.existsSync(entry)) {
@@ -123,6 +121,9 @@ async function main() {
 
     const nodeMetadataExporter = out === 'agent-host-target-metadata-export.cjs'
     const result = await build({
+      // esbuild embeds relative source paths. Match npm --prefix client even
+      // when callers launch the script from the repository root.
+      absWorkingDir: CLIENT_ROOT,
       entryPoints: [entry],
       bundle: true,
       platform: 'node',
@@ -169,6 +170,12 @@ async function main() {
     const size = (fs.statSync(path.join(OUT_DIR, out)).size / 1024).toFixed(1)
     console.log(`[build-bin] ✓ ${out} (${size} KB)`)
   }
+
+  fs.writeFileSync(provenance, `${JSON.stringify({
+    schemaVersion: 1,
+    appVersion: bundledTideMindVersion,
+    sourceCommit: bundledSourceCommit,
+  })}\n`)
 }
 
 main().catch((err) => {

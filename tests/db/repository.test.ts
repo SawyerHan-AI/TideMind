@@ -4,7 +4,7 @@
  * 验证 SqliteRepository 正确地委托给底层 db 函数，
  * 并确保 transaction、rawDb 等聚合功能正常工作。
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ---- Mock strategy loader ----
 vi.mock('../../src/strategy/loader.js', () => ({
@@ -25,6 +25,7 @@ beforeEach(() => {
   db = setupTestDb();
   repo = new SqliteRepository(db);
 });
+afterEach(() => { if (db.open) db.close(); });
 
 // ===== Nodes =====
 
@@ -47,6 +48,19 @@ describe('SqliteRepository - nodes', () => {
 
     const fetched = repo.nodes.getNode(node.id);
     expect(fetched!.content).toBe('modified');
+  });
+
+  it('keeps automatic rewrites separate from user edits through the repository', () => {
+    const node = repo.nodes.createNode({ type: 'fact', content: 'original' });
+    const before = repo.nodes.getNode(node.id)!;
+    expect(repo.nodes.updateNode(node.id, { content: 'revised' }, 'auto', { skipEditSeqBump: true })).toBe(true);
+    expect(repo.nodes.getNode(node.id)).toMatchObject({
+      edit_seq: before.edit_seq, version: before.version + 1, content: 'revised',
+    });
+    expect(db.prepare('SELECT content, change_reason FROM node_versions WHERE node_id = ?').get(node.id))
+      .toEqual({ content: 'original', change_reason: 'auto' });
+    expect(repo.nodes.updateNode(node.id, { title: 'user title' })).toBe(true);
+    expect(repo.nodes.getNode(node.id)!.edit_seq).toBe((before.edit_seq ?? 0) + 1);
   });
 
   it('should list nodes with filter', () => {

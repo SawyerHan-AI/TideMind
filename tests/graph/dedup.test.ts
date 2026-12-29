@@ -15,6 +15,7 @@ vi.mock('../../src/strategy/loader.js', () => ({
 
 vi.mock('../../src/db/vectors.js', () => ({
   searchVectors: vi.fn().mockReturnValue([]),
+  deleteVector: vi.fn(),
 }));
 
 vi.mock('../../src/llm/client.js', () => ({
@@ -139,6 +140,7 @@ describe('reconsolidateNode', () => {
     const after = getNode(db, node.id)!;
     // content 没变，version 不应增加（只有 heat 和 last_reconsolidated 更新）
     expect(after.content).toBe('same content');
+    expect(after.version).toBe(beforeVersion);
   });
 
   it('should handle empty newTags gracefully', async () => {
@@ -177,8 +179,36 @@ describe('reconsolidateNode', () => {
     expect(tags).toContain('new-tag');
   });
 
+  it('模型只复述带首尾空白的原文时，不能改写目标或归档不同的来源', async () => {
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    const target = seedNode(db, { content: '  existing details\n' });
+    const source = seedNode(db, { content: 'additional fact not in the original' });
+    vi.mocked(callLLM).mockResolvedValueOnce(target.content);
+
+    const merged = await reconsolidateNode(db, target.id, source.content, 'merge', { source });
+
+    expect(merged).toBe(false);
+    expect(getNode(db, target.id)).toMatchObject({ content: target.content, version: target.version });
+    expect(getNode(db, source.id)).toEqual(source);
+  });
+
+  it('再巩固同步重算成熟度，保留模型等待期间其他访问带来的热度及连通度变化', async () => {
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    const target = seedNode(db, { content: 'existing', heat: 0.2, refinement: 0.4, independence: 0.5 });
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      db.prepare('UPDATE nodes SET heat = 0.5, connectivity = 0.1 WHERE id = ?').run(target.id);
+      return 'existing and new';
+    });
+
+    expect(await reconsolidateNode(db, target.id, 'new')).toBe(true);
+    const updated = getNode(db, target.id)!;
+    expect(updated.heat).toBeCloseTo(0.8);
+    expect(updated.maturity_score).toBeCloseTo(0.2 * 0.8 + 0.3 * 0.4 + 0.3 * 0.1 + 0.2 * 0.5);
+    expect(updated.edit_seq).toBe(target.edit_seq);
+  });
+
   it('should preserve existing content when LLM returns suspiciously short result', async () => {
-    // 模拟 LLM 可用，但返回远短于原文（<50% 原长度，且 < newContent 长度）
+    // 模拟 LLM 可用，但返回远短于原文（<50% 原长度）
     // 这是防御 LLM 幻觉丢字的代码路径
     vi.mocked(isLlmConfigured).mockReturnValue(true);
     const originalContent = 'this is the original much longer persisted memory content that should not be lost';
@@ -193,6 +223,14 @@ describe('reconsolidateNode', () => {
     // 新契约：疑似丢字的 LLM 输出被拒绝，保留旧内容
     expect(after.content).toBe(originalContent);
     expect(after.last_reconsolidated).not.toBeNull();
+  });
+
+  it('合并结果达到原文长度的一半时仍可正常写入', async () => {
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    const target = seedNode(db, { content: 'abcdefghij' });
+    vi.mocked(callLLM).mockResolvedValueOnce('abcdX');
+    expect(await reconsolidateNode(db, target.id, 'X')).toBe(true);
+    expect(getNode(db, target.id)?.content).toBe('abcdX');
   });
 
   it('should preserve existing content when LLM throws', async () => {

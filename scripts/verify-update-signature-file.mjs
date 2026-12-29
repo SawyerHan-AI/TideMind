@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 function exact(value, keys, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -83,7 +83,7 @@ async function runCli() {
       values[key] = args[index + 1];
     }
     if (!values['--file'] || !values['--version']) throw new Error('--file and --version required');
-    const root = path.resolve(new URL('..', import.meta.url).pathname);
+    const root = fileURLToPath(new URL('..', import.meta.url));
     const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
     if (pkg.version !== values['--version']) throw new Error('update signature version differs from source');
     const { extractEmbeddedUpdatePublicKeys, releaseMacArchitectures } = await import('./release.mjs');

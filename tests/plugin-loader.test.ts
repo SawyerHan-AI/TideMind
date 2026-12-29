@@ -128,6 +128,18 @@ describe('plugin-loader: loadProModules', () => {
   });
 
   describe('回归保护:传递性依赖缺失必须抛错(2026-05-09 修复)', () => {
+    it.each([
+      { code: 'ERR_MODULE_NOT_FOUND', message: "Cannot find package 'missing-dependency' imported from /abs/pro/cloud-sync/index.js" },
+      { code: 'ERR_MODULE_NOT_FOUND', message: "Cannot find module '/abs/pro/cloud-sync/worker.js' imported from /abs/pro/cloud-sync/index.js", url: 'file:///abs/pro/cloud-sync/worker.js' },
+      { code: 'MODULE_NOT_FOUND', message: "Cannot find module 'missing-dependency'\nRequire stack:\n- /abs/pro/cloud-sync/index.js" },
+    ])('入口直接依赖缺失时不能把导入方当作缺失对象 ($code, %#)', async details => {
+      const missing = Object.assign(new Error(details.message), details);
+      vi.doMock('/pro/cloud-sync/index.js', () => ({ register: () => { throw missing; } }));
+
+      const loadProModules = await loadLoader();
+      await expect(loadProModules({ db: fakeDb })).rejects.toBe(missing);
+    });
+
     it('register 抛 ERR_MODULE_NOT_FOUND 但 message 不含 pro/<name>/index.js → 必须抛(不能吞)', async () => {
       // 模拟"Pro 模块本身加载成功,但它 import 的依赖解析失败"
       // 历史 bug:旧代码用 `mod.path`('../pro/cloud-sync/index.js')子串匹配,

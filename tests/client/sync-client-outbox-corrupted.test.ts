@@ -81,6 +81,26 @@ describe('pushOutbox per-item JSON.parse 防御', () => {
     );
   }
 
+  it.each([
+    '{', '{}', '{"processed":1}', '{"processed":0,"results":[]}',
+    '{"processed":1,"results":[{"index":0,"status":"ok"},{"index":0,"status":"failed"}]}',
+    '{"processed":1,"results":[{"index":0,"status":"ok"},{"index":1,"status":"unknown"}]}',
+  ])('不完整或矛盾的 2xx 回执保留整批，不累计重试 (%s)', async body => {
+    rawInsert('one', 'digest', '{"content":"first"}');
+    rawInsert('two', 'digest', '{"content":"second"}');
+    globalThis.fetch = vi.fn(async () => new Response(body));
+    await expect(new CloudSyncClient(db).pushOutbox('token')).rejects.toThrow(/acknowledgement/);
+    expect(getOutboxCount(db)).toBe(2);
+    expect(db.prepare('SELECT SUM(retry_count) FROM local_outbox').pluck().get()).toBe(0);
+  });
+
+  it('兼容旧服务端明确确认整批的回执', async () => {
+    rawInsert('one', 'digest', '{"content":"first"}');
+    globalThis.fetch = vi.fn(async () => Response.json({ processed: 1 }));
+    expect(await new CloudSyncClient(db).pushOutbox('token')).toBe(1);
+    expect(getOutboxCount(db)).toBe(0);
+  });
+
   it('一条坏 JSON + 一条好 JSON → 坏的进 dead-letter,好的发出', async () => {
     rawInsert('bad-1', 'digest', '{this is not valid json'); // 坏的
     rawInsert('good-1', 'digest', JSON.stringify({ content: 'real data' })); // 好的

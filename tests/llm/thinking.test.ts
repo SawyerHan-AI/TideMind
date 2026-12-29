@@ -52,6 +52,14 @@ describe('processThinkTags', () => {
     expect(r.text).toBe('answer');
   });
 
+  it('keeps interior whitespace and accounts for the entire unfinished reasoning suffix', () => {
+    const text = 'start' + ' '.repeat(16_384) + 'finish';
+    const tail = '<think>'.repeat(2_048);
+    const result = processThinkTags(' <think>abc</think>  ' + text + tail);
+    expect(result.text).toBe(text);
+    expect(result.thinkingChars).toBe(3 + tail.length);
+  });
+
   it('returns empty string when entire response is unclosed <think>', () => {
     const r = processThinkTags('<think>整段都是没闭合的推理被截断');
     expect(r.text).toBe('');

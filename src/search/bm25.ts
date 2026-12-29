@@ -1,31 +1,39 @@
-import type { SearchResult } from '../types.js';
+import type { SearchResult, NodeType, RecallSort } from '../types.js';
 import type { IRepository } from '../db/repository.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('bm25');
 
-/**
- * BM25 搜索，返回归一化评分的节点列表
- */
+export interface SearchOptions {
+  limit?: number;
+  type?: string;
+  createdAfter?: string;
+  createdBefore?: string;
+  excludeMeta?: boolean;
+  tags?: string[];
+  fromAgents?: string[];
+  sort?: RecallSort;
+  /** 默认 OR；brain_recall match=all 对应严格 AND。 */
+  matchMode?: 'and' | 'or';
+}
+
+/** BM25 搜索，返回归一化评分的节点列表。 */
 export function searchBM25(
   repo: IRepository,
   query: string,
-  options: {
-    limit?: number;
-    type?: string;
-    createdAfter?: string;
-    createdBefore?: string;
-    excludeMeta?: boolean;
-    /**
-     * FTS match mode: 'or' (默认) = brain_recall match=any 行为（OR + BM25 排序）；
-     * 'and' = brain_recall match=all 行为（全词必含）。
-     * 设计 doc: docs/design/brain-recall-redesign-2026-05.md §5.2
-     */
-    matchMode?: 'and' | 'or';
-  } = {},
+  options: SearchOptions = {},
 ): SearchResult[] {
   const limit = options.limit ?? 20;
-  const ftsResults = repo.fts.search(query, limit * 2, options.matchMode ?? 'or'); // 多取一些，后续过滤
+  // 过滤与 recent 排序必须先于 FTS LIMIT，否则稀有范围内的唯一命中可能被挤出。
+  const ftsResults = repo.fts.search(query, limit * 2, options.matchMode ?? 'or', {
+    type: options.type as NodeType | undefined,
+    is_meta: options.excludeMeta ? false : undefined,
+    createdAfter: options.createdAfter,
+    createdBefore: options.createdBefore,
+    tags: options.tags,
+    fromAgents: options.fromAgents,
+    sort: options.sort,
+  });
 
   if (ftsResults.length === 0) return [];
 
@@ -51,7 +59,7 @@ export function searchBM25(
 
   for (const fts of ftsResults) {
     const node = nodeMap.get(fts.id);
-    if (!node || node.heat < 0.01) continue;
+    if (!node || node.heat <= 0.01 || node.archived || node.is_superseded) continue;
 
     // 过滤
     if (options.type && node.type !== options.type) continue;

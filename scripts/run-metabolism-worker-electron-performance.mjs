@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
 import { execFileSync, spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -15,7 +16,7 @@ import {
 
 const require = createRequire(import.meta.url)
 const { build } = require('esbuild')
-const repoRoot = path.resolve(new URL('..', import.meta.url).pathname)
+const repoRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
 const clientDir = path.join(repoRoot, 'client')
 const bundleDir = path.join(clientDir, 'out')
 fs.mkdirSync(bundleDir, { recursive: true })
@@ -86,7 +87,8 @@ try {
       name: 'server-source-alias',
       setup(buildApi) {
         buildApi.onResolve({ filter: /^@server\// }, args => ({
-          path: path.join(repoRoot, 'src', args.path.slice('@server/'.length).replace(/\.js$/, '.ts')),
+          // @server aliases occur both with and without the ESM .js suffix.
+          path: path.join(repoRoot, 'src', args.path.slice('@server/'.length).replace(/\.[jt]s$/, '') + '.ts'),
         }))
       },
     }],

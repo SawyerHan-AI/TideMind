@@ -34,6 +34,15 @@ describe('Agent Integration apply task presentation recovery', () => {
     expect(mergeApplyTaskProgress(null, task())).toEqual(task())
   })
 
+  it('does not roll back live progress when an older running snapshot arrives late', () => {
+    const advanced = task({ results: [{ installationId: 'installation-1', status: 'awaiting_verification' }] })
+    const completed = { ...advanced, state: 'completed' as const, pendingInstallationIds: [] }
+    expect(mergeApplyTaskProgress(advanced, task())).toBe(advanced)
+    expect(mergeApplyTaskProgress(completed, advanced)).toBe(completed)
+    const verified = task({ state: 'completed', results: [{ installationId: 'installation-1', status: 'committed' }] })
+    expect(mergeApplyTaskProgress(completed, verified)).toBe(verified)
+  })
+
   it('reclaims the enumerated task and refreshes the exact task after remount', () => {
     const running = task()
     expect(recoverVisibleApplyTask(null, [running])).toEqual(running)

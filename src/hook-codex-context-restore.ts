@@ -133,6 +133,9 @@ export function createContextRestoreStore(
   const refresh = (state: ContextRestoreState, at: number): ContextRestoreState => ({
     ...state, updatedAt: at, expiresAt: at + CONTEXT_RESTORE_RECORD_MS,
   });
+  const canClaim = (state: ContextRestoreState | null, at: number): state is ContextRestoreState => (
+    !!state && state.pendingRevision > state.deliveredRevision && (!state.claim || state.claim.expiresAt <= at)
+  );
   const ownsClaim = (state: ContextRestoreState | null, claim: ContextRestoreClaim): state is ContextRestoreState => (
     validClaim(claim) && state?.claim?.claimId === claim.claimId
     && state.claim.revision === claim.revision && state.claim.turnIdHash === claim.turnIdHash
@@ -143,16 +146,16 @@ export function createContextRestoreStore(
     && state.pendingRevision === claim.revision && state.deliveredRevision < claim.revision
   );
   const cleanupExpired = (at: number): void => {
-    // Exact prefix comparison (LIKE would interpret its underscores as wildcards).
+    // GLOB treats underscores literally and lets SQLite seek the indexed prefix.
     // Invalid JSON has no trustworthy expiry; do not delete it or other metadata.
     db.prepare(`DELETE FROM metadata WHERE key IN (
       SELECT key FROM metadata
-      WHERE substr(key, 1, ?) = ? AND length(CAST(value AS BLOB)) <= ?
+      WHERE key GLOB ? AND length(CAST(value AS BLOB)) <= ?
         AND CASE WHEN json_valid(value)
           THEN json_type(value, '$.expiresAt') = 'integer' AND json_extract(value, '$.expiresAt') <= ?
           ELSE 0 END
       ORDER BY key LIMIT ?
-    )`).run(CONTEXT_RESTORE_PREFIX.length, CONTEXT_RESTORE_PREFIX, CONTEXT_RESTORE_MAX_BYTES,
+    )`).run(CONTEXT_RESTORE_PREFIX + '*', CONTEXT_RESTORE_MAX_BYTES,
       at, CONTEXT_RESTORE_CLEANUP_LIMIT);
   };
 
@@ -188,11 +191,15 @@ export function createContextRestoreStore(
     claimPending(scope: ContextRestoreScope, turnId: string): ContextRestoreClaim | null {
       if (!nonempty(turnId)) throw new TypeError('context restore turn identifier is required');
       const key = contextRestoreKey(scope);
+      // Most prompts have nothing to restore. Avoid taking a write lock on
+      // that path, and recheck under the lock before acquiring a real claim.
+      const checkedAt = now();
+      if (!canClaim(read(key, checkedAt).state, checkedAt)) return null;
       return db.transaction(() => {
         const at = now();
         const previous = read(key, at);
         const state = previous.state;
-        if (!state || state.pendingRevision <= state.deliveredRevision || (state.claim && state.claim.expiresAt > at)) return null;
+        if (!canClaim(state, at)) return null;
         const claim: ContextRestoreClaim = {
           revision: state.pendingRevision, claimId: claimId(), turnIdHash: digest(turnId),
           expiresAt: at + CONTEXT_RESTORE_CLAIM_MS,

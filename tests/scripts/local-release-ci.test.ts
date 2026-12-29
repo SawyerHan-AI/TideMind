@@ -71,6 +71,18 @@ describe('exact-source local release CI evidence', () => {
     expect(fixture().validate).not.toThrow()
   })
 
+  it.each(['22.13.0', '22.22.1', '23.10.0', '24.14.9', '25.0.0'])('rejects Node %s outside node-gyp 13 support', node => {
+    const { manifest, validate } = fixture()
+    manifest.platform.node = node
+    expect(validate).toThrow(/Node/)
+  })
+
+  it.each(['22.22.2', '22.23.0', '24.15.0', '26.0.0'])('allows supported Node %s for native builds', node => {
+    const { manifest, validate } = fixture()
+    manifest.platform.node = node
+    expect(validate).not.toThrow()
+  })
+
   it.each(['commit', 'version', 'lock'] as const)('rejects a different %s', drift => {
     const { manifest, validate } = fixture()
     if (drift === 'commit') manifest.identity.source.sourceCommit = 'd'.repeat(40)

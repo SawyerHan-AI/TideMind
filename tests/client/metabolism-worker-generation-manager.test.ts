@@ -23,6 +23,29 @@ class FakeController extends EventEmitter implements ManagedMetabolismWorkerCont
 }
 
 describe('metabolism Worker generation manager', () => {
+  it('keeps a restart arriving as the previous restart promise settles', async () => {
+    // Traverse the microtasks between generation-ready and the restart caller.
+    for (let delay = 0; delay <= 5; delay++) {
+      const manager = new MetabolismWorkerGenerationManager({
+        buildBootstrap: async generation => bootstrap(generation),
+        createController: () => new FakeController(),
+        initialMode: 'background', initialCadence: 'active',
+      })
+      await manager.start()
+      let next!: Promise<void>
+      manager.once('generation-ready', () => {
+        next = (async () => {
+          for (let i = 0; i < delay; i++) await Promise.resolve()
+          await manager.requestRestart()
+        })()
+      })
+      await manager.requestRestart()
+      await next
+      expect(manager.currentGeneration(), `microtask ${delay}`).toBe(3)
+      await manager.shutdown()
+    }
+  })
+
   it('drains before replacing and preserves every restart revision', async () => {
     const controllers: FakeController[] = []
     const manager = new MetabolismWorkerGenerationManager({
@@ -65,6 +88,7 @@ describe('metabolism Worker generation manager', () => {
     releaseSecondBootstrap()
     await first
     expect(controllers).toHaveLength(3)
+    expect(controllers[1].start).toHaveBeenCalledWith(expect.objectContaining({ lifecycleGeneration: 2 }), 'paused', 'active')
     expect(controllers[2].start).toHaveBeenCalledWith(expect.objectContaining({ lifecycleGeneration: 3 }), 'background', 'active')
   })
 

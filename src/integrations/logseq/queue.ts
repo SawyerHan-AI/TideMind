@@ -21,8 +21,9 @@ import { SqliteRepository } from '../../db/sqlite-repository.js';
 import { digest } from '../../tools/digest.js';
 import { createLink, linkExists } from '../../db/links.js';
 import { now } from '../../utils/time.js';
-import { promotePropertyValues } from '../shared/property-promote.js';
-import { supersedeNodeWithLinks, markNodeSupersededRecordOnly } from '../../db/node-lifecycle.js';
+import { createTagNodeScope, promotePropertyValues } from '../shared/property-promote.js';
+import { discardSourceSegments, replaceSourceSegments } from '../shared/version.js';
+import { markNodeSupersededRecordOnly } from '../../db/node-lifecycle.js';
 import { parseJournalDate, extractJournalDateLoose } from './journal-date.js';
 import { SYSTEM_PROPERTIES } from './types.js';
 import { computeTimeFactor } from './initial-heat.js';
@@ -55,6 +56,11 @@ const DEFAULT_CONFIG: QueueConfig = {
   batchSize: 10,
   delayBetweenBatches: 1000,
 };
+
+// 这些值直接用作循环步长。配置中的零、负数或小数会让扫描停滞或丢文件。
+function queueStep(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
 
 // --- 进度追踪（多实例 Map） ---
 
@@ -109,8 +115,8 @@ export async function processFileQueue(
   shouldStop?: () => boolean,
 ): Promise<void> {
   const cfg = {
-    concurrency: config.concurrency ?? DEFAULT_CONFIG.concurrency,
-    batchSize: config.batchSize ?? DEFAULT_CONFIG.batchSize,
+    concurrency: queueStep(config.concurrency, DEFAULT_CONFIG.concurrency),
+    batchSize: queueStep(config.batchSize, DEFAULT_CONFIG.batchSize),
     delayBetweenBatches: config.delayBetweenBatches ?? DEFAULT_CONFIG.delayBetweenBatches,
   };
   const progress = getProgress(sourceId);
@@ -135,9 +141,17 @@ export async function processFileQueue(
     for (let j = 0; j < batch.length; j += cfg.concurrency) {
       if (shouldStop?.()) { aborted = true; break outer; }
       const concurrent = batch.slice(j, j + cfg.concurrency);
-      await Promise.all(
+      // 即使某个文件的 finally 补偿抛错，也必须等同组其他文件收尾后才能释放扫描或关库。
+      const results = await Promise.allSettled(
         concurrent.map(file => processOneFile(db, file, graphRoot, sourceId, shouldStop)),
       );
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) {
+        progress.phase = 'idle';
+        progress.currentFile = null;
+        throw failure.reason;
+      }
+      if (shouldStop?.()) { aborted = true; break outer; }
     }
 
     // batch 间延迟
@@ -178,6 +192,7 @@ async function processOneFile(
   // 本轮新建（非复用旧 ID）的节点。声明在 try 外，让 catch/finally 能据此清理已建节点
   // （段级部分失败补偿 + shutdown abort，避免孤儿 + 重复）。
   const createdThisRun: string[] = [];
+  const tagScope = createTagNodeScope(db, shouldStop);
   // F-shutdown(2026-06-24 第二轮审计 HIGH):setFileState 成功才置 true;finally 据此回滚未提交的
   // createdThisRun。否则 digest 后 shouldStop 提前 return(shutdown)的节点 active 留库却不在 sync state。
   let committed = false;
@@ -353,94 +368,23 @@ async function processOneFile(
         initialHeat: inferredInitialHeat,
       });
 
-      if (shouldStop?.()) return false;
-
-      if (result.created_nodes && result.created_nodes.length > 0) {
-        const newNodeId = result.created_nodes[0].id;
-        allNodeIds.push(newNodeId);
-        createdThisRun.push(newNodeId);
-        // 注意：supersede 旧节点的动作下移到循环结束后统一做（见下方）。
-        // 原本在循环内逐段 supersede，但这样中途某段抛错时，前面已 commit 的
-        // supersede 会留下「旧节点已 superseded、新节点待 catch 清理」的撕裂态——
-        // catch 清理新节点后该内容无任何活跃节点，且重跑会复用已 superseded 的旧 ID。
-        // 移到循环后做，保证失败时尚无任何 supersede 被 commit，回滚干净。
-      } else {
-        // 防御：上面已用 digest 同款门槛预过滤，正常不会走到这里。但若 digest 因
-        // 其他原因（未来新增质量门 / 异常）未产出节点，必须撤回本段刚 push 的 hash，
-        // 否则 allHashes 比 allNodeIds 多一项 → 持久化后两数组永久错位。
-        allHashes.pop();
-      }
+      // 先登记新 ID 再响应取消，否则等待 digest 期间的取消会漏掉刚写入的节点。
+      const id = result.created_nodes?.[0]?.id;
+      if (!id) throw new Error('Logseq segment was not saved');
+      createdThisRun.push(id);
+      allNodeIds.push(id);
     }
 
-    if (allNodeIds.length === 0) {
-      // F2 修复:理论不可达(pre-filter 与 digest gate 字节一致,存活段必产节点),兜底退休防孤儿
-      const emptySnapshotHash = computeContentHash(preprocessed.rawContent);
-      if (computeFileHash(filePath) !== emptySnapshotHash) return false;
-      const retired = commitEmptySnapshot(
-        db, oldNodeIds, relPath, emptySnapshotHash, snapshotStat, sourceId,
-      );
-      log.warn(`文件 digest 未产生新节点:已退休 ${retired} 个旧节点 (${relPath})`);
-      progress.skippedFiles++;
-      return retired > 0;
-    }
-
-    // 版本替代（循环后统一做，与 Obsidian 对齐）：逐位置把变化段的旧节点 supersede
-    // 到对应新节点；段级 dedup 命中（allNodeIds[i] === oldNodeIds[i]，整段复用）的
-    // 位置跳过，避免 self-supersede。失败时尚无 supersede 被 commit → catch 回滚干净。
     if (shouldStop?.()) return false;
-    // F2 修复(2026-06-24 logseq-orphan):退休判据从纯索引位置 pairs=min 改为「集合差对账」——
-    // oldNodeIds 里所有不在 allNodeIds(新集合)的节点全部退休。纯位置对齐在段数横跳/段位漂移时
-    // 漏退被挤出 pairs 窗口的旧节点(实测全库 43% active logseq 是这类该退没退的孤儿)。集合差
-    // 保证「掉出当前 node_ids 的旧版本」无一遗漏。target:优先同位置新节点(保留版本链语义),否则最后一个。
-    if (oldNodeIds.length > 0 && allNodeIds.length > 0) {
-      const newSet = new Set(allNodeIds);
-      const lastNew = allNodeIds[allNodeIds.length - 1];
-      for (let i = 0; i < oldNodeIds.length; i++) {
-        const oldId = oldNodeIds[i];
-        if (newSet.has(oldId)) continue; // 段复用(节点 id 仍在新集合,不论位置)→ 仍是当前版本,不退
-        const target = (i < allNodeIds.length && allNodeIds[i] !== oldId) ? allNodeIds[i] : lastNew;
-        supersedeNodeWithLinks(db, oldId, target);
-      }
+    // 属性改动可能复用仍活跃的正文。只预备标签，把连边放进文件提交事务，
+    // 避免提交失败后旧正文仍指向新标签，使补偿误判为已被其他文件采用。
+    const propertyLinks: Array<() => void> = [];
+    if (propEntries.length) {
+      await promotePropertyValues(db, preprocessed.metadata.properties, allNodeIds,
+        'logseq', SYSTEM_PROPERTIES, undefined, tagScope, create => propertyLinks.push(create));
     }
-
-    // 多段 part_of 关系串联（与 initialization.ts 一致）
-    if (shouldStop?.()) return false;
-    if (allNodeIds.length > 1) {
-      for (let i = 1; i < allNodeIds.length; i++) {
-        if (!linkExists(db, allNodeIds[i], allNodeIds[i - 1])) {
-          createLink(db, {
-            from_id: allNodeIds[i],
-            to_id: allNodeIds[i - 1],
-            relation: [{ type: 'part_of', confidence: 0.95 }],
-            strength: 0.9,
-            note: `页面分段 ${i + 1}/${allNodeIds.length}: ${preprocessed.title}`,
-            auto: true,
-            status: 'confirmed',
-          });
-        }
-      }
-    }
-
-    // 属性值提升为 tag 节点
-    if (shouldStop?.()) return false;
-    if (Object.keys(preprocessed.metadata.properties).length > 0) {
-      await promotePropertyValues(
-        db, preprocessed.metadata.properties, allNodeIds,
-        'logseq', SYSTEM_PROPERTIES,
-      );
-    }
-
-    // 更新同步状态
     if (shouldStop?.()) return false;
 
-    // 避免 TOCTOU：content_hash + mtime + size 全部来自「内容读取那一刻」的 snapshot,
-    // 而不是 digest 之后重新读盘(重读会拿到处理期间用户的新编辑,导致编辑丢失)。
-    // snapshotStat 已在 preprocessFile 成功后、digest 前补抓过(read-time),所以此处:
-    //   - snapshotStat 有值 → 用它,mtime/size 与 hash 同源;
-    //   - snapshotStat===null → 极罕见(内容读成功却连 read-time 补抓 stat 都失败),
-    //     此时不能跳过(节点已 digest 入库,跳过会留孤儿 + 下轮重复 digest),改用
-    //     mtime=0/size=0 + 已算出的 hash；下一轮仍以内容 hash 作最终判断。
-    // preprocessFile 收窄 rawContent 为必填,直接算 hash,与 Obsidian queue.ts 对齐。
     const snapshotHash = computeContentHash(preprocessed.rawContent);
     const fileState: FileSyncState = {
       file_path: relPath,
@@ -451,7 +395,26 @@ async function processOneFile(
       node_ids: allNodeIds,
       segment_hashes: allHashes,
     };
-    setFileState(db, fileState, sourceId);
+    db.transaction(() => {
+      replaceSourceSegments(db, oldNodeIds, allNodeIds);
+      for (const create of propertyLinks) create();
+      if (allNodeIds.length > 1) {
+        for (let i = 1; i < allNodeIds.length; i++) {
+          if (!linkExists(db, allNodeIds[i], allNodeIds[i - 1])) {
+            createLink(db, {
+              from_id: allNodeIds[i],
+              to_id: allNodeIds[i - 1],
+              relation: [{ type: 'part_of', confidence: 0.95 }],
+              strength: 0.9,
+              note: `页面分段 ${i + 1}/${allNodeIds.length}: ${preprocessed.title}`,
+              auto: true,
+              status: 'confirmed',
+            });
+          }
+        }
+      }
+      setFileState(db, fileState, sourceId);
+    }).immediate();
     committed = true; // F-shutdown:sync state 已写,createdThisRun 已纳入 node_ids,无需回滚
 
     // 更新 block 索引（按 graphRoot 隔离）
@@ -464,24 +427,9 @@ async function processOneFile(
     progress.failedFiles++;
     return false;
   } finally {
-    // 段级 digest 部分失败补偿（catch 路径）+ shutdown abort 补偿（正常 shouldStop return 路径，
-    // 第二轮审计 HIGH）：未 commit 时,本轮已 digest 入库的 createdThisRun 节点既未被 supersede、
-    // sync state 也未更新——不在任何 sync state 里 → 下轮 F2 集合差读 oldNodeIds 读不到 → 永不退休
-    // （孤儿，带向量持续被 recall），且下次重跑会重复 digest 同段产生重复活跃节点。这里标记 superseded
-    // （heat=0.01 + is_superseded=1，recall 与向量搜索都过滤）。**必须放 finally**:shouldStop 的正常
-    // return false 不进 catch,只有 finally 能覆盖 shutdown abort。因 supersede 已下移到循环后，
-    // 中止/失败时尚无 supersede 被 commit，旧节点仍是活跃版本、recall 一致；下次从干净状态重建。
-    // markNodeSupersededRecordOnly 幂等。
-    if (!committed && createdThisRun.length > 0) {
-      try {
-        for (const id of createdThisRun) {
-          markNodeSupersededRecordOnly(db, id);
-        }
-        log.warn(`未提交回滚:已退休本轮新建的 ${createdThisRun.length} 个节点 (${relPath})`);
-      } catch (cleanupErr) {
-        log.error(`未提交回滚清理也失败 (${relPath}):`, (cleanupErr as Error).message);
-      }
-    }
+    try {
+      if (!committed) discardSourceSegments(db, createdThisRun);
+    } finally { tagScope.finish(); }
   }
 }
 

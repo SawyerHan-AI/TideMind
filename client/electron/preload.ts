@@ -116,7 +116,7 @@ const api: AppApi = {
     triggerReembed: () => ipcRenderer.invoke('embedding:trigger-reembed'),
   },
   write: {
-    editNode: (nodeId: string, newContent: string, newTitle: string | null, reason: string) => ipcRenderer.invoke('write:editNode', nodeId, newContent, newTitle, reason),
+    editNode: (...args) => ipcRenderer.invoke('write:editNode', ...args),
     archiveNode: (nodeId: string) => ipcRenderer.invoke('write:archiveNode', nodeId),
     deleteLink: (linkId: string) => ipcRenderer.invoke('write:deleteLink', linkId),
     submitFeedback: (strategyName: string, signal: number) => ipcRenderer.invoke('write:submitFeedback', strategyName, signal),
@@ -198,12 +198,12 @@ const api: AppApi = {
       return () => ipcRenderer.off('reconcile-progress', listener);
     },
     outboxCount: () => ipcRenderer.invoke('cloud:outbox-count'),
-    memoryUsage: () => ipcRenderer.invoke('cloud:memory-usage'),
+    memoryUsage: (source) => ipcRenderer.invoke('cloud:memory-usage', source),
     loginUrl: () => ipcRenderer.invoke('cloud:login-url'),
     registerUrl: () => ipcRenderer.invoke('cloud:register-url'),
     billingPortalUrl: () => ipcRenderer.invoke('cloud:billing-portal-url'),
     billingCheckoutUrl: (plan: string, interval: string) => ipcRenderer.invoke('cloud:billing-checkout-url', plan, interval),
-    devices: () => ipcRenderer.invoke('cloud:devices'),
+    devices: (source) => ipcRenderer.invoke('cloud:devices', source),
     setPrimaryDevice: (deviceId: string) => ipcRenderer.invoke('cloud:set-primary-device', deviceId),
   },
   app: {

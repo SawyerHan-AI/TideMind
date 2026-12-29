@@ -1,15 +1,16 @@
 import { refreshDesktopVectorRuntime } from '../cloud/vector-runtime.js'
-import { recoverCliConnectionHealth, listConnectionHealth } from '@server/llm/connection-health.js'
-import { ipcMain, dialog, BrowserWindow } from 'electron'
+import { recoverCliConnectionHealth, listConnectionHealth, resetConnectionHealth } from '@server/llm/connection-health.js'
+import { ipcMain, BrowserWindow } from 'electron'
+import { isDeepStrictEqual } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { getClientDb } from '../db.js'
+import { pickVertexCredentials, writeVertexCredentials } from './credentials.js'
 import { probeAnthropic, probeVertex, probeGemini, probeOllama, probeOpenAICompatible } from './health.js'
 import { validateConnectionId, validateProviderType, validateFormCredentials, assertPathWithinRoot } from './_validate.js'
 import { mainT } from '../i18n.js'
 import { clearClientCache } from '@server/llm/client.js'
-import { resetCircuitBreaker } from '../../../src/metabolism/scheduler.js'
 import {
   LLM_PROVIDER_CATALOG,
 } from '@server/llm/provider-types.js'
@@ -29,12 +30,10 @@ import {
   type ModelConnectionStatus,
 } from '../../../src/db/connections.js'
 import { deleteModelDiscoveryRows, isIdentityUnobserved, reconcileAuthBinding } from '../../../src/db/model-discovery.js'
-import { refreshCliModelCatalog } from '@server/llm/cli/model-catalog.js'
+import { CATALOG_FRESHNESS, refreshCliModelCatalog } from '@server/llm/cli/model-catalog.js'
 import { FOLLOW_DEFAULT_MODEL, isValidManualModelId } from '@server/llm/cli/catalogs.js'
-import { buildConnectionModelsView, routesUsingConnection } from '@server/llm/model-catalog-view.js'
+import { buildConnectionModelsView, getConnectionCatalogState, routesUsingConnection } from '@server/llm/model-catalog-view.js'
 import { getConfig } from '@server/config.js'
-import { getCatalogSnapshot } from '../../../src/db/model-discovery.js'
-import { CATALOG_FRESHNESS } from '@server/llm/cli/model-catalog.js'
 import { hasUnresolvedCliInvocation, prepareCliFutureCallResume, resumeCliFutureCalls, type CliResumeFutureCallsResult } from '@server/llm/cli/invocation-state.js'
 import { cliProcessRegistry } from '@server/llm/cli/runtime-process-registry.js'
 import { createLogger } from '../../../src/utils/logger.js'
@@ -86,9 +85,8 @@ function scheduleCatalogFreshness(dataDir: string): void {
       for (const row of rows) {
         if (cliOperations.has(row.id)) continue
         if (routesUsingConnection(config, row.id).length === 0) continue
-        const snapshot = getCatalogSnapshot(db, row.id)
-        const age = snapshot ? Date.now() - Date.parse(snapshot.fetchedAt) : Infinity
-        if (Number.isFinite(age) && age >= 0 && age < CATALOG_FRESHNESS.backgroundEveryMs) continue
+        const { catalogAgeMs, catalogOutdated } = getConnectionCatalogState(db, row.id)
+        if (!catalogOutdated && catalogAgeMs !== null && catalogAgeMs < CATALOG_FRESHNESS.backgroundEveryMs) continue
         const operation = beginCliOperation(row.id, 'environment')
         try {
           const environment = await checkCliEnvironment({
@@ -98,6 +96,7 @@ function scheduleCatalogFreshness(dataDir: string): void {
             dataDir,
             signal: operation.controller.signal,
           })
+          if (operation.controller.signal.aborted) continue
           await refreshCliModelCatalog(db, {
             connectionId: row.id,
             dataDir,
@@ -136,13 +135,28 @@ function now(): string {
   return new Date().toISOString()
 }
 
-/**
- * HIGH 2 (audit-10, 2026-05-21): 8KB credentials JSON 上限抽常量。
- * 之前 create path 有 8192 cap 但 update path 漏检 → 攻击/buggy renderer 可
- * 先 create 1KB 再 update 到 100MB,SQLite 落盘膨胀 + 后续同步推送 OOM。
- * 抽常量保证 create / update 两路一致。
- */
-const MAX_CREDENTIALS_BYTES = 8192
+// 更新凭据后旧探测结果不再代表新凭据；保留上次取得的模型列表供用户选择。
+const resetProbe = "status = 'untested', status_reason = NULL, last_checked = NULL"
+
+function refreshApiCredentials(db: ReturnType<typeof getClientDb>, id: string): void {
+  clearClientCache()
+  try {
+    // 只解除该具名连接的阻塞，保留独立的 legacy 全局熔断及其它连接的状态。
+    resetConnectionHealth(db, id)
+  } catch (error) {
+    catalogLog.warn(`saved credentials but failed to reset connection health: ${String(error)}`)
+  }
+  notifyMetabolismWorkerRuntimeMutation('credential')
+  void refreshDesktopVectorRuntime(db).catch(error => catalogLog.warn(`vector runtime refresh failed: ${String(error)}`))
+  broadcastLLMHealth(db)
+}
+
+function vertexCredentialFile(dir: string, id: string) {
+  const named = path.join(dir, `vertex-credentials-${id}.json`)
+  const file = fs.existsSync(named) ? named : path.join(dir, 'vertex-credentials.json')
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false })
+  return { file, revision: [file, stat?.dev, stat?.ino, stat?.ctimeNs, stat?.size].join(':') }
+}
 
 type ModelConnectionDbRow = Record<string, unknown> & {
   id: string
@@ -155,6 +169,7 @@ type CliOperation = {
   token: string
   kind: 'environment' | 'test'
   controller: AbortController
+  restoreBeforeArchive?: () => void
 }
 const cliOperations = new Map<string, CliOperation>()
 
@@ -182,7 +197,11 @@ function sourceTypeFor(providerType: string): string {
     ?? 'cloud_service'
 }
 
-function beginCliOperation(connectionId: string, kind: CliOperation['kind']): CliOperation {
+function beginCliOperation(
+  connectionId: string,
+  kind: CliOperation['kind'],
+  busy?: { start(): void; restore(): void },
+): CliOperation {
   if (cliOperations.has(connectionId)) {
     throw new Error('该连接正在检查或测试，请等待当前操作完成')
   }
@@ -190,7 +209,10 @@ function beginCliOperation(connectionId: string, kind: CliOperation['kind']): Cl
     token: randomBytes(16).toString('hex'),
     kind,
     controller: new AbortController(),
+    restoreBeforeArchive: busy?.restore,
   }
+  // 同步写入暂态成功后再登记操作，失败时用户可立即重试。
+  busy?.start()
   cliOperations.set(connectionId, operation)
   return operation
 }
@@ -275,7 +297,7 @@ export function registerConnectionHandlers(dataDir: string): void {
     const health = listConnectionHealth(db)
     return rows.map(r => {
       const cli = isCliProvider(r.provider_type)
-      const view = cli ? buildConnectionModelsView(db, r, getConfig()) : null
+      const view = cli ? getConnectionCatalogState(db, r.id) : null
       return {
         ...r,
         credentials: undefined,
@@ -323,15 +345,7 @@ export function registerConnectionHandlers(dataDir: string): void {
     const db = getClientDb()
     const id = generateConnectionId()
     const created = now()
-    const creds = JSON.stringify(
-      isCliProvider(providerType) ? {} : params.credentials ?? {},
-    )
-    // F8 (audit-9): credentials JSON 上限 8KB,API key / project_id 类参数远不到这个量。
-    // 没有上限的话恶意 / 出 bug 的 renderer 能把 100MB 字符串塞进 SQLite,后续 SELECT/
-    // 同步推送都被拖累(也会让 cloud-server 的 reconcile size limit 失效)。
-    if (creds.length > MAX_CREDENTIALS_BYTES) {
-      throw new Error(`credentials too large (> ${MAX_CREDENTIALS_BYTES} bytes JSON)`)
-    }
+    const creds = JSON.stringify(isCliProvider(providerType) ? {} : validateFormCredentials(params.credentials))
     db.prepare(
       'INSERT INTO model_connections (id, name, provider_type, credentials, created) VALUES (?, ?, ?, ?, ?)',
     ).run(id, name, providerType, creds, created)
@@ -367,44 +381,40 @@ export function registerConnectionHandlers(dataDir: string): void {
       if (!trimmed) throw new Error('Invalid connection name')
       sets.push('name = ?'); values.push(trimmed)
     }
+    let credentialsChanged = false
     if (params.credentials !== undefined) {
       const existing = db.prepare(
-        'SELECT provider_type FROM model_connections WHERE id = ?',
-      ).get(validId) as { provider_type: string } | undefined
-      const creds = JSON.stringify(
-        existing && isCliProvider(existing.provider_type) ? {} : params.credentials,
-      )
-      // HIGH 2 (audit-10): 跟 create 一致的 8KB cap;之前 update 漏检让 renderer
-      // 能先 create 小 payload 再 update 到任意大小绕过 create 的限制。
-      if (creds.length > MAX_CREDENTIALS_BYTES) {
-        throw new Error(`credentials too large (> ${MAX_CREDENTIALS_BYTES} bytes JSON)`)
-      }
+        'SELECT provider_type, credentials FROM model_connections WHERE id = ?',
+      ).get(validId) as { provider_type: string; credentials: string } | undefined
+      if (!existing) throw new Error(mainT('conn.notFound'))
+      const cli = isCliProvider(existing.provider_type)
+      const creds = cli ? {} : validateFormCredentials(params.credentials)
+      credentialsChanged = !cli && !isDeepStrictEqual(creds, safeParseCredentials(existing.credentials))
       sets.push('credentials = ?')
-      values.push(creds)
+      values.push(JSON.stringify(creds))
+      if (credentialsChanged) sets.push(resetProbe)
     }
     if (sets.length === 0) return
     values.push(validId)
-    db.prepare(`UPDATE model_connections SET ${sets.join(', ')} WHERE id = ?`).run(...values)
-    notifyMetabolismWorkerRuntimeMutation(params.credentials === undefined ? 'connection' : 'credential')
-    void refreshDesktopVectorRuntime(db).catch(error => catalogLog.warn(`vector runtime refresh failed: ${String(error)}`))
-    // 2026-05-21: 凭据变更后主动清 LLM client cache + 重置熔断器。
-    // 用户改 connection 等同于"我在主动修复 LLM 问题",不应该让旧的熔断状态继续挡。
-    // 注意只在 credentials 变更时清,纯改 name 不动 LLM 调用路径。
-    if (params.credentials !== undefined) {
-      try {
-        clearClientCache()
-        resetCircuitBreaker(db)
-      } catch {
-        // 自愈逻辑失败不能让 connection update 整体失败
-      }
+    const result = db.prepare(`UPDATE model_connections SET ${sets.join(', ')} WHERE id = ?`).run(...values)
+    if (!result.changes) throw new Error(mainT('conn.notFound'))
+    if (credentialsChanged) {
+      refreshApiCredentials(db, validId)
+    } else {
+      notifyMetabolismWorkerRuntimeMutation('connection')
+      void refreshDesktopVectorRuntime(db).catch(error => catalogLog.warn(`vector runtime refresh failed: ${String(error)}`))
     }
   })
 
   ipcMain.handle('connections:archive', (_e, id: unknown) => {
     const validId = validateConnectionId(id)
-    cancelCliOperation(validId, '连接已归档')
     const db = getClientDb()
-    db.prepare('UPDATE model_connections SET archived = 1 WHERE id = ?').run(validId)
+    db.transaction(() => {
+      // 归档后迟到的回调不能写库，须在同一事务内先撤销 checking/testing。
+      cliOperations.get(validId)?.restoreBeforeArchive?.()
+      db.prepare('UPDATE model_connections SET archived = 1 WHERE id = ?').run(validId)
+    }).immediate()
+    cancelCliOperation(validId, '连接已归档')
     notifyMetabolismWorkerRuntimeMutation('connection')
     broadcastLLMHealth(db)
   })
@@ -447,17 +457,7 @@ export function registerConnectionHandlers(dataDir: string): void {
     if (!isCliProvider(connection.provider_type)) {
       throw new Error('只有本地订阅连接需要检查 CLI 环境')
     }
-    const operation = beginCliOperation(validId, 'environment')
     const startedAt = Date.now()
-    db.prepare(`
-      UPDATE model_connections
-      SET status = CASE WHEN status = 'ambiguous' OR EXISTS (
-        SELECT 1 FROM cli_invocations WHERE connection_id = model_connections.id
-          AND outcome = 'ambiguous' AND resolution IS NULL
-      ) THEN 'ambiguous' ELSE 'checking' END,
-          status_reason = CASE WHEN status = 'ambiguous' THEN status_reason ELSE NULL END
-      WHERE id = ? AND archived = 0
-    `).run(validId)
     const persistCheck = (fallback: ModelConnectionStatus, fallbackReason: string | null, environment?: CliEnvironmentCheck) =>
       db.transaction(() => {
         const current = db.prepare(`
@@ -488,6 +488,18 @@ export function registerConnectionHandlers(dataDir: string): void {
         }
         return status
       }).immediate()
+    const operation = beginCliOperation(validId, 'environment', {
+      start: () => db.prepare(`
+        UPDATE model_connections
+        SET status = CASE WHEN status = 'ambiguous' OR EXISTS (
+          SELECT 1 FROM cli_invocations WHERE connection_id = model_connections.id
+            AND outcome = 'ambiguous' AND resolution IS NULL
+        ) THEN 'ambiguous' ELSE 'checking' END,
+            status_reason = CASE WHEN status = 'ambiguous' THEN status_reason ELSE NULL END
+        WHERE id = ? AND archived = 0
+      `).run(validId),
+      restore: () => persistCheck(connection.status, connection.status_reason),
+    })
     try {
       // A user-facing check must report what the account is now, not a cached identity.
       const environment = await checkCliEnvironment({
@@ -555,8 +567,8 @@ export function registerConnectionHandlers(dataDir: string): void {
         },
       }
     } finally {
-      broadcastLLMHealth(db)
       finishCliOperation(validId, operation)
+      broadcastLLMHealth(db)
     }
   }
 
@@ -676,14 +688,7 @@ export function registerConnectionHandlers(dataDir: string): void {
         }
         targets = inUse.length === 1 ? inUse : [FOLLOW_DEFAULT_MODEL]
       }
-      const operation = beginCliOperation(validId, 'test')
-      db.prepare(`
-        UPDATE model_connections
-        SET status = 'testing', status_reason = NULL
-        WHERE id = ? AND archived = 0
-      `).run(validId)
       const startedAt = Date.now()
-      let environment: CliEnvironmentCheck | null = null
       const previous = { status: conn.status, statusReason: conn.status_reason }
       const results: Array<{
         model: string
@@ -704,14 +709,22 @@ export function registerConnectionHandlers(dataDir: string): void {
             paused ? previous.statusReason ?? '上次调用结果不明，后台调用已暂停' : previous.statusReason, now(), validId)
         }).immediate()
       }
+      const operation = beginCliOperation(validId, 'test', {
+        start: () => db.prepare(`
+          UPDATE model_connections SET status = 'testing', status_reason = NULL
+          WHERE id = ? AND archived = 0
+        `).run(validId),
+        restore: restorePrevious,
+      })
+      const cancelled = () => !operationIsCurrent(validId, operation) || operation.controller.signal.aborted
       try {
-        environment = await checkCliEnvironment({
+        const environment = await checkCliEnvironment({
           providerType: conn.provider_type,
           allowLoginShell: true,
           dataDir,
           signal: operation.controller.signal,
         })
-        if (!operationIsCurrent(validId, operation)) {
+        if (cancelled()) {
           throw new CliLLMError('aborted', '测试已取消')
         }
         // Without a readable account the test cannot be attributed: do not start it
@@ -732,7 +745,7 @@ export function registerConnectionHandlers(dataDir: string): void {
           environmentCheckedAt: environment.checkedAt,
         })
         for (const model of targets) {
-          if (!operationIsCurrent(validId, operation) || operation.controller.signal.aborted) break
+          if (cancelled()) break
           broadcastTestProgress({
             connectionId: validId,
             currentModel: model,
@@ -795,12 +808,10 @@ export function registerConnectionHandlers(dataDir: string): void {
           })
         }
 
-        const cancelled = !operationIsCurrent(validId, operation)
-          || operation.controller.signal.aborted
         let attributionUnconfirmed = false
         // The account could not be re-read after the test: unattributed, binding untouched.
         let identityUnreadAfterTest = false
-        if (!cancelled) {
+        if (!cancelled()) {
           // Re-read the environment: if the CLI generation or account scope changed
           // during the test, the binding moves to a new epoch and the recorded
           // observations stay in history (attribution unconfirmed).
@@ -815,6 +826,7 @@ export function registerConnectionHandlers(dataDir: string): void {
               freshAuth: true,
             }),
           })
+          if (cancelled()) throw new CliLLMError('aborted', '测试已取消')
           if (rechecked.status === 'unobserved') {
             identityUnreadAfterTest = true
             attributionUnconfirmed = true
@@ -842,7 +854,7 @@ export function registerConnectionHandlers(dataDir: string): void {
             results,
           }
         }
-        if (cancelled) {
+        if (cancelled()) {
           restorePrevious()
           return {
             online: false,
@@ -933,7 +945,7 @@ export function registerConnectionHandlers(dataDir: string): void {
           ? error
           : new CliLLMError('transient', (error as Error).message, { cause: error })
         if (operationIsCurrent(validId, operation)) {
-          if (cliError.kind === 'aborted' || previous.status === 'ambiguous' || isIdentityUnobservedError(cliError)) {
+          if (cancelled() || cliError.kind === 'aborted' || previous.status === 'ambiguous' || isIdentityUnobservedError(cliError)) {
             restorePrevious()
           } else {
             db.transaction(() => {
@@ -958,12 +970,12 @@ export function registerConnectionHandlers(dataDir: string): void {
           errorKind: cliError.kind,
           successCount: results.filter(item => item.success).length,
           totalCount: targets.length,
-          cancelled: cliError.kind === 'aborted',
+          cancelled: cancelled() || cliError.kind === 'aborted',
           results,
         }
       } finally {
-        broadcastLLMHealth(db)
         finishCliOperation(validId, operation)
+        broadcastLLMHealth(db)
       }
     }
 
@@ -988,15 +1000,14 @@ export function registerConnectionHandlers(dataDir: string): void {
         result = await probeAnthropic(typeof creds.api_key === 'string' ? creds.api_key : '')
         break
       case 'vertex': {
-        const credPath = path.join(dataDir, `vertex-credentials-${validId}.json`)
-        // 也检查旧的全局凭证文件作为回退
-        const fallbackCredPath = path.join(dataDir, 'vertex-credentials.json')
-        const actualCredPath = fs.existsSync(credPath) ? credPath : fallbackCredPath
+        const credential = vertexCredentialFile(dataDir, validId)
         result = await probeVertex(
           typeof creds.project_id === 'string' ? creds.project_id : '',
           typeof creds.region === 'string' ? creds.region : 'us-central1',
-          actualCredPath,
+          credential.file,
         )
+        // 同项目换密钥时 credentials 列可以完全相同，旧文件的探测不能写回新状态。
+        if (vertexCredentialFile(dataDir, validId).revision !== credential.revision) return result
         break
       }
       case 'gemini':
@@ -1082,71 +1093,39 @@ export function registerConnectionHandlers(dataDir: string): void {
 
   // Vertex 凭证文件上传（按 connection_id 存储）
   ipcMain.handle('connections:pick-vertex-file', async (_e, connectionId: unknown) => {
-    // 历史漏洞:connectionId 来自 renderer 完全未校验,直接拼到
-    // `vertex-credentials-${connectionId}.json` → 攻击者可传
-    // `../../../../etc/foo` 把任意位置覆盖成 SA JSON。同时 fs.copyFileSync 的
-    // 默认权限是 0644,SA 私钥落盘默认可读,保留窗口期(改为
-    // writeFileSync({mode: 0o600}) 一次性创建权限受限文件)。
     const validId = validateConnectionId(connectionId)
     try {
-      const result = await dialog.showOpenDialog({
-        title: mainT('dialog.pickServiceAccount'),
-        filters: [{ name: 'JSON', extensions: ['json'] }],
-        properties: ['openFile'],
-      })
-
-      if (result.canceled || !result.filePaths[0]) {
-        return { success: false }
-      }
-
-      const sourcePath = result.filePaths[0]
-      const content = fs.readFileSync(sourcePath, 'utf-8')
-
-      let parsed: Record<string, unknown>
-      try {
-        const value: unknown = JSON.parse(content)
-        if (!value || typeof value !== 'object' || Array.isArray(value)) {
-          return { success: false, error: mainT('cred.notJson') }
-        }
-        parsed = value as Record<string, unknown>
-      } catch {
-        return { success: false, error: mainT('cred.notJson') }
-      }
-
-      if (parsed.type !== 'service_account') {
-        return { success: false, error: mainT('cred.notServiceAccount') }
-      }
-
-      // 复制到数据目录(按 validId 命名)。validId 已正则白名单卡住,
-      // assertPathWithinRoot 是纵深兜底——确认拼接结果落在 dataDir 内。
+      const selected = await pickVertexCredentials()
+      if (!selected.success) return selected
       const destPath = path.join(dataDir, `vertex-credentials-${validId}.json`)
       assertPathWithinRoot(destPath, dataDir)
-      // 用 mode: 0o600 一次性创建受限权限文件,避免 copyFileSync + chmodSync
-      // 之间默认 0644 可读窗口。content 已读到内存,直接写。
-      // 加固:writeFileSync 的 mode 仅在创建新文件时应用,先 unlink 确保
-      // 已存在的旧 0644 文件升级后真变成 0600。
-      try { fs.unlinkSync(destPath) } catch { /* 不存在或无权限 */ }
-      fs.writeFileSync(destPath, content, { mode: 0o600 })
-
-      // 同时更新 connection 的 credentials（project_id）
       const db = getClientDb()
-      const conn = db.prepare('SELECT credentials FROM model_connections WHERE id = ?').get(validId) as { credentials: string } | undefined
-      if (conn) {
-        const creds = safeParseCredentials(conn.credentials)
-        if (typeof parsed.project_id === 'string') creds.project_id = parsed.project_id
-        db.prepare('UPDATE model_connections SET credentials = ? WHERE id = ?').run(JSON.stringify(creds), validId)
-        notifyMetabolismWorkerRuntimeMutation('credential')
-        // 2026-05-21 (audit A.H2 / C.H3): 上传新 SA 文件后,即使 project_id 不变,
-        // 文件内容已经换了(私钥/客户端 email 不同),GoogleAuth 内部 cachedCredential
-        // 还会沿用旧 JWT。必须 clearClientCache() 让 SDK 重建,resetCircuitBreaker
-        // 让上次因旧凭证失败积累的熔断状态清掉(用户上传新 SA 通常就是为了修这个)。
-        try {
-          clearClientCache()
-          resetCircuitBreaker(db)
-        } catch {
-          // 自愈失败不能阻挡 SA 上传整体成功
+      let previous: Buffer | null = null
+      let replaced = false
+      try {
+        db.transaction(() => {
+          // 文件选择器打开期间连接可能被删除或归档。确认仍是同一有效 Vertex 连接。
+          const row = db.prepare(`
+            SELECT credentials FROM model_connections WHERE id = ? AND provider_type = 'vertex' AND archived = 0
+          `).get(validId) as { credentials: string } | undefined
+          if (!row) throw new Error(mainT('conn.notFound'))
+          const creds = validateFormCredentials(JSON.parse(row.credentials))
+          if (selected.projectId !== undefined) creds.project_id = selected.projectId
+          const json = JSON.stringify(validateFormCredentials(creds))
+          db.prepare(`UPDATE model_connections SET credentials = ?, ${resetProbe} WHERE id = ?`).run(json, validId)
+          previous = fs.existsSync(destPath) ? fs.readFileSync(destPath) : null
+          writeVertexCredentials(destPath, selected.content)
+          replaced = true
+        }).immediate()
+      } catch (error) {
+        // 写文件失败由 SQLite 回滚；若原子替换后 COMMIT 失败，恢复旧文件。
+        if (replaced) {
+          if (previous) writeVertexCredentials(destPath, previous)
+          else fs.unlinkSync(destPath)
         }
+        throw error
       }
+      refreshApiCredentials(db, validId)
 
       try {
         db.prepare(`
@@ -1162,7 +1141,7 @@ export function registerConnectionHandlers(dataDir: string): void {
 
       return {
         success: true,
-        projectId: parsed.project_id ?? '',
+        projectId: selected.projectId ?? '',
       }
     } catch (e) {
       return { success: false, error: (e as Error).message }
@@ -1172,11 +1151,7 @@ export function registerConnectionHandlers(dataDir: string): void {
   // Vertex 凭证状态检查
   ipcMain.handle('connections:vertex-cred-status', (_e, connectionId: unknown) => {
     const validId = validateConnectionId(connectionId)
-    // 优先检查按 connectionId 命名的凭证文件
-    const credPath = path.join(dataDir, `vertex-credentials-${validId}.json`)
-    const fallbackPath = path.join(dataDir, 'vertex-credentials.json')
-    const actualPath = fs.existsSync(credPath) ? credPath : fallbackPath
-
+    const { file: actualPath } = vertexCredentialFile(dataDir, validId)
     if (!fs.existsSync(actualPath)) {
       return { configured: false }
     }

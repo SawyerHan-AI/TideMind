@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { readVectorRuntime } from './vector-cache-store.js';
+import { readVectorRuntime, vectorSnapshotRevision } from './vector-cache-store.js';
 import { nodeEmbeddingInput, nodeEmbeddingInputHash, segmentForEmbedding } from '../embedding/input-contract.js';
 
 export interface VectorReadiness {
@@ -11,49 +11,117 @@ export interface VectorReadiness {
   queued: number;
   uploadFailed: number;
 }
+
+const coverageCache = new WeakMap<Database.Database, { revision: string; value: VectorReadiness }>();
+
+// Scan vec0 once for IDs only. Group on the existing (node_id, segment_index)
+// index, without a virtual-table join or copying each mapping into JavaScript.
+function projectionCounts(db: Database.Database): Map<string, number> {
+  const physical = new Set(db.prepare('SELECT id FROM nodes_vec').pluck().all() as string[]);
+  // Unique nonnegative integer indices with max = count - 1 cover exactly
+  // 0..count-1. Count malformed rows too so extras invalidate the whole node.
+  const mappings = db.prepare(`
+    SELECT node_id, COUNT(*) FROM node_segments GROUP BY node_id
+    HAVING MAX(segment_index)=COUNT(*)-1
+      AND COUNT(*) FILTER (WHERE typeof(segment_index)='integer' AND segment_index>=0
+        AND segment_id=node_id || '#' || segment_index)=COUNT(*)
+  `).raw().all() as Array<[string, number]>;
+  const counts = new Map<string, number>();
+  for (const [id, count] of mappings) {
+    let i = 0;
+    while (i < count && physical.has(`${id}#${i}`)) i++;
+    if (i === count) counts.set(id, count);
+  }
+  return counts;
+}
+
 /** Read-only coverage of the current model space. Never opens or migrates a DB. */
 export function getVectorReadiness(db: Database.Database): VectorReadiness {
   const result: VectorReadiness = {mode:'initializing',eligible:0,ready:0,missing:0,failed:0,queued:0,uploadFailed:0};
   if (!db.open) return result;
   try {
-    return db.transaction(() => {
-      const nodes = db.prepare('SELECT id,content,title FROM nodes WHERE archived=0 AND is_superseded=0 AND heat>0.01').all() as Array<{id:string;content:string;title:string|null}>;
-      const inputs = nodes.map(node=>({...node,input:nodeEmbeddingInput(node.content,node.title)})).filter(node=>node.input.trim());
-      result.eligible=inputs.length;result.missing=inputs.length;
-      const runtime=readVectorRuntime(db);
-      const error=db.prepare("SELECT value FROM metadata WHERE key='vector.runtime_error'").get();
-      if(error){result.mode='error';return result;}
-      if(!runtime)return result;
-      const metadata=new Map((db.prepare("SELECT key,value FROM metadata WHERE key GLOB 'vector.input:*' OR key GLOB 'vector.profile:*' OR key GLOB 'vector.projection_checksum:*' OR key GLOB 'vector.generate_retry:*'").all() as Array<{key:string;value:string}>).map(row=>[row.key,row.value]));
-      // Count only canonical mappings backed by physical vec0 rows; a half-written
-      // or removed segment must not make a node ready. Do not read vector blobs.
-      const parts=new Map((db.prepare(`SELECT s.node_id,COUNT(*) AS count, MIN(s.segment_index) AS first, MAX(s.segment_index) AS last FROM node_segments s
-        JOIN nodes_vec v ON v.id=s.segment_id
-        WHERE s.segment_index>=0 AND s.segment_id=s.node_id || '#' || s.segment_index
-        GROUP BY s.node_id`).all() as Array<{node_id:string;count:number;first:number;last:number}>).map(row=>[row.node_id,row]));
-      const mapped=new Map((db.prepare('SELECT node_id,COUNT(*) AS count FROM node_segments GROUP BY node_id').all() as Array<{node_id:string;count:number}>).map(row=>[row.node_id,row.count]));
-      const bundles=new Map((db.prepare('SELECT node_id,input_hash,checksum FROM vector_bundles WHERE profile_id=?').all(runtime.selection.id) as Array<{node_id:string;input_hash:string;checksum:string}>).map(row=>[row.node_id,row]));
-      for(const node of inputs){
-        const hash=nodeEmbeddingInputHash(node.content,node.title),bundle=bundles.get(node.id);
-        const expected=segmentForEmbedding(node.input).length;
-        if(bundle?.input_hash===hash && metadata.get(`vector.input:${node.id}`)===hash
-          && metadata.get(`vector.profile:${node.id}`)===runtime.selection.id
-          && metadata.get(`vector.projection_checksum:${node.id}`)===bundle.checksum
-          && mapped.get(node.id)===expected && parts.get(node.id)?.count===expected && parts.get(node.id)?.first===0 && parts.get(node.id)?.last===expected-1){result.ready++;continue;}
-        const retry=metadata.get(`vector.generate_retry:${JSON.stringify([runtime.endpointId??null,runtime.accountId,runtime.selection.id,node.id])}`);
-        if(retry){try{if(JSON.parse(retry).inputHash===hash)result.failed++;}catch{/* Advisory state only. */}}
+    // data_version covers commits from other connections. total_changes covers
+    // this connection, including trigger writes. DDL can replace a projection
+    // without changing either counter. Never reuse or publish a caller's
+    // uncommitted snapshot (a later rollback need not change total_changes).
+    const nested = db.inTransaction;
+    let revision: string | undefined;
+    const value = db.transaction(() => {
+      if (!nested) {
+        revision = vectorSnapshotRevision(db);
+        const previous = coverageCache.get(db);
+        if (previous?.revision === revision) return previous.value;
       }
-      result.missing=result.eligible-result.ready;
-      if(runtime.syncEnabled && runtime.selection.shareable && runtime.accountId){
-        const currentInputs=new Map(inputs.map(node=>[node.id,nodeEmbeddingInputHash(node.content,node.title)]));
-        const queue=db.prepare(`SELECT node_id,input_hash,attempts FROM vector_upload_queue
-          WHERE account_id=? AND endpoint_id=? AND profile_id=?`).all(runtime.accountId,runtime.endpointId??'',runtime.selection.id) as Array<{node_id:string;input_hash:string;attempts:number}>;
-        for(const item of queue)if(currentInputs.get(item.node_id)===item.input_hash){result.queued++;if(item.attempts>0)result.uploadFailed++;}
+      const runtime = readVectorRuntime(db);
+      const error = db.prepare("SELECT value FROM metadata WHERE key='vector.runtime_error'").get();
+      if (error || !runtime) {
+        const nodes = db.prepare(`
+          SELECT content, title FROM nodes NOT INDEXED
+          WHERE archived=0 AND is_superseded=0 AND heat>0.01
+        `).raw().iterate() as Iterable<[string, string | null]>;
+        for (const [content, title] of nodes) if (content.trim() || title?.trim()) result.eligible++;
+        result.missing = result.eligible;
+        if (error) result.mode = 'error';
+        return result;
       }
-      result.mode=result.failed||result.uploadFailed?'error':result.missing
-        ? (runtime.selection.shareable && (runtime.awaitingDesktopAuth || (runtime.syncEnabled&&!runtime.backgroundBuilder))?'waiting_sync':'waiting_generation')
-        :result.queued?'waiting_sync':'ready';
+
+      // Check stamps at their indexed keys. Never copy the whole metadata table,
+      // bundle JSON or vector bytes into JS.
+      const profile = runtime.selection.id;
+      const account = runtime.syncEnabled && runtime.selection.shareable && runtime.accountId ? runtime.accountId : null;
+      const inputs = db.prepare(`
+        SELECT n.id, n.content, n.title,
+          CASE WHEN p.value=b.profile_id AND h.value=b.input_hash AND c.value=b.checksum
+            THEN b.input_hash END AS projected, q.input_hash, q.attempts
+        FROM nodes n NOT INDEXED
+        LEFT JOIN vector_bundles b ON b.node_id=n.id AND b.profile_id=?
+        LEFT JOIN metadata p ON p.key='vector.profile:' || b.node_id
+        LEFT JOIN metadata h ON h.key='vector.input:' || b.node_id
+        LEFT JOIN metadata c ON c.key='vector.projection_checksum:' || b.node_id
+        LEFT JOIN vector_upload_queue q ON q.account_id=? AND q.endpoint_id=?
+          AND q.node_id=n.id AND q.profile_id=?
+        WHERE n.archived=0 AND n.is_superseded=0 AND n.heat>0.01
+      `).raw().all(profile, account, runtime.endpointId ?? '', profile) as Array<
+        [string, string, string | null, string | null, string | null, number | null]
+      >;
+      const eligible = inputs.filter(([, content, title]) => content.trim() || title?.trim());
+      result.eligible = eligible.length;
+      const retries = new Map(db.prepare("SELECT key, value FROM metadata WHERE key GLOB 'vector.generate_retry:*'")
+        .raw().all() as Array<[string, string]>);
+      const parts = projectionCounts(db);
+      for (const [id, content, title, projected, queued, attempts] of eligible) {
+        const count = projected ? parts.get(id) ?? 0 : 0;
+        if (count <= 0 && !queued && !retries.size) continue;
+        const hash = nodeEmbeddingInputHash(content, title);
+        if (queued === hash) {
+          result.queued++;
+          if ((attempts ?? 0) > 0) result.uploadFailed++;
+        }
+        if (count > 0 && projected === hash
+          && count === segmentForEmbedding(nodeEmbeddingInput(content, title)).length) {
+          result.ready++;
+          continue;
+        }
+        if (!retries.size) continue;
+        const retry = retries.get(`vector.generate_retry:${JSON.stringify([
+          runtime.endpointId ?? null, runtime.accountId, profile, id,
+        ])}`);
+        if (retry) {
+          try { if (JSON.parse(retry).inputHash === hash) result.failed++; }
+          catch { /* Advisory state only. */ }
+        }
+      }
+      result.missing = result.eligible - result.ready;
+      const waitingForSync = runtime.selection.shareable
+        && (runtime.awaitingDesktopAuth || (runtime.syncEnabled && !runtime.backgroundBuilder));
+      if (result.failed || result.uploadFailed) result.mode = 'error';
+      else if (result.missing) result.mode = waitingForSync ? 'waiting_sync' : 'waiting_generation';
+      else result.mode = result.queued ? 'waiting_sync' : 'ready';
       return result;
     })();
-  }catch{return {...result,mode:'initializing',ready:0,missing:result.eligible};}
+    if (revision && value.mode !== 'initializing') coverageCache.set(db, { revision, value });
+    return { ...value };
+  } catch {
+    return { ...result, mode: 'initializing', ready: 0, missing: result.eligible };
+  }
 }

@@ -86,8 +86,12 @@ describe('Codex context restore real scripts', {timeout:30000},()=>{
    const child=execFile(options.bundle?process.execPath:path.resolve('node_modules/.bin/tsx'),[options.bundle??path.resolve('src/'+script+'.ts'),
     '--agent-id',AGENT_ID,'--tool','codex','--activity-generation-token',options.generation??ACTIVITY_TOKEN,
     ...(script==='hook-session-start'?['--skill-path',skill]:[]),...(options.extra??[])],
-    {cwd:path.resolve('.'),env:{...process.env,HOME:home,ANTHROPIC_API_KEY:'',OPENAI_API_KEY:'',NODE_PATH:path.resolve('node_modules'),TIDEMIND_CODEX_RESTORE_CAPTURE_NONCE:options.captureNonce??'',TIDEMIND_CODEX_RESTORE_CAPTURE_DIR:options.captureDirectory??''},timeout:12000,maxBuffer:2*1024*1024},
-    (error,stdout,stderr)=>{if(error && typeof error.code!=='number'){reject(error);return}resolve({status:error?.code??0,stdout,stderr})})
+    {cwd:path.resolve('.'),env:{...process.env,HOME:home,EB_LOG_LEVEL:'info',ANTHROPIC_API_KEY:'',OPENAI_API_KEY:'',NODE_PATH:path.resolve('node_modules'),TIDEMIND_CODEX_RESTORE_CAPTURE_NONCE:options.captureNonce??'',TIDEMIND_CODEX_RESTORE_CAPTURE_DIR:options.captureDirectory??''},timeout:12000,maxBuffer:2*1024*1024},
+    (error,stdout,stderr)=>{
+     const status = error ? error.code : 0
+     if (typeof status !== 'number') return reject(error)
+     resolve({status,stdout,stderr})
+    })
    if(options.brokenOutput)child.stdout?.destroy()
    child.stdin?.on('error',()=>{})
    child.stdin?.end(input)
@@ -134,6 +138,7 @@ describe('Codex context restore real scripts', {timeout:30000},()=>{
   await pc()
   const start=await run('hook-session-start','SessionStart')
   expect(start.stdout).toContain('SAVED_PROFILE_V1')
+  expect(start.stderr.match(/数据库已连接:/g)).toHaveLength(1)
   expect(createContextRestoreStore(db).readPending(scope())).toBeNull()
   expect((await ups()).stdout).toBe('{}')
  })

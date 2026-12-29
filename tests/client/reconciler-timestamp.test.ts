@@ -32,6 +32,11 @@ describe('normalizeTs', () => {
     expect(t).toBe(new Date('2026-04-20T10:30:00.789Z').getTime());
   });
 
+  it('空白时间戳也遵守调用方给定的无效值回退', () => {
+    expect(normalizeTs('  \t ', -Infinity)).toBe(-Infinity);
+    expect(normalizeTs('1970-01-01T00:00:00Z', -Infinity)).toBe(0);
+  });
+
   it('无效输入返回 0', () => {
     expect(normalizeTs(null)).toBe(0);
     expect(normalizeTs(undefined)).toBe(0);

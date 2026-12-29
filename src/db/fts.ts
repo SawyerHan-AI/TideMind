@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import type { FtsFilter } from './repository.js';
+import { nodeFilterSql } from './node-filter.js';
 import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('fts');
@@ -79,25 +81,34 @@ export function searchFTS(
   query: string,
   limit: number = 20,
   mode: 'and' | 'or' = 'or',
+  filter: FtsFilter = {},
 ): FtsResult[] {
   // 转义 FTS5 特殊字符，防止语法错误
   const safeQuery = buildFts5Query(tokenizeQuery(query, mode));
   if (!safeQuery) return [];
 
+  const { conditions, params: bindings } = nodeFilterSql(db, filter);
+  const scope = conditions.length ? `AND ${conditions.join(' AND ')}` : '';
+  const recent = filter.sort === 'recent' ? 'nodes.created DESC, ' : '';
+
   try {
     // archived 必须显式过滤:archive 路径设 heat = 0.02(node-lifecycle.ts:93),
     // 正好 > 0.01 阈值 → 不加 archived=0 时已归档节点会出现在搜索结果。
     return db.prepare(`
-      SELECT nodes.id, nodes.content, nodes_fts.rank
+      -- rank 也供混合召回归一化，必须与截断前的排序使用同一组权重。
+      SELECT nodes.rowid, nodes.id, nodes.content, bm25(nodes_fts, 5.0, 1.0, 2.0) AS rank
       FROM nodes_fts
-      JOIN nodes ON nodes.rowid = nodes_fts.rowid
+      -- 由全文索引先筛选，再按 rowid 取节点。反向连接会为每个活跃节点执行一次 MATCH。
+      CROSS JOIN nodes ON nodes.rowid = nodes_fts.rowid
       WHERE nodes_fts MATCH ?
         AND nodes.heat > 0.01
         AND nodes.is_superseded = 0
         AND nodes.archived = 0
-      ORDER BY bm25(nodes_fts, 5.0, 1.0, 2.0)
+        ${scope}
+      -- 保留旧 active_heat 索引扫描下的同分顺序，包括 LIMIT 边界。
+      ORDER BY ${recent}rank, nodes.heat DESC, nodes.rowid
       LIMIT ?
-    `).all(safeQuery, limit) as FtsResult[];
+    `).all(safeQuery, ...bindings, limit) as FtsResult[];
   } catch (err) {
     log.warn(`FTS 查询失败，降级为 LIKE 搜索: ${(err as Error).message}`);
     // 复用主路径的分词,按 mode 用 OR/AND 组合 per-token LIKE,
@@ -108,15 +119,16 @@ export function searchFTS(
     const likeClause = tokens.map(() => "content LIKE ? ESCAPE '\\'").join(joiner);
     const params = tokens.map(t => `%${t.replace(/[%_]/g, '\\$&')}%`);
     return db.prepare(`
-      SELECT id, content, -1.0 as rank
+      SELECT rowid, id, content, -1.0 as rank
       FROM nodes
       WHERE (${likeClause})
         AND heat > 0.01
         AND is_superseded = 0
         AND archived = 0
-      ORDER BY heat DESC
+        ${scope}
+      ORDER BY ${recent}heat DESC
       LIMIT ?
-    `).all(...params, limit) as FtsResult[];
+    `).all(...params, ...bindings, limit) as FtsResult[];
   }
 }
 

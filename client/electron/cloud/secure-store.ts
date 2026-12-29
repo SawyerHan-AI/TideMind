@@ -60,7 +60,7 @@ const forceLegacy = parseForceLegacy();
 
 if (process.platform === 'darwin' && !forceLegacy) {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires, global-require
+    // eslint-disable-next-line @typescript-eslint/no-require-imports -- optional macOS native module, resolved only inside the platform guard
     nativeStore = require('secure-store-mac') as NativeStore;
     nativeAvailable = nativeStore.isAvailable();
     if (nativeAvailable) {
@@ -158,7 +158,11 @@ function legacyGet(service: string, account: string): Buffer | null {
 }
 
 function legacyDelete(service: string, account: string): void {
-  try { fs.unlinkSync(legacyFilePath(service, account)); } catch { /* ignore */ }
+  try {
+    fs.unlinkSync(legacyFilePath(service, account));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
 }
 
 // ----------------------------------------------------------------------------

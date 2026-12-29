@@ -163,3 +163,39 @@ describe('gate cache', () => {
     expect(fresh.node_count).toBe(1);
   });
 });
+
+it('不同库不能复用同一份门控和词汇表缓存', async () => {
+  const { getGraphVocabulary } = await import('../../src/db/stats.js');
+  const other = setupTestDb();
+  try {
+    seedNode(db, { content: 'private topic', tags: ['first'] });
+    expect(getGraphVocabulary(db).tags).toEqual(['first']);
+    expect(getGateStatus(db).node_count).toBe(1);
+    expect(getGraphVocabulary(other).tags).toEqual([]);
+    expect(getGateStatus(other).node_count).toBe(0);
+    expect(getGraphVocabulary(db).tags).toEqual(['first']);
+  } finally {
+    other.close();
+  }
+});
+
+it('词汇表保留重复计数、同频首次出现顺序、核心内容和结晶截断', async () => {
+  const { getGraphVocabulary } = await import('../../src/db/stats.js');
+  const ties = Array.from({ length: 55 }, (_, i) => 't' + (55 - i));
+  seedNode(db, { tags: [...ties, 'repeat', 'repeat'] });
+  const core = seedNode(db, { content: 'definition', title: 'title' });
+  db.prepare('UPDATE nodes SET is_tag=1 WHERE id=?').run(core.id);
+  seedNode(db, { type: 'crystal', content: '😀'.repeat(80) });
+  seedNode(db, { heat: 0.01, tags: ['cold', 'cold', 'cold'] });
+  const invalid = seedNode(db);
+  db.prepare("UPDATE nodes SET tags='broken' WHERE id=?").run(invalid.id);
+  const result = getGraphVocabulary(db);
+  expect(result).toEqual({
+    tags: ['repeat', ...ties.slice(0, 49)],
+    coreTags: ['definition'],
+    crystalSummaries: ['😀'.repeat(60)],
+  });
+  expect(getGraphVocabulary(db)).toBe(result);
+  invalidateGateCache();
+  expect(getGraphVocabulary(db)).toEqual(result);
+});

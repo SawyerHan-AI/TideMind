@@ -14,7 +14,7 @@
  * 用编译产物(dist)而非源码,因为 worker_threads 不能直接跑 .ts。dist 不存在时
  * (没跑过 npm run build)skip —— 发版流程(sync-oss)和 health 都会先 build。
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -24,6 +24,11 @@ import Database from 'better-sqlite3';
 import { ensureSchema } from '../../src/db/schema.js';
 import { createNode } from '../../src/db/nodes.js';
 import { createLink } from '../../src/db/links.js';
+
+vi.mock('../../client/electron/runtime/runtime-paths.js', () => ({
+  getStructureHolesWorkerPath: () => WORKER_PATH,
+}));
+import { runStructureHolesInWorker, terminateStructureHolesWorker } from '../../client/electron/workers/structure-holes-runner.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.resolve(__dirname, '../../dist/graph/structure-holes-worker.js');
@@ -87,6 +92,24 @@ describe.skipIf(!workerBuilt)('structure-holes-worker (compiled)', () => {
     expect(out.holes!.length).toBe(2);
     for (const h of out.holes!) expect(h.sharedCount).toBe(2);
   });
+
+  it('only coalesces work for the same vault, even when a different vault opens during the calculation', async () => {
+    const first = new Database(dbPath);
+    const same = new Database(dbPath);
+    const other = new Database(path.join(tmpDir, 'second.sqlite'));
+    try {
+      ensureSchema(other);
+      const original = runStructureHolesInWorker(first);
+      const second = runStructureHolesInWorker(other);
+      expect(runStructureHolesInWorker(same)).toBe(original);
+      const [pairs, empty] = await Promise.all([original, second]);
+      expect(pairs).toHaveLength(2);
+      expect(empty).toEqual([]);
+    } finally {
+      await terminateStructureHolesWorker();
+      other.close(); same.close(); first.close();
+    }
+  }, 30_000);
 
   it('limit 参数透传到 worker', async () => {
     const out = await runWorker(dbPath, 1);

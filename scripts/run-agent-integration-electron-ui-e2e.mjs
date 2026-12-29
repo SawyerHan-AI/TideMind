@@ -445,6 +445,8 @@ async function exerciseModelCatalogSelection(client) {
   await client.evaluate(`Array.from(document.querySelectorAll('button')).find(button => /^(使用|Use)$/.test(button.textContent.trim()))?.click()`)
   await waitFor(client, `window.api.config.get().then(config => config.llm.light_model === 'fixture-manual-2100')`, 'manual model persisted through IPC')
   const config = await value(client, 'window.api.config.get()')
+  assert.equal(config.llm.standard_model, 'default')
+  assert.equal(config.llm.heavy_model, 'default')
   assert.equal(config.embedding.model, 'gemini-embedding-001')
   assert.equal(config.embedding.dimensions, 3072)
   await screenshot(client, path.join(artifactsDir, 'model-selection-manual.png'))

@@ -2,76 +2,47 @@ import { describe, expect, it } from 'vitest';
 import {
   allowedVulnerability,
   assertReviewedElectronVersion,
-  assertExpectedRouterVersions,
-  assertPatchedBraceVersions,
-  containsRscUsage,
   validateAuditReport,
 } from '../../scripts/audit-client-dependencies.mjs';
 
-const allowedReport = {
-  vulnerabilities: {
-    'brace-expansion': {
-      via: [{ url: 'https://github.com/advisories/GHSA-mh99-v99m-4gvg' }],
-    },
-    minimatch: { via: ['brace-expansion'] },
-    'react-router': {
-      via: [{ url: 'https://github.com/advisories/GHSA-qwww-vcr4-c8h2' }],
-    },
-    'react-router-dom': { via: ['react-router'] },
-  },
-};
-
-const safeLock = {
-  packages: {
-    'node_modules/brace-expansion': { version: '5.0.12' },
-    'node_modules/a/node_modules/brace-expansion': { version: '1.1.21' },
-    'node_modules/b/node_modules/brace-expansion': { version: '2.1.7' },
-    'node_modules/react-router': { version: '7.18.2' },
-    'node_modules/react-router-dom': { version: '7.18.2' },
-  },
-};
-
-describe('client dependency audit exceptions', () => {
-  it('accepts only dependency chains rooted in reviewed advisories', () => {
-    expect(allowedVulnerability('minimatch', allowedReport.vulnerabilities)).toBe(true);
-    expect(allowedVulnerability('react-router-dom', allowedReport.vulnerabilities)).toBe(true);
+describe('retired client audit exceptions', () => {
+  const brace = 'https://github.com/advisories/GHSA-mh99-v99m-4gvg';
+  const router = 'https://github.com/advisories/GHSA-qwww-vcr4-c8h2';
+  it.each([
+    ['brace-expansion', 'minimatch', '1.1.21', brace],
+    ['brace-expansion', 'minimatch', '2.1.7', brace],
+    ['brace-expansion', 'minimatch', '5.0.12', brace],
+    ['brace-expansion', 'minimatch', '5.1.6', brace],
+    ['react-router', 'react-router-dom', '7.18.2', router],
+    ['react-router', 'react-router-dom', '7.18.8', router],
+  ])('rejects a renewed advisory for %s via %s at %s', (name, parent, version, url) => {
+    const vulnerabilities = { [name]: { via: [{ url }] }, [parent]: { via: [name] } };
+    const lock = { packages: {
+      [`node_modules/${name}`]: { version },
+      [`node_modules/${parent}`]: { version },
+    } };
+    expect(allowedVulnerability(name, vulnerabilities)).toBe(false);
+    expect(allowedVulnerability(parent, vulnerabilities)).toBe(false);
+    for (const scope of ['client', 'root']) {
+      expect(() => validateAuditReport({ vulnerabilities }, lock, undefined, scope)).toThrow(/unapproved/);
+    }
   });
 
-  it('rejects an additional advisory even on an otherwise accepted package', () => {
-    const vulnerabilities = structuredClone(allowedReport.vulnerabilities);
-    vulnerabilities['react-router'].via.push({ url: 'https://github.com/advisories/GHSA-unknown' });
-    expect(allowedVulnerability('react-router', vulnerabilities)).toBe(false);
-  });
-
-  it('accepts the patched brace-expansion release in each installed major line', () => {
-    expect(() => assertPatchedBraceVersions(safeLock)).not.toThrow();
-  });
-
-  it.each(['1.1.17', '2.1.3', '5.0.8'])('rejects the previously reviewed brace-expansion version %s', (version) => {
-    const unsafe = structuredClone(safeLock);
-    unsafe.packages['node_modules/a/node_modules/brace-expansion'].version = version;
-    expect(() => assertPatchedBraceVersions(unsafe)).toThrow(/unexpected brace-expansion/);
-  });
-
-  it('pins the React Router exception to the reviewed version pair', () => {
-    expect(() => assertExpectedRouterVersions(safeLock)).not.toThrow();
-    const changed = structuredClone(safeLock);
-    changed.packages['node_modules/react-router'].version = '7.19.0';
-    expect(() => assertExpectedRouterVersions(changed)).toThrow(/pinned/);
-  });
-
-  it('detects direct React Router and RSC usage', () => {
-    expect(containsRscUsage("import { HashRouter } from 'react-router-dom'")).toBe(false);
-    expect(containsRscUsage("import { unstable_RSCStaticRouter } from 'react-router'")).toBe(true);
-    expect(containsRscUsage('const result = matchRSCServerRequest(request)')).toBe(true);
-  });
-
-  it('rejects any audit finding outside the reviewed closure', () => {
-    const report = structuredClone(allowedReport);
-    report.vulnerabilities['new-package'] = {
-      via: [{ url: 'https://github.com/advisories/GHSA-new-finding' }],
+  it('still rejects an unknown advisory on a reviewed dependency chain', () => {
+    const vulnerabilities = {
+      'react-router': { via: [{ url: router }, { url: 'https://github.com/advisories/GHSA-unknown' }] },
+      'react-router-dom': { via: ['react-router'] },
     };
-    expect(() => validateAuditReport(report, safeLock, 'client/src')).toThrow(/new-package/);
+    expect(allowedVulnerability('react-router-dom', vulnerabilities, new Set([router]))).toBe(false);
+  });
+
+  it('accepts an empty report without any exception', () => {
+    expect(validateAuditReport({ vulnerabilities: {} }, {})).toEqual([]);
+  });
+
+  it('rejects an unapproved advisory even when the affected package is missing from the lock', () => {
+    const report = { vulnerabilities: { 'new-package': { via: [{ url: 'https://github.com/advisories/GHSA-new-finding' }] } } };
+    expect(() => validateAuditReport(report, {})).toThrow(/new-package/);
   });
 });
 
@@ -80,7 +51,8 @@ it('rejects the vulnerable Electron runtime even when the registry audit feed is
   expect(() => assertReviewedElectronVersion({ packages: { 'node_modules/electron': { version: '41.10.7' } } })).toThrow(/security review/);
   expect(() => assertReviewedElectronVersion({ packages: { 'node_modules/electron': { version: '43.8.3' } } })).toThrow(/security review/);
   expect(() => assertReviewedElectronVersion({ packages: { 'node_modules/electron': { version: '43.8.4' } } })).toThrow(/security review/);
-  expect(() => assertReviewedElectronVersion({ packages: { 'node_modules/electron': { version: '43.8.7' } } })).not.toThrow();
+  expect(() => assertReviewedElectronVersion({ packages: { 'node_modules/electron': { version: '43.8.7' } } })).toThrow(/security review/);
+  expect(() => assertReviewedElectronVersion({ packages: { 'node_modules/electron': { version: '43.10.1' } } })).not.toThrow();
   expect(() => assertReviewedElectronVersion({ packages: {} })).toThrow(/missing/);
 });
 
@@ -163,13 +135,12 @@ describe('0.2.94 minimatch build dependency exception', () => {
     expect(() => validateAuditReport(report, lock, undefined, 'root')).toThrow(/unapproved/);
   });
 
-  it('rejects absent lock nodes, unknown causes and root use of client-only exceptions', () => {
+  it('rejects absent lock nodes and unknown causes', () => {
     const { report, lock } = minimatchFixture();
     report.vulnerabilities.tool.nodes = ['node_modules/missing'];
     expect(() => validateAuditReport(report, lock, undefined, 'root')).toThrow(/dev-only/);
     report.vulnerabilities.tool.via.push('unknown');
     expect(() => validateAuditReport(report, lock, undefined, 'root')).toThrow(/unapproved/);
-    expect(() => validateAuditReport(allowedReport, safeLock, undefined, 'root')).toThrow(/unapproved/);
   });
 
   it.each([{}, { error: { code: 'ENOAUDIT' } }, { vulnerabilities: [] }, { error: {}, vulnerabilities: {} }])('rejects incomplete/error audit reports', (report) => {

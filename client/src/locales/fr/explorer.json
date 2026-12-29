@@ -31,6 +31,7 @@
     "editReasonPlaceholder": "Raison de la modification (optionnel)",
     "titlePlaceholder": "Titre",
     "editVersionNote": "Les modifications seront enregistrées dans l'historique des versions",
+    "editConflict": "Cette mémoire a changé. Vérifiez la dernière version avant de réessayer.",
     "concurrentEditWarning": "Le contenu a été mis à jour automatiquement pendant votre modification. L'enregistrement écrasera la dernière version. Continuer ?",
     "saving": "Enregistrement...",
     "save": "Enregistrer",

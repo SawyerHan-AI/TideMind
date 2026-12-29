@@ -120,19 +120,22 @@ export function claimNextPendingDigest(
 
     // 理论上同事务 + 写锁不会走到这里，但兼顾 sqlite 的 BUSY retry 语义。
     return row ?? null;
-  })();
+  }).immediate();
 
   return claim;
 }
 
-export function completePendingDigest(db: Database.Database, id: string): void {
-  db.prepare("DELETE FROM pending_digests WHERE id = ?").run(id);
+// Every stale recovery or failed attempt increments retry_count. An older
+// callback must not settle a newer claim, even when both share a trace ID.
+export function completePendingDigest(db: Database.Database, id: string, attempt = 0): void {
+  db.prepare("DELETE FROM pending_digests WHERE id=? AND status='processing' AND retry_count=?").run(id, attempt);
 }
 
 export function failPendingDigest(
   db: Database.Database,
   id: string,
   errorMessage: string,
+  attempt?: number,
 ): void {
   // 历史 bug(2026-05-09):SELECT retry_count → 计算 newRetryCount → UPDATE WHERE id=?
   // 三步之间无事务,两个 worker 误并发处理同一行时 retry_count 会少加 1,
@@ -165,11 +168,12 @@ export function failPendingDigest(
         ${retrySchedule.map((_v, i) => `WHEN ${i + 1} THEN @r${i + 1}`).join('\n        ')}
         ELSE next_retry_at
       END
-    WHERE id = @id
+    WHERE id = @id AND status = 'processing' AND (@attempt IS NULL OR retry_count = @attempt)
     RETURNING retry_count, status
   `).get({
     id,
     errorMessage,
+    attempt: attempt ?? null,
     maxRetries: MAX_RETRIES,
     nowStr,
     ...Object.fromEntries(retrySchedule.map((v, i) => [`r${i + 1}`, v])),
@@ -192,6 +196,7 @@ export function markPendingDigestAmbiguous(
   id: string,
   invocationId: string,
   errorMessage: string,
+  attempt?: number,
 ): void {
   db.prepare(`
     UPDATE pending_digests
@@ -200,7 +205,8 @@ export function markPendingDigestAmbiguous(
         error_message = ?,
         processing_started_at = NULL
     WHERE id = ? AND status IN ('pending', 'processing')
-  `).run(invocationId, errorMessage.slice(0, 500), id);
+      AND (? IS NULL OR (status = 'processing' AND retry_count = ?))
+  `).run(invocationId, errorMessage.slice(0, 500), id, attempt ?? null, attempt ?? null);
   log.warn(`Digest paused after ambiguous CLI invocation: ${id}`);
 }
 

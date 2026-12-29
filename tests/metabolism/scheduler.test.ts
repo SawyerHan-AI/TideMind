@@ -44,6 +44,12 @@ import {
   rollbackClaim,
   runSchedulerTick,
   getTaskStatuses,
+  makeNodeCountGate,
+  shouldResetWatchdog,
+  recordLLMFailureForHook,
+  recordEmbeddingFailure,
+  getEmbeddingCircuitState,
+  resetCircuitBreaker,
   setHealthChangeListener,
   noteSuccessfulLLMCall,
   notifyLLMFailure,
@@ -89,6 +95,14 @@ describe('tryClaimTask', () => {
     expect(result.claimed).toBe(true);
     expect(result.priorValue).toBe(pastTime.toString());
   });
+
+  it.each(['2026-01-01T00:00:00.000Z', '1234', ' 1577836800000 ', '1577836800000oops'])(
+    '已有的非法时间戳 %s 保留原值，不重复认领', value => {
+      db.prepare('INSERT INTO metadata (key, value) VALUES (?, ?)').run('last_task_corrupt', value);
+      expect(tryClaimTask(db, 'corrupt', 1)).toEqual({ claimed: false, priorValue: value, claimedValue: null });
+      expect(db.prepare("SELECT value FROM metadata WHERE key = 'last_task_corrupt'").pluck().get()).toBe(value);
+    },
+  );
 
   it('不同任务互不影响', () => {
     const a = tryClaimTask(db, 'task-a', 60);
@@ -195,6 +209,78 @@ describe('runSchedulerTick', () => {
 
     const executed = await runSchedulerTick(db, [task]);
     expect(executed).not.toContain('skip-me');
+  });
+
+  it('未到期时跳过昂贵门控，也不申请 SQLite 写锁', async () => {
+    const gateCheck = vi.fn(() => true);
+    const task = makeTask({ id: 'waiting', gateCheck });
+    const first = tryClaimTask(db, task.id, 1);
+    db.pragma('query_only = ON');
+    try {
+      expect(await runSchedulerTick(db, [task])).toEqual([]);
+      expect(gateCheck).not.toHaveBeenCalled();
+      expect(tryClaimTask(db, task.id, 1)).toEqual({
+        claimed: false, priorValue: first.claimedValue, claimedValue: null,
+      });
+    } finally {
+      db.pragma('query_only = OFF');
+    }
+  });
+
+  it.each([true, false])('门控期间发生并发写入，首次认领=%s 也不覆盖新值', async firstClaim => {
+    const put = db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('last_task_raced', ?)");
+    if (!firstClaim) put.run(String(Date.now() - 180_000));
+    const replacement = String(Date.now() - 120_000);
+    const task = makeTask({
+      id: 'raced', gateCheck: () => { put.run(replacement); return true; },
+    });
+    expect(await runSchedulerTick(db, [task])).toEqual([]);
+    expect(task.execute).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT value FROM metadata WHERE key = 'last_task_raced'").pluck().get()).toBe(replacement);
+  });
+
+  it('前一个任务运行期间失去整理角色，当轮停止后续整理并保留本机查询缓存任务', async () => {
+    const { writeLocalRole } = await import('../../src/metabolism/local-role.js');
+    writeLocalRole(db, { organizer: true, revision: 1, source: 'server' });
+    const first = makeTask({
+      id: 'first',
+      execute: async () => { writeLocalRole(db, { organizer: false, revision: 2, source: 'server' }); },
+    });
+    const second = makeTask({ id: 'second' });
+    const local = makeTask({ id: 'structure-holes-precompute' });
+    expect(await runSchedulerTick(db, [first, second, local])).toEqual([first.id, local.id]);
+    expect(second.execute).not.toHaveBeenCalled();
+  });
+
+  it('任务拒绝时没有错误对象也必须回滚并继续下游', async () => {
+    const first = makeTask({ id: 'undefined-error', execute: vi.fn().mockRejectedValue(undefined) });
+    const next = makeTask({ id: 'next' });
+    expect(await runSchedulerTick(db, [first, next])).toEqual([next.id]);
+    expect(tryClaimTask(db, first.id, 1).claimed).toBe(true);
+  });
+
+  it('纯 legacy 的第一次服务错误仅跳过本轮剩余模型任务，不影响普通任务和下轮重试', async () => {
+    const first = makeTask({
+      id: 'model-failed', requiresLLM: true,
+      execute: vi.fn().mockRejectedValue(new LLMServiceError('503', 503)),
+    });
+    const second = makeTask({ id: 'other-model', requiresLLM: true });
+    const local = makeTask({ id: 'local' });
+    expect(await runSchedulerTick(db, [first, second, local])).toEqual([local.id]);
+    expect(second.execute).not.toHaveBeenCalled();
+    expect(getCircuitState(db)).toMatchObject({ state: 'closed', failures: 1 });
+    expect(await runSchedulerTick(db, [second])).toEqual([second.id]);
+  });
+
+  it('混合路由的 legacy 服务错误不阻断其他连接', async () => {
+    llmRoute.value = { provider: 'anthropic', heavy_connection: 'mc_explicit' };
+    const first = makeTask({
+      id: 'legacy-failed', requiresLLM: true,
+      execute: vi.fn().mockRejectedValue(new LLMServiceError('503', 503)),
+    });
+    const second = makeTask({ id: 'other-route', requiresLLM: true });
+    expect(await runSchedulerTick(db, [first, second])).toEqual([second.id]);
+    expect(getCircuitState(db).failures).toBe(1);
   });
 
   it('门控检查失败时跳过', async () => {
@@ -636,6 +722,56 @@ describe('runSchedulerTick', () => {
 
 // ===== getTaskStatuses =====
 
+describe('熔断状态写入原子性', () => {
+  it.each([
+    ['circuit_breaker', recordLLMFailureForHook, getCircuitState],
+    ['embedding_circuit', recordEmbeddingFailure, getEmbeddingCircuitState],
+  ] as const)('%s 打开时写入中断不能留下半套计数、冷却或错误记录', (key, fail, read) => {
+    fail(db);
+    fail(db);
+    db.exec(`
+      CREATE TRIGGER interrupt_open BEFORE INSERT ON metadata
+      WHEN NEW.key = '${key}_cooldown_ms' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
+    `);
+    expect(() => fail(db, 'new failure')).toThrow('interrupted');
+    expect(read(db)).toMatchObject({ state: 'closed', failures: 2 });
+    expect(db.prepare("SELECT key FROM metadata WHERE key LIKE '%_opened_at' OR key LIKE '%_last_error%'").all()).toEqual([]);
+  });
+
+  it.each([
+    ['手动重置', resetCircuitBreaker],
+    ['半开探测成功', noteSuccessfulLLMCall],
+  ] as const)('%s 恢复事件写入失败时保留原熔断状态且不通知外部', (_, reset) => {
+    db.exec(`
+      INSERT INTO metadata(key, value) VALUES ('circuit_breaker_failures', '3');
+      CREATE TRIGGER interrupt_reset BEFORE INSERT ON timeline_events
+      BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
+    `);
+    const listener = vi.fn();
+    setHealthChangeListener(listener);
+    try {
+      expect(() => reset(db)).toThrow('interrupted');
+      expect(getCircuitState(db)).toMatchObject({ state: 'half-open', failures: 3 });
+      expect(listener).not.toHaveBeenCalled();
+    } finally {
+      setHealthChangeListener(null);
+    }
+  });
+});
+
+describe('节点数量门控', () => {
+  it('只计活跃节点，保留零、相等和小数阈值的比较语义', () => {
+    db.exec(`
+      INSERT INTO nodes(id, type, content, created, archived, is_superseded) VALUES
+        ('a', 'fact', 'active', 't', 0, 0), ('b', 'fact', 'archived', 't', 1, 0),
+        ('c', 'fact', 'superseded', 't', 0, 1);
+    `);
+    for (const min of [0, 0.5, 1, 1.1, 2]) {
+      expect(makeNodeCountGate('fixture', min)(db)).toBe(1 >= min);
+    }
+  });
+});
+
 describe('getTaskStatuses', () => {
   it('返回所有任务状态', () => {
     const tasks: TaskDefinition[] = [
@@ -691,8 +827,6 @@ describe('getTaskStatuses', () => {
     expect(statuses[0].gatesMet).toBe(false);
   });
 });
-
-import { shouldResetWatchdog } from '../../src/metabolism/scheduler';
 
 describe('shouldResetWatchdog (watchdog 超时判定纯函数)', () => {
   const THRESHOLD = 30 * 60 * 1000;  // 30 分钟,跟 MAINTENANCE_WATCHDOG_MS 一致

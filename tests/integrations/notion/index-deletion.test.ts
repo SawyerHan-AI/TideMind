@@ -51,27 +51,6 @@ let db: Database.Database;
 
 beforeEach(() => {
   db = setupTestDb();
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS notion_sync (
-      page_id TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      last_edited_time TEXT NOT NULL,
-      page_type TEXT NOT NULL DEFAULT 'page',
-      last_synced TEXT NOT NULL,
-      node_ids TEXT,
-      source_id TEXT DEFAULT '',
-      PRIMARY KEY (page_id, source_id)
-    );
-    CREATE TABLE IF NOT EXISTS notion_pending_relations (
-      source_page_id TEXT NOT NULL,
-      target_page_id TEXT NOT NULL,
-      source_node_id TEXT NOT NULL,
-      property_name TEXT NOT NULL,
-      source_id TEXT NOT NULL DEFAULT '',
-      created TEXT NOT NULL,
-      PRIMARY KEY (source_page_id, target_page_id, property_name, source_id)
-    );
-  `);
   notionApi.pages = [];
   notionApi.getPageProperties.mockReset();
 });

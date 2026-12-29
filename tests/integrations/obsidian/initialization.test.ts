@@ -95,7 +95,7 @@ vi.mock('../../../src/metabolism/temporal-crystal.js', () => ({
 }));
 
 vi.mock('../../../src/stream/writer.js', () => ({
-  appendToStream: vi.fn().mockReturnValue('stream:2026-01-01:abc:1'),
+  appendToStream: vi.fn().mockResolvedValue('stream:2026-01-01:abc:1'),
 }));
 
 vi.mock('../../../src/integrations/obsidian/vault-config.js', () => ({
@@ -149,7 +149,7 @@ beforeEach(() => {
 afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
   vi.mocked(appendToStream).mockReset();
-  vi.mocked(appendToStream).mockReturnValue('stream:2026-01-01:abc:1' as never);
+  vi.mocked(appendToStream).mockResolvedValue('stream:2026-01-01:abc:1');
   forceFileStatNull = false;
   nullFirstFileStatOnly = false;
   fileStatCallCount = 0;
@@ -200,7 +200,7 @@ describe('TOCTOU: init digest 期间文件被编辑', () => {
     // "init digest 期间用户编辑文件"的 TOCTOU 窗口。第一次调用时把文件改成新内容,
     // 并把 mtime 明显前进（确保不是仅靠 mtime 漂移触发,而是验证快速路径短路问题）。
     let edited = false;
-    vi.mocked(appendToStream).mockImplementation((async () => {
+    vi.mocked(appendToStream).mockImplementation(async () => {
       if (!edited) {
         edited = true;
         fs.writeFileSync(
@@ -212,7 +212,7 @@ describe('TOCTOU: init digest 期间文件被编辑', () => {
         fs.utimesSync(absPath, future, future);
       }
       return 'stream:2026-01-01:abc:1';
-    }) as never);
+    });
 
     await runInitialization(db, makeCtx('__default__'), tmpDir);
 
@@ -237,7 +237,7 @@ describe('TOCTOU: init digest 期间文件被编辑', () => {
     const absPath = writeCanvas(rel, original);
 
     let edited = false;
-    vi.mocked(appendToStream).mockImplementation((async () => {
+    vi.mocked(appendToStream).mockImplementation(async () => {
       if (!edited) {
         edited = true;
         const updated = {
@@ -251,7 +251,7 @@ describe('TOCTOU: init digest 期间文件被编辑', () => {
         fs.utimesSync(absPath, future, future);
       }
       return 'stream:2026-01-01:abc:1';
-    }) as never);
+    });
 
     await runInitialization(db, makeCtx('__default__'), tmpDir);
 
@@ -285,7 +285,7 @@ describe('dataless→readable 真实 race: 入口 null + read-time 补抓成功�
     nullFirstFileStatOnly = true;
 
     let edited = false;
-    vi.mocked(appendToStream).mockImplementation((async () => {
+    vi.mocked(appendToStream).mockImplementation(async () => {
       if (!edited) {
         edited = true;
         fs.writeFileSync(
@@ -297,7 +297,7 @@ describe('dataless→readable 真实 race: 入口 null + read-time 补抓成功�
         fs.utimesSync(absPath, future, future);
       }
       return 'stream:2026-01-01:abc:1';
-    }) as never);
+    });
 
     await runInitialization(db, makeCtx('__default__'), tmpDir);
 
@@ -362,7 +362,10 @@ describe('首次导入路径身份与恢复', () => {
   it('digest 期间中断不能保存断点或遗留活跃半成品', async () => {
     writeMd('Abort.md', 'Fictional detailed paragraph content for cancellation regression that is sufficiently long to be imported as a memory node.');
     const controller = new AbortController();
-    vi.mocked(appendToStream).mockImplementation((() => { controller.abort(new Error('test abort')); return 'stream:2026-01-01:abc:1'; }) as never);
+    vi.mocked(appendToStream).mockImplementation(async () => {
+      controller.abort(new Error('test abort'));
+      return 'stream:2026-01-01:abc:1';
+    });
     const ctx = { ...makeCtx('abort'), signal: controller.signal };
     await expect(runInitialization(db, ctx, tmpDir)).rejects.toThrow('test abort');
     expect(getFileState(db, 'Abort.md', 'abort')).toBeNull();
@@ -476,10 +479,10 @@ it('按来源页面路径解析 Markdown 相对链接，忽略外部 URL 和代�
 it('在生成报告时取消，保留可恢复的文件记录并撤销报告，不宣告成功', async () => {
   writeMd('Note.md', 'This is an isolated note for proving cancellation during report generation.');
   const controller = new AbortController();
-  vi.mocked(appendToStream).mockImplementation((input => {
+  vi.mocked(appendToStream).mockImplementation(async input => {
     if (String(input.content).includes('Obsidian 初始化报告')) controller.abort(new Error('cancelled at report'));
     return 'stream:2026-01-01:fixture:1';
-  }) as typeof appendToStream);
+  });
   await expect(runInitialization(db, { ...makeCtx('cancel-report'), signal: controller.signal }, tmpDir)).rejects.toThrow('cancelled at report');
   expect(hasCompletedFullScan(db, 'cancel-report')).toBe(false);
   expect(db.prepare("SELECT 1 FROM nodes WHERE content LIKE 'Obsidian 初始化报告%' AND is_superseded = 0").get()).toBeUndefined();
@@ -491,6 +494,7 @@ it('引用写入失败后保留重试机会，未改动的文件也能补齐短�
   db.exec(`CREATE TRIGGER synthetic_failure BEFORE INSERT ON links WHEN NEW.note LIKE 'Obsidian 悬空引用:%'
            BEGIN SELECT RAISE(ABORT, 'fixture abort'); END`);
   await expect(runInitialization(db, makeCtx('retry-links'), tmpDir)).rejects.toThrow('fixture abort');
+  expect(db.prepare('SELECT id FROM nodes WHERE is_tag = 1 AND is_superseded = 0 AND title = ?').get('样例')).toBeUndefined();
   const { linksNeedRefresh, refreshObsidianLinks } = await import('../../../src/integrations/obsidian/explicit-links.js');
   const { getAllFileStates } = await import('../../../src/integrations/obsidian/sync-state.js');
   const states = getAllFileStates(db, 'retry-links');

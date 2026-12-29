@@ -167,6 +167,22 @@ describe('parseLLMJson', () => {
     expect(result).toBeNull();
   });
 
+  it.each([
+    'result: [{"answer":"partial"},',
+    '{"tags":["ok"], "summary":"partial',
+  ])('拒绝将截断外层中的完整子项当作整份答案 %#', raw => {
+    expect(parseLLMJson(raw)).toBeNull();
+  });
+
+  it('跳过说明中的非 JSON 标记，保留后面同样以方括号开头的完整数组', () => {
+    expect(parseLLMJson('Answer [final]: [{"id": 1}, {"id": 2}]')).toEqual([{ id: 1 }, { id: 2 }]);
+  });
+
+  it('超长空白后未闭合的代码围栏仍可提取完整 JSON', () => {
+    const raw = '```json' + ' '.repeat(16_384) + '{"ok":true}';
+    expect(parseLLMJson(raw)).toEqual({ ok: true });
+  });
+
   it('优先提取花括号而非方括号（当花括号在前）', () => {
     const raw = '{"obj": true} [1, 2, 3]';
     const result = parseLLMJson<{ obj: boolean }>(raw);

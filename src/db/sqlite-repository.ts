@@ -13,6 +13,7 @@ import type {
   ILinkRepository,
   IVectorRepository,
   IFtsRepository,
+  FtsFilter,
   ILogRepository,
   NodeCreateParams,
   NodeFilter,
@@ -22,6 +23,7 @@ import type {
   TimelineEventParams,
   StrategyFeedbackParams,
   ParamFeedbackParams,
+  SearchFilter,
 } from './repository.js';
 import type { BrainNode, BrainLink, LinkStatus, LinkRelation, OperationLogEntry } from '../types.js';
 
@@ -65,8 +67,8 @@ class SqliteNodeRepository implements INodeRepository {
   getNodesByIds(ids: string[]): Map<string, BrainNode> {
     return getNodesByIds(this.db, ids);
   }
-  updateNode(id: string, patch: Parameters<typeof updateNode>[2], changeReason?: string): boolean {
-    return updateNode(this.db, id, patch, changeReason);
+  updateNode(...args: Parameters<INodeRepository['updateNode']>): boolean {
+    return updateNode(this.db, ...args);
   }
   archiveNode(id: string): boolean {
     return archiveNodeWithVectors(this.db, id);
@@ -86,8 +88,8 @@ class SqliteNodeRepository implements INodeRepository {
   getNodeCount(archived?: boolean): number {
     return getNodeCount(this.db, archived);
   }
-  bumpHeat(id: string, delta?: number): void {
-    bumpHeat(this.db, id, delta);
+  bumpHeat(...args: Parameters<INodeRepository['bumpHeat']>): void {
+    bumpHeat(this.db, ...args);
   }
 }
 
@@ -153,8 +155,8 @@ class SqliteVectorRepository implements IVectorRepository {
   getVectorForNode(nodeId: string, expectedSpace?: import('../embedding/vector-space.js').VectorSpaceStamp): Float32Array | null {
     return getVectorForNode(this.db, nodeId, expectedSpace);
   }
-  searchVectors(queryEmbedding: Float32Array, limit?: number) {
-    return searchVectors(this.db, queryEmbedding, limit);
+  searchVectors(queryEmbedding: Float32Array, limit?: number, filter?: SearchFilter) {
+    return searchVectors(this.db, queryEmbedding, limit, filter);
   }
   hasVectors(): boolean {
     return hasVectors(this.db);
@@ -166,8 +168,8 @@ class SqliteVectorRepository implements IVectorRepository {
 class SqliteFtsRepository implements IFtsRepository {
   constructor(private db: Database.Database) {}
 
-  search(query: string, limit?: number, mode: 'and' | 'or' = 'or') {
-    return searchFTS(this.db, query, limit, mode);
+  search(query: string, limit?: number, mode: 'and' | 'or' = 'or', filter?: FtsFilter) {
+    return searchFTS(this.db, query, limit, mode, filter);
   }
   rebuild(): void {
     rebuildFTS(this.db);

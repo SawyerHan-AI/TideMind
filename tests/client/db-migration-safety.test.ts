@@ -14,8 +14,13 @@
  * 的 message,其他直接 throw。
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openCompatibleDatabase } from '../../src/db/schema-compatibility.js';
+import { syncSkillFiles } from '../../src/utils/sync-skill-files.js';
 
 // db.ts module-level 拖了 electron / migrate-data-dir / sync-skill-files,
 // 这些在测试里不需要执行。pure stub。
@@ -26,6 +31,8 @@ vi.mock('electron', () => ({
 vi.mock('@server/utils/migrate-data-dir.js', () => ({
   migrateDataDirIfNeeded: vi.fn(),
 }));
+vi.mock('@server/db/pre-migration.js', () => ({ migrateExistingDatabaseIfNeeded: vi.fn() }));
+vi.mock('@server/db/schema-compatibility.js', () => ({ openCompatibleDatabase: vi.fn() }));
 vi.mock('@server/utils/sync-skill-files.js', () => ({
   syncSkillFiles: vi.fn(() => ({ refreshed: [], userModified: [] })),
   createSyncHashStoreFromDb: vi.fn(() => ({})),
@@ -37,7 +44,24 @@ vi.mock('../../client/electron/cloud/outbox.js', () => ({
   createOutboxTable: vi.fn(),
 }));
 
-import { safeAlterAddColumn } from '../../client/electron/db.js';
+import { getClientDb, safeAlterAddColumn } from '../../client/electron/db.js';
+
+it('closes the temporary hash-store connection if skill sync aborts client startup', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'client-db-init-'));
+  const connection = new Database(':memory:');
+  try {
+    fs.mkdirSync(path.join(root, 'graph'));
+    fs.writeFileSync(path.join(root, 'graph', 'brain.sqlite'), '');
+    vi.mocked(openCompatibleDatabase).mockReturnValueOnce(connection);
+    vi.mocked(syncSkillFiles).mockImplementationOnce(() => { throw new Error('disk full'); });
+    expect(() => getClientDb(root)).toThrow('disk full');
+    expect(openCompatibleDatabase).toHaveBeenCalledOnce();
+    expect(connection.open).toBe(false);
+  } finally {
+    if (connection.open) connection.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 describe('safeAlterAddColumn — 区分"列已存在"和真错', () => {
   let db: Database.Database;
@@ -46,6 +70,7 @@ describe('safeAlterAddColumn — 区分"列已存在"和真错', () => {
     db = new Database(':memory:');
     db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)');
   });
+  afterEach(() => { db.close(); });
 
   it('列不存在 → 正常 ALTER 加列', () => {
     expect(() => safeAlterAddColumn(db, 'ALTER TABLE t ADD COLUMN b TEXT')).not.toThrow();
@@ -74,7 +99,7 @@ describe('safeAlterAddColumn — 区分"列已存在"和真错', () => {
     // 用 spy 模拟磁盘满。better-sqlite3 抛的 message 通常是
     // "database or disk is full"(SQLITE_FULL)。
     const fakeDb = {
-      exec: (_sql: string) => {
+      exec: () => {
         throw new Error('database or disk is full');
       },
     } as unknown as Database.Database;
@@ -83,7 +108,7 @@ describe('safeAlterAddColumn — 区分"列已存在"和真错', () => {
 
   it('模拟 SQLITE_BUSY → 抛出,不吞', () => {
     const fakeDb = {
-      exec: (_sql: string) => {
+      exec: () => {
         throw new Error('database is locked');
       },
     } as unknown as Database.Database;
@@ -92,14 +117,14 @@ describe('safeAlterAddColumn — 区分"列已存在"和真错', () => {
 
   it('大小写无关匹配 "Duplicate column" / "ALREADY EXISTS"', () => {
     const fakeDb = {
-      exec: (_sql: string) => {
+      exec: () => {
         throw new Error('Duplicate column name: foo');
       },
     } as unknown as Database.Database;
     expect(() => safeAlterAddColumn(fakeDb, 'ALTER TABLE t ADD COLUMN foo TEXT')).not.toThrow();
 
     const fakeDb2 = {
-      exec: (_sql: string) => {
+      exec: () => {
         throw new Error('column foo ALREADY EXISTS');
       },
     } as unknown as Database.Database;

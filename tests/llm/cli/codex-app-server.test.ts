@@ -446,6 +446,18 @@ describe('readCodexMetadata against a fake app-server', () => {
       .rejects.toMatchObject({ kind: 'protocol', message: expect.stringContaining('malformed') });
   }, 30_000);
 
+  it('checks the byte limit of a complete UTF-8 JSON line in a single chunk', async () => {
+    const fake = await fakeCodex({
+      account: CHATGPT_ACCOUNT,
+      pages: [{ data: [rawModel('m1', { description: '示'.repeat(300) })] }],
+    });
+    await expect(readCodexMetadata({
+      ...isolatedCodexOptions(fake),
+      includeModels: true,
+      limits: limits({ maxLineBytes: 768 }),
+    })).rejects.toMatchObject({ kind: 'output_limit' });
+  }, 30_000);
+
   it('enforces the total output byte limit', async () => {
     const fake = await fakeCodex({
       account: CHATGPT_ACCOUNT,

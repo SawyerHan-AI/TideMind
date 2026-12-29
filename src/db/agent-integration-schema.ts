@@ -313,6 +313,9 @@ CREATE INDEX IF NOT EXISTS idx_agent_installations_family
   ON agent_installations(family, host_variant);
 CREATE INDEX IF NOT EXISTS idx_agent_installations_state
   ON agent_installations(desired_state, reconcile_state);
+CREATE INDEX IF NOT EXISTS idx_agent_installations_config_owner
+  ON agent_installations(family, config_root, runtime_realm, os_user_identity)
+  WHERE desired_state IN ('managed','disabled') AND tombstoned_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_agent_installations_detected
   ON agent_installations(last_detected_at);
 
@@ -637,6 +640,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_integration_events_missing_episode
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_integration_events_dedupe
   ON agent_integration_events(kind, dedupe_key)
   WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_integration_events_unread_member
+  ON agent_integration_events(installation_id)
+  WHERE state='unread' AND kind!='connection_issue';
 CREATE INDEX IF NOT EXISTS idx_agent_integration_events_inbox
   ON agent_integration_events(state, created_at);
 CREATE INDEX IF NOT EXISTS idx_agent_integration_events_installation

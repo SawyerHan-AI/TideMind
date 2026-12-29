@@ -5,8 +5,11 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
+import { parse as parseToml } from 'smol-toml';
 import { ensureSchema, CURRENT_SCHEMA_VERSION } from '../../src/db/schema.js';
 import { migrateExistingDatabaseIfNeeded } from '../../src/db/pre-migration.js';
+import { migrateConfigIfNeeded } from '../../src/utils/config-migrate.js';
+import { createLogger } from '../../src/utils/logger.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { backupDbIfNeeded, getDb, closeDb } from '../../src/db/connection.js';
 
@@ -117,6 +120,67 @@ describe('pre-migration backup (formal rollback point)', () => {
     backupDbIfNeeded(dbPath);
     expect(fs.readdirSync(graphDir).filter(name => name.startsWith('brain.backup-'))).toHaveLength(2);
     expect(fs.readdirSync(graphDir).filter(name => name.startsWith('config.backup-'))).toHaveLength(2);
+  });
+
+  it('keeps the current recovery point paired even if previous timestamps are ahead of the clock', () => {
+    const db = new Database(dbPath);
+    db.exec('CREATE TABLE t (v TEXT)');
+    db.close();
+    for (const stamp of ['2999-01-01', '2999-01-02', '2999-01-03']) {
+      fs.writeFileSync(path.join(graphDir, `brain.backup-${stamp}.sqlite`), '');
+      fs.writeFileSync(path.join(graphDir, `config.backup-${stamp}.toml`), '');
+    }
+    fs.writeFileSync(path.join(root, 'config.toml'), 'version = "current"');
+    backupDbIfNeeded(dbPath);
+    const files = fs.readdirSync(graphDir);
+    const backups = files.filter(name => name.startsWith('brain.backup-'));
+    expect(backups).toHaveLength(3);
+    const current = backups.find(name => !name.startsWith('brain.backup-2999'));
+    expect(current).toBeDefined();
+    const config = current!.replace('brain.', 'config.').replace('.sqlite', '.toml');
+    expect(fs.readFileSync(path.join(graphDir, config), 'utf8')).toBe('version = "current"');
+  });
+
+  it('keeps v8/v9 source and model migration on the backed-up route, including a subsequent model rename', () => {
+    const db = new Database(dbPath);
+    ensureSchema(db);
+    db.exec("UPDATE metadata SET value='7' WHERE key='schema_version'");
+    db.close();
+    const alternate = path.join(root, 'alternate.toml');
+    const entry = path.join(root, 'config.toml');
+    const homeConfig = path.join(root, '.tidemind', 'config.toml');
+    const initial = `[general]
+data_dir = ${JSON.stringify(root)}
+[sources.logseq]
+path = "synthetic-custom"
+[ollama]
+url = "http://127.0.0.1:11435"
+[llm]
+provider = "ollama"
+standard_model = "claude-sonnet-4-0"
+`;
+    const unrelated = initial.replace('synthetic-custom', 'synthetic-other').replace(':11435', ':11436');
+    fs.mkdirSync(path.dirname(homeConfig));
+    fs.writeFileSync(homeConfig, unrelated);
+    fs.writeFileSync(alternate, initial);
+    fs.symlinkSync(alternate, entry);
+    const home = vi.spyOn(os, 'homedir').mockReturnValue(root);
+    try {
+      expect(migrateConfigIfNeeded(createLogger('fixture'), entry)).toBe(true);
+      expect(fs.readFileSync(homeConfig, 'utf8')).toBe(unrelated);
+      expect(fs.lstatSync(entry).isSymbolicLink()).toBe(true);
+      const backup = fs.readdirSync(graphDir).find(name => name.startsWith('config.backup-'))!;
+      expect(fs.readFileSync(path.join(graphDir, backup), 'utf8')).toBe(initial);
+      const after = parseToml(fs.readFileSync(alternate, 'utf8'));
+      const upgraded = new Database(dbPath, { readonly: true });
+      try {
+        expect(upgraded.prepare('SELECT path FROM note_sources').pluck().all()).toEqual(['synthetic-custom']);
+        const route = upgraded.prepare('SELECT id, credentials FROM model_connections').get() as { id: string; credentials: string };
+        expect(JSON.parse(route.credentials).url).toBe('http://127.0.0.1:11435');
+        expect(after.llm).toMatchObject({ standard_model: 'claude-sonnet-4-6', standard_connection: route.id });
+      } finally { upgraded.close(); }
+      expect(migrateConfigIfNeeded(createLogger('fixture'), entry)).toBe(false);
+    } finally { home.mockRestore(); }
   });
 
   it('migrates v34 with a pre-repair recovery point while excluding concurrent writers', () => {

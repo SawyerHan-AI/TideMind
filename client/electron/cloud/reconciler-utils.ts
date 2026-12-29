@@ -34,12 +34,12 @@ export interface ReconcileActionPlan {
  *  - SQLite `datetime('now')`: '2026-04-20 10:30:00'(无 T、无时区,UTC)
  *  - PG JSONB ISO:            '2026-04-20T10:30:00.123+00:00' 或 '...Z'
  *  - JS Date.toISOString():   '2026-04-20T10:30:00.123Z'
- * 无效输入返回 0。
+ * 无效输入返回调用方指定的回退值，默认 0。
  */
-export function normalizeTs(ts: string | null | undefined): number {
-  if (!ts) return 0;
+export function normalizeTs(ts: string | null | undefined, fallback = 0): number {
+  if (!ts) return fallback;
   let s = String(ts).trim();
-  if (!s) return 0;
+  if (!s) return fallback;
   // SQLite 'YYYY-MM-DD HH:MM:SS[.fff]' → ISO 'YYYY-MM-DDTHH:MM:SS[.fff]'
   if (!s.includes('T') && s.length >= 10 && s[10] === ' ') {
     s = s.slice(0, 10) + 'T' + s.slice(11);
@@ -50,15 +50,17 @@ export function normalizeTs(ts: string | null | undefined): number {
     s += 'Z';
   }
   const ms = new Date(s).getTime();
-  return Number.isFinite(ms) ? ms : 0;
+  return Number.isFinite(ms) ? ms : fallback;
+}
+
+// 已同步的记录大多时间戳完全相同；其余记录两端各解析一次即可完成容差和方向判断。
+function timestampDelta(a: string | null | undefined, b: string | null | undefined): number {
+  return a === b ? 0 : normalizeTs(a) - normalizeTs(b)
 }
 
 /** 两个时间戳是否"实质相等"(容忍 1s 抖动)。 */
 export function timestampsEqual(a: string | null | undefined, b: string | null | undefined): boolean {
-  const da = normalizeTs(a);
-  const db = normalizeTs(b);
-  if (da === 0 && db === 0) return true;
-  return Math.abs(da - db) < TS_EQUAL_TOLERANCE_MS;
+  return Math.abs(timestampDelta(a, b)) < TS_EQUAL_TOLERANCE_MS
 }
 
 /** 因果序:edit_seq 优先(>0),缺失回退 version,再回退 0。与服务端 reconcile-policy.causalSeq 对齐。 */
@@ -93,16 +95,19 @@ export function chooseManifestWinner(
   const le = manifestCausalSeq(local)
   const se = manifestCausalSeq(server)
   if (le !== se) return le > se ? 'local' : 'server'
-  if (timestampsEqual(local.updated, server.updated)) return 'same'
-  return normalizeTs(local.updated) > normalizeTs(server.updated) ? 'local' : 'server'
+  const delta = timestampDelta(local.updated, server.updated)
+  if (Math.abs(delta) < TS_EQUAL_TOLERANCE_MS) return 'same'
+  return delta > 0 ? 'local' : 'server'
 }
 
 export function planReconcileActions(
   localManifest: ReconcileManifestEntry[],
   serverManifest: ReconcileManifestEntry[],
 ): ReconcileActionPlan {
-  const serverMap = new Map(serverManifest.map(entry => [entry.id, entry]))
-  const localMap = new Map(localManifest.map(entry => [entry.id, entry]))
+  const serverMap = new Map<string, ReconcileManifestEntry>()
+  const localMap = new Map<string, ReconcileManifestEntry>()
+  for (const entry of serverManifest) serverMap.set(entry.id, entry)
+  for (const entry of localManifest) localMap.set(entry.id, entry)
   const onlyLocal: string[] = []
   const onlyServer: string[] = []
   const conflicts: Array<{ id: string; winner: 'local' | 'server' }> = []
@@ -129,4 +134,44 @@ export function planReconcileActions(
     toDownload: [...onlyServer, ...conflicts.filter(item => item.winner === 'server').map(item => item.id)],
     conflicts,
   }
+}
+
+// Both reconciliation and recovery request an explicit set of IDs. Validate
+// the entire page before writing even its first 25-row chunk.
+export function parseFetchedRows(items: unknown, ids: readonly string[]): Array<Record<string, unknown>> {
+  const pending = new Set(ids)
+  if (!Array.isArray(items) || items.some(row => !row || typeof row.id !== 'string' || !pending.delete(row.id))
+    || pending.size !== 0) throw new Error('Incomplete or unexpected bulk-fetch response')
+  return items
+}
+
+/** 规范化本地行给 bulk-upsert:tags JSON 字符串→array、INTEGER bool→boolean(server 期望)。 */
+export function normalizeUploadRow(r: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...r }
+  if (typeof out.tags === 'string') {
+    try { out.tags = JSON.parse(out.tags as string) } catch { /* 保留字符串,server 兼容 */ }
+  }
+  for (const k of ['archived', 'is_crystal', 'is_tag', 'is_meta', 'is_keystone', 'is_superseded', 'auto']) {
+    if (typeof out[k] === 'number') out[k] = Boolean(out[k])
+  }
+  return out
+}
+
+/** Validate the complete acknowledgement before removing work or applying any rejection. */
+export function parseBulkAcknowledgement(
+  value: unknown,
+  items: ReadonlyArray<Record<string, unknown>>,
+): { processed: number; skipped: Array<{ id: string; reason: string }> } {
+  const invalid = () => new Error('Invalid bulk-upsert acknowledgement')
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid()
+  const { processed, skipped = [] } = value as Record<string, unknown>
+  if (typeof processed !== 'number' || !Number.isSafeInteger(processed) || processed < 0
+    || !Array.isArray(skipped) || processed + skipped.length !== items.length) throw invalid()
+  const ids = new Set(items.map(item => item.id))
+  if (ids.size !== items.length) throw invalid()
+  for (const row of skipped) {
+    if (!row || typeof row.id !== 'string' || !ids.delete(row.id)
+      || typeof row.reason !== 'string' || !row.reason.trim()) throw invalid()
+  }
+  return { processed, skipped }
 }

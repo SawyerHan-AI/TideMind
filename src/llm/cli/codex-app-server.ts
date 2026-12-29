@@ -224,7 +224,13 @@ export async function readCodexMetadata(options: CodexMetadataOptions): Promise<
     pending.clear();
   };
 
+  const onPipeError = (cause: Error) =>
+    fail(new CliLLMError('process_crash', 'Codex metadata pipe failed', { cause }));
+  child.stdin.on('error', onPipeError);
+  child.stdout.on('error', onPipeError);
+  child.stderr.on('error', onPipeError);
   child.stdout.on('data', (chunk: Buffer) => {
+    if (fatal) return;
     totalBytes += chunk.length;
     if (totalBytes > limits.maxTotalBytes) {
       fail(new CliLLMError('output_limit', 'Codex metadata output exceeded its limit'));
@@ -235,6 +241,10 @@ export async function readCodexMetadata(options: CodexMetadataOptions): Promise<
     while ((index = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, index);
       buffer = buffer.slice(index + 1);
+      if (Buffer.byteLength(line) > limits.maxLineBytes) {
+        fail(new CliLLMError('output_limit', 'Codex metadata line exceeded its limit'));
+        return;
+      }
       if (!line.trim()) continue;
       let message: Record<string, unknown> | null;
       try {
@@ -270,7 +280,7 @@ export async function readCodexMetadata(options: CodexMetadataOptions): Promise<
       }
       // Notifications are ignored.
     }
-    if (buffer.length > limits.maxLineBytes) {
+    if (Buffer.byteLength(buffer) > limits.maxLineBytes) {
       fail(new CliLLMError('output_limit', 'Codex metadata line exceeded its limit'));
     }
   });

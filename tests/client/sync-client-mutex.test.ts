@@ -13,10 +13,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { setupTestDb } from '../helpers/test-db.js';
 
-vi.mock('electron', () => ({
+const electronMock = vi.hoisted(() => ({
   BrowserWindow: { getAllWindows: () => [] },
   Notification: { isSupported: () => false },
 }));
+vi.mock('electron', () => electronMock);
+vi.mock('../../client/node_modules/electron/index.js', () => electronMock);
 
 vi.mock('../../client/electron/cloud/auth-client.js', () => ({
   initAuth: vi.fn(),

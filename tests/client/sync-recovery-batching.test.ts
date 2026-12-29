@@ -182,3 +182,16 @@ it.each([null, false, '', 1.5])('rejects recovery version %s before writing any 
   expect(cursor(db)).toBeUndefined()
   client.stop(); db.close()
 })
+
+it('never applies unrelated rows from a failed batch recovery', async () => {
+  const db = setupTestDb()
+  const client = new CloudSyncClient(db)
+  addPending(db, 'nodes', 'expected', 1)
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ items: [nodeRow('unexpected')] })))
+  try {
+    await expect((client as unknown as { retryDeadLetters(token: string): Promise<void> })
+      .retryDeadLetters('fixture-token')).rejects.toThrow('unexpected bulk-fetch')
+    expect(db.prepare('SELECT id FROM nodes').all()).toEqual([])
+    expect(db.prepare('SELECT resource_id FROM cloud_sync_dead_letters').pluck().get()).toBe('expected')
+  } finally { client.stop(); db.close() }
+})

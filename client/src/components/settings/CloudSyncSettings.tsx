@@ -39,7 +39,7 @@ export function CloudSyncSettings() {
 
         {/* Greyed-out sections */}
         <div className="opacity-40 pointer-events-none space-y-6">
-          <DataSyncSection cloud={cloud} />
+          <DataSyncSection key={cloud.email} cloud={cloud} />
         </div>
       </div>
     )
@@ -63,7 +63,7 @@ export function CloudSyncSettings() {
         </div>
 
         {/* DataSyncSection 不置灰：用户需要能关闭 toggle 以停止重试 */}
-        <DataSyncSection cloud={cloud} />
+        <DataSyncSection key={cloud.email} cloud={cloud} />
 
         <div className="opacity-40 pointer-events-none space-y-6">
         </div>
@@ -83,7 +83,7 @@ export function CloudSyncSettings() {
         </div>
 
         {/* DataSyncSection 不置灰：用户需要能开启 toggle 以启动同步 */}
-        <DataSyncSection cloud={cloud} />
+        <DataSyncSection key={cloud.email} cloud={cloud} />
 
         <div className="opacity-60 pointer-events-none space-y-6">
         </div>
@@ -93,7 +93,7 @@ export function CloudSyncSettings() {
 
   return (
     <div className="space-y-6 max-w-xl">
-      <DataSyncSection cloud={cloud} />
+      <DataSyncSection key={cloud.email} cloud={cloud} />
     </div>
   )
 }
@@ -190,27 +190,16 @@ function DataSyncSection({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }
     else setShowDisableConfirm(true)
   }, [])
 
-  const confirmEnable = async () => {
+  const confirmSyncChange = async (enabled: boolean) => {
     setShowEnableConfirm(false)
-    setDismissed(false)
-    try {
-      const result = await window.api.cloud.setSyncEnabled(true)
-      if (result && result.success === false && result.error) {
-        setLocalError({ code: result.error, detail: result.errorDetail })
-      } else {
-        setLocalError(null)
-      }
-    } catch (e) {
-      setLocalError({ code: (e as Error).message })
-    }
-  }
-
-  const confirmDisable = async () => {
     setShowDisableConfirm(false)
     setLocalError(null)
     setDismissed(false)
     try {
-      await window.api.cloud.setSyncEnabled(false)
+      const result = await window.api.cloud.setSyncEnabled(enabled)
+      if (!result.success) {
+        setLocalError({ code: result.error ?? 'sync_error', detail: result.errorDetail })
+      }
     } catch (e) {
       setLocalError({ code: (e as Error).message })
     }
@@ -519,7 +508,7 @@ function DataSyncSection({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }
       <ConfirmDialog
         open={showEnableConfirm}
         onCancel={() => setShowEnableConfirm(false)}
-        onConfirm={confirmEnable}
+        onConfirm={() => confirmSyncChange(true)}
         title={t('settings:cloud.dataSync.enableTitle', 'Enable Data Cloud Sync?')}
         description={t('settings:cloud.dataSync.enableDesc', 'Your memories will be uploaded to TideMind Cloud. The cloud becomes the primary copy, and local data becomes a read-only cache. All logged-in devices will sync.')}
         confirmText={t('settings:cloud.dataSync.enableConfirm', 'Enable')}
@@ -529,7 +518,7 @@ function DataSyncSection({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }
       <ConfirmDialog
         open={showDisableConfirm}
         onCancel={() => setShowDisableConfirm(false)}
-        onConfirm={confirmDisable}
+        onConfirm={() => confirmSyncChange(false)}
         title={t('settings:cloud.dataSync.disableTitle', 'Disable Data Cloud Sync?')}
         description={t('settings:cloud.dataSync.disableDesc', 'Stop syncing this device. Local and cloud memories are kept.')}
         confirmText={t('settings:cloud.dataSync.disableConfirm', 'Disable')}

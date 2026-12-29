@@ -1,150 +1,111 @@
 // ============================================================
 // Notion 集成 — 生命周期管理
-//
-// 与 Obsidian/Logseq 不同，Notion 是云端 API 驱动的轮询模式，
-// 不使用 fs.watch。
 // ============================================================
 
 import type Database from 'better-sqlite3';
+import { isDeepStrictEqual } from 'node:util';
 import { createLogger } from '../../utils/logger.js';
 import { clearTagNodeCache } from '../shared/property-promote.js';
 import { isConfirmedNotionPageGoneError, listAllPages, getPageProperties, validateToken } from './api-client.js';
-import { getAllPageStates, removePageState, hasCompletedFullScan, markFullScanCompleted, getPagesPendingRetry } from './sync-state.js';
+import {
+  clearPageFailure, getPageState, getPageEdits, hasCompletedFullScan, listAllPendingRetry,
+  recordScanCompleted, removePageState, removePendingRelationsForSource, CLOCK_SKEW_SAFETY_MS,
+} from './sync-state.js';
 import { processNotionPages, resetProgress } from './queue.js';
 import { isNotionInitializing } from './initialization.js';
+import { activeNotionSources, cancelNotionWork, currentNotionWork, runNotionWork } from './source-work.js';
 import { archiveNodeWithVectors } from '../../db/node-lifecycle.js';
-import { SourceSyncLock } from '../shared/source-sync-lock.js';
 import type { NotionPageSummary } from './types.js';
 import { trackBackgroundWork } from '../../utils/background-work.js';
 
 const log = createLogger('notion');
 
-// ── 轮询管理 ──────────────────────────────────────────────────
-
-const pollingTimers = new Map<string, ReturnType<typeof setInterval>>();
-const syncCounters = new Map<string, number>(); // 用于周期性删除检测
-const syncLock = new SourceSyncLock(); // 并发防护
-
-// F11 (audit-7): 每个 sourceId 一份 AbortController,stopNotionSource 时 abort,
-// 让正在跑的全量 / 增量同步在 listAllPages / getPageProperties 进 throw,
-// 不阻塞用户的 stop / 切换工作流。
-const syncControllers = new Map<string, AbortController>();
-function getOrCreateController(sourceId: string): AbortController {
-  let ctrl = syncControllers.get(sourceId);
-  if (!ctrl || ctrl.signal.aborted) {
-    ctrl = new AbortController();
-    syncControllers.set(sourceId, ctrl);
-  }
-  return ctrl;
+interface Poller {
+  db: Database.Database;
+  path: string;
+  interval: number;
+  controller: AbortController;
+  ready: Promise<void>;
+  timer?: ReturnType<typeof setInterval>;
+  polls: number;
+  edits?: Map<string, string>;
 }
+const pollers = new Map<string, Poller>();
 
-/** 供 initialization.ts 通过动态 import 做互斥检查(避免循环静态依赖)。 */
 export function isNotionSyncing(sourceId: string): boolean {
-  return syncLock.isActive(sourceId);
+  return !!currentNotionWork(sourceId);
 }
 
-// ── 公开 API ──────────────────────────────────────────────────
-
-/**
- * 启动 Notion 笔记源
- */
-export async function startNotionSource(
+/** 相同配置复用同一次启动。替换配置先同步失活旧实例，再等旧任务排空。 */
+export function startNotionSource(
   db: Database.Database,
   sourceId: string,
   path: string,
-  pollInterval?: number,
+  pollInterval = 300,
 ): Promise<void> {
+  const existing = pollers.get(sourceId);
+  if (existing && !existing.controller.signal.aborted && existing.db === db &&
+      existing.path === path && existing.interval === pollInterval) return existing.ready;
+
+  const previous = existing ? stopNotionSource(sourceId) : currentNotionWork(sourceId);
+  const poller: Poller = {
+    db, path, interval: pollInterval, controller: new AbortController(), ready: Promise.resolve(), polls: 0,
+  };
+  pollers.set(sourceId, poller);
+  poller.ready = startPolling(sourceId, poller, previous).finally(() => {
+    if (!poller.timer && pollers.get(sourceId) === poller) pollers.delete(sourceId);
+  });
+  return poller.ready;
+}
+
+async function startPolling(sourceId: string, poller: Poller, previous?: Promise<unknown>): Promise<void> {
+  const { db, path, interval, controller: { signal } } = poller;
+  // 独立的手动重扫或初始化由其调用者接收结果；这里只等它退出。
+  if (previous) await Promise.allSettled([previous]);
+  if (signal.aborted) return;
   const token = extractToken(path);
-  if (!token) {
-    log.error(`无效的 Notion 配置: path 不包含 token`);
-    return;
-  }
+  if (!token) throw new Error('无效的 Notion 配置: path 不包含 token');
 
-  // 验证 token。validateToken 在网络错误时会 throw,不代表 token 无效 —
-  // 启动路径不阻塞:先启动轮询,首次同步自己会再试。只有明确 401 才终止。
-  try {
-    const validation = await validateToken(token);
-    if (!validation.valid) {
-      log.error(`Notion token 验证失败(401),sourceId: ${sourceId}`);
-      return;
-    }
-  } catch (err) {
-    log.warn(`Notion token 瞬时验证失败,稍后首轮扫描会再试: ${(err as Error).message}`);
-    // 继续启动 — 不能因网络抖动阻塞用户集成
-  }
+  const validation = await validateToken(token, { signal }).catch(err => {
+    // 网络抖动不代表 token 无效，先启动轮询，下一轮再试。
+    if (!signal.aborted) log.warn(`Notion token 瞬时验证失败: ${(err as Error).message}`);
+  });
+  if (signal.aborted) return;
+  if (validation && !validation.valid) throw new Error(`Notion token 验证失败(401),sourceId: ${sourceId}`);
 
-  log.info(`启动 Notion 笔记源: ${sourceId}`);
-
-  // 首次全量同步
-  const isFirstRun = !hasCompletedFullScan(db, sourceId);
-  if (isFirstRun) {
-    // 若外部触发的 runInitialization 正在跑(首次引导),不要叠加 runSync:
-    // 两者都会对同一 sourceId 写入 nodes,并发会产生重复节点。
-    if (isNotionInitializing(sourceId)) {
-      log.info(`首次运行,但 runInitialization 已在进行,跳过 runSync: ${sourceId}`);
-    } else {
-      log.info('首次运行，执行全量同步...');
-      // 异步执行，不阻塞启动
-      const work = runSync(db, token, sourceId).catch(err =>
-        log.error(`全量同步失败: ${err.message}`),
-      );
-      void trackBackgroundWork(work);
-    }
-  }
-
-  // 启动轮询
-  const intervalMs = ((pollInterval ?? 300) * 1000);
-  const timer = setInterval(() => {
-    const work = runIncrementalSync(db, token, sourceId).catch(err => {
-      log.error(`增量同步失败: ${(err as Error).message}`);
+  if (!hasCompletedFullScan(db, sourceId) && !isNotionInitializing(sourceId) && !isNotionSyncing(sourceId)) {
+    const work = runScan(db, token, sourceId, poller).catch(err => {
+      if (!signal.aborted) log.error(`全量同步失败: ${(err as Error).message}`);
     });
     void trackBackgroundWork(work);
-  }, intervalMs);
-
-  pollingTimers.set(sourceId, timer);
-  syncCounters.set(sourceId, 0);
-  log.info(`轮询已启动，间隔: ${pollInterval ?? 300}s`);
+  }
+  poller.timer = setInterval(() => {
+    if (signal.aborted || isNotionInitializing(sourceId) || isNotionSyncing(sourceId)) return;
+    const work = runScan(db, token, sourceId, poller).catch(err => {
+      if (!signal.aborted) log.error(`周期同步失败: ${(err as Error).message}`);
+    });
+    void trackBackgroundWork(work);
+  }, interval * 1000);
+  log.info(`轮询已启动: ${sourceId}，间隔: ${interval}s`);
 }
 
-/**
- * 停止 Notion 笔记源
- */
-export function stopNotionSource(sourceId: string): void {
-  const timer = pollingTimers.get(sourceId);
-  if (timer) {
-    clearInterval(timer);
-    pollingTimers.delete(sourceId);
-  }
-  syncCounters.delete(sourceId);
-  // F11 (audit-7): 触发正在跑的 listAllPages 抛 InitAbortError,让 runSync 提前结束
-  const ctrl = syncControllers.get(sourceId);
-  if (ctrl && !ctrl.signal.aborted) {
-    ctrl.abort();
-  }
-  syncControllers.delete(sourceId);
-  // 修复 F15(2026-05-21): progressMap 必须显式清理,否则 add → stop → re-add 同
-  // sourceId 时残留旧 progress 会让 UI 看到错误状态(phase=done,旧文件计数)。
+/** 立即停止调度与写入，返回的 promise 等待校验、在途请求和页面补偿全部完成。 */
+export async function stopNotionSource(sourceId: string): Promise<void> {
+  const poller = pollers.get(sourceId);
+  if (poller?.timer) clearInterval(poller.timer);
+  poller?.controller.abort();
+  const work = cancelNotionWork(sourceId);
   resetProgress(sourceId);
-  log.info(`Notion 笔记源已停止: ${sourceId}`);
+  await Promise.allSettled([poller?.ready, work]);
+  if (pollers.get(sourceId) === poller) pollers.delete(sourceId);
 }
 
-/**
- * 停止所有 Notion 集成（进程退出时调用）
- */
-export function stopNotionIntegration(): void {
-  for (const [sourceId] of pollingTimers) {
-    stopNotionSource(sourceId);
-  }
+export async function stopNotionIntegration(): Promise<void> {
+  const ids = new Set([...pollers.keys(), ...activeNotionSources()]);
+  resetProgress(); // 也清除已经完成、不再占用活动任务的手动重扫。
+  await Promise.all([...ids].map(stopNotionSource));
 }
 
-/**
- * 触发全量重扫
- *
- * F14 (audit-7): 跑全量重扫前必须确认没有同 sourceId 的 sync 正在进行,否则
- * resetProgress 会把当前 in-flight 的 sync 进度数清零,UI 看到 phase 跳来跳去,
- * 实际写入也会被两边同时 processNotionPages,出重复节点/重复 link。
- * 上层 IPC 应该把这个错给 UI 弹出来,不要静默掉。
- */
 export async function triggerFullRescan(
   db: Database.Database,
   sourceId: string,
@@ -152,280 +113,125 @@ export async function triggerFullRescan(
 ): Promise<void> {
   const token = extractToken(path);
   if (!token) return;
-
-  if (syncLock.isActive(sourceId)) {
+  const poller = pollers.get(sourceId);
+  if (isNotionSyncing(sourceId) || isNotionInitializing(sourceId) ||
+      (poller && (!poller.timer || poller.controller.signal.aborted))) {
     throw new Error('Sync in progress, cannot trigger full rescan');
   }
-
   resetProgress(sourceId);
-  await runSync(db, token, sourceId);
+  await runScan(db, token, sourceId);
 }
 
-/**
- * 获取导入进度
- */
 export { getImportProgress } from './queue.js';
 
-// ── 全量同步 ──────────────────────────────────────────────────
-
-async function runSync(
-  db: Database.Database,
-  token: string,
-  sourceId: string,
+/**
+ * 手动重扫、首次扫描及其失败后的重试做全量确认。
+ * 增量扫描也遍历整个 Search 列表，复用该列表每十轮确认一次删除。
+ */
+function runScan(
+  db: Database.Database, token: string, sourceId: string, poller?: Poller,
 ): Promise<void> {
-  if (!syncLock.tryAcquire(sourceId)) {
-    log.info(`全量同步已在进行中，跳过: ${sourceId}`);
-    return;
-  }
-  if (isNotionInitializing(sourceId)) {
-    syncLock.release(sourceId);
-    log.info(`runInitialization 正在进行,跳过 runSync: ${sourceId}`);
-    return;
-  }
-  try {
-    await runSyncInner(db, token, sourceId);
-  } finally {
-    syncLock.release(sourceId);
-  }
-}
+  return runNotionWork(sourceId, async signal => {
+    const full = !poller || !hasCompletedFullScan(db, sourceId);
+    if (full) clearTagNodeCache();
 
-async function runSyncInner(
-  db: Database.Database,
-  token: string,
-  sourceId: string,
-): Promise<void> {
-  clearTagNodeCache();
+    // 在扫描起点记录水位，预留与下轮的重叠窗口以容忍时钟漂移和分钟级编辑时间。
+    const scanStartedAt = new Date(Date.now() - CLOCK_SKEW_SAFETY_MS).toISOString();
+    const lastSynced = db.prepare('SELECT last_synced FROM note_sources WHERE id = ?').pluck().get(sourceId);
+    const threshold = typeof lastSynced === 'string' ? Date.parse(lastSynced) - CLOCK_SKEW_SAFETY_MS : 0;
+    const previous = (!full ? poller.edits : undefined) ?? getPageEdits(db, sourceId);
+    const retries = new Map(listAllPendingRetry(db, sourceId).map(row => [row.page_id, row]));
 
-  log.info('开始全量同步...');
-
-  // **在开始扫描前**记录 scanStartedAt,用作完成后写入的 last_synced。
-  // 与增量同步同义:减 60s 留出与下次窗口的重叠,并保证扫描期间被编辑的页面
-  // 不会因 last_synced 推到扫描终点而漏掉。否则首次全量同步只 markFullScanCompleted、
-  // 从不写 last_synced,首轮增量轮询读到 null → 回退 1970 → 全量重拉每页 block/property。
-  const scanStartedAt = new Date(
-    Date.now() - CLOCK_SKEW_SAFETY_MS,
-  ).toISOString();
-
-  const ctrl = getOrCreateController(sourceId);
-
-  // 1. 扫描所有页面
-  const allPages: NotionPageSummary[] = [];
-  for await (const page of listAllPages(token, { signal: ctrl.signal })) {
-    if (page.inTrash) continue;
-    allPages.push(page);
-  }
-
-  log.info(`发现 ${allPages.length} 个页面`);
-
-  // 2. 过滤已同步且未变更的页面
-  const syncStates = getAllPageStates(db, sourceId);
-  const pagesToProcess: NotionPageSummary[] = [];
-
-  for (const page of allPages) {
-    const prevState = syncStates.get(page.id);
-    if (prevState && prevState.last_edited_time === page.lastEditedTime) {
-      continue; // 快速路径：last_edited_time 未变
-    }
-    pagesToProcess.push(page);
-  }
-
-  log.info(`${pagesToProcess.length} 个页面需要处理（${allPages.length - pagesToProcess.length} 个跳过）`);
-
-  // 3. 处理变更页面
-  if (pagesToProcess.length > 0) {
-    await processNotionPages(db, token, pagesToProcess, sourceId);
-  }
-
-  // 4. 清理已删除/取消共享的页面
-  const currentPageIds = new Set(allPages.map(p => p.id));
-  const stalePageIds: string[] = [];
-  for (const [pageId] of syncStates) {
-    if (!currentPageIds.has(pageId)) {
-      stalePageIds.push(pageId);
-    }
-  }
-
-  if (stalePageIds.length > 0) {
-    log.info(`清理 ${stalePageIds.length} 个已删除/取消共享的页面`);
-    for (const pageId of stalePageIds) {
-      const state = syncStates.get(pageId)!;
-      // Archive 关联节点——走 archiveNode() 统一清理向量，防止已删除页面残留在召回里
-      for (const nodeId of state.node_ids) {
-        archiveNodeWithVectors(db, nodeId);
+    // Search 不严格有序，迟到的共享页面和漏过的修改可能比水位更旧。
+    // 每页只处理一次，只有整轮成功才记住所见版本，包括无需入图的空页面。
+    const edits = new Map<string, string>();
+    const changed = new Map<string, NotionPageSummary>();
+    for await (const page of listAllPages(token, { signal })) {
+      if (signal.aborted) return;
+      if (page.inTrash) continue;
+      const { id, lastEditedTime } = page;
+      const seen = edits.get(id);
+      if (seen && seen >= lastEditedTime) continue;
+      edits.set(id, lastEditedTime);
+      const retry = retries.get(id);
+      if (!full && retry?.status === 'dead_letter' && Date.parse(lastEditedTime) <= Date.parse(retry.last_attempt)) continue;
+      if (retry || previous.get(id) !== lastEditedTime || (!full && Date.parse(lastEditedTime) > threshold)) {
+        changed.set(id, page);
+      } else if (seen) {
+        changed.delete(id);
       }
-      removePageState(db, pageId, sourceId);
     }
-  }
 
-  // 5. 标记全量同步完成,并写入 last_synced(用扫描起点),否则首轮增量轮询
-  // 读到 null 会回退到 1970 → 全量重拉每页 block/property,浪费 Notion API 配额。
-  markFullScanCompleted(db, sourceId);
-  db.prepare('UPDATE note_sources SET last_synced = ? WHERE id = ?')
-    .run(scanStartedAt, sourceId);
-  log.info('全量同步完成');
-}
-
-// ── 增量同步 ──────────────────────────────────────────────────
-
-async function runIncrementalSync(
-  db: Database.Database,
-  token: string,
-  sourceId: string,
-): Promise<void> {
-  if (!syncLock.tryAcquire(sourceId)) {
-    log.debug(`增量同步已在进行中，跳过: ${sourceId}`);
-    return;
-  }
-  if (isNotionInitializing(sourceId)) {
-    syncLock.release(sourceId);
-    log.debug(`runInitialization 正在进行,跳过增量同步: ${sourceId}`);
-    return;
-  }
-  try {
-    await runIncrementalSyncInner(db, token, sourceId);
-  } finally {
-    syncLock.release(sourceId);
-  }
-}
-
-// 时钟偏移安全窗口:比较 lastSynced 和存储 scanStartedAt 时,都向前
-// 回退 60s。
-//   - `lastSynced` 是本地时钟记录的时刻,`page.last_edited_time` 来自 Notion
-//     服务端时钟。若本地时钟因 NTP 漂移 / DST 跳变 / VM 暂停恢复等原因
-//     跑在 Notion 前面,合法的编辑会被判为 `<= lastSynced` 永远跳过。
-//   - 用 60s 窗口足以覆盖常见漂移(NTP 默认容忍 ~128ms 漂移,但真实
-//     环境里几秒~几十秒并不罕见,尤其是 macOS 从睡眠恢复时)。
-//   - 存储时同样减 60s → 下次同步有重叠区,轻微过扫但保证不漏页。
-//     重叠内容会被 sync-state 的 last_edited_time 快速路径去重。
-const CLOCK_SKEW_SAFETY_MS = 60_000;
-
-async function runIncrementalSyncInner(
-  db: Database.Database,
-  token: string,
-  sourceId: string,
-): Promise<void> {
-  // 获取上次同步时间
-  const source = db.prepare('SELECT last_synced FROM note_sources WHERE id = ?').get(sourceId) as { last_synced: string | null } | undefined;
-  const lastSynced = source?.last_synced ?? '1970-01-01T00:00:00.000Z';
-
-  // 比较阈值:lastSynced 回退 60s,抵消本地时钟相对 Notion 服务端的偏移
-  const compareThreshold = new Date(
-    new Date(lastSynced).getTime() - CLOCK_SKEW_SAFETY_MS,
-  ).toISOString();
-
-  // **在开始扫描前**记录 scanStartedAt,用作下次的 last_synced。
-  //
-  // 老代码在 processNotionPages 完成后才 `new Date().toISOString()`,处理
-  // 期间(可能 2 分钟+)被编辑的页面 lastEditedTime < 这个时间 → 下轮
-  // `page.lastEditedTime > lastSynced` 判不中,要等用户再次编辑才会被
-  // 同步。用 scanStartedAt 可保证不漏:所有被跳过的页面都不会晚于扫描起点。
-  //
-  // 存储时同样减 60s,下次同步窗口和本次有 60s 重叠,避免跨轮次漏页。
-  const scanStartedAt = new Date(
-    Date.now() - CLOCK_SKEW_SAFETY_MS,
-  ).toISOString();
-
-  const ctrl = getOrCreateController(sourceId);
-
-  // B-2: 失败页持久化重试 — 取 pending(attempts < MAX) 的 pageId 列表,
-  // 即便 last_edited_time 没变也要被合并进 changedPages。
-  const retryPageIds = new Set(getPagesPendingRetry(db, sourceId));
-  if (retryPageIds.size > 0) {
-    log.info(`增量同步: ${retryPageIds.size} 个失败页待重试`);
-  }
-
-  // 搜索最近变更的页面
-  // 注意：Search API 排序不保证严格有序，不能用 break 提前终止
-  // 遍历所有结果，过滤出 lastEditedTime > compareThreshold 的页面
-  const changedPages: NotionPageSummary[] = [];
-  for await (const page of listAllPages(token, { signal: ctrl.signal })) {
-    if (page.inTrash) continue;
-    // B-2: 时间窗口命中 或 在 pending_retry 表里 → 都要重试
-    if (page.lastEditedTime > compareThreshold || retryPageIds.has(page.id)) {
-      changedPages.push(page);
+    if (signal.aborted) return;
+    if (changed.size) {
+      await processNotionPages(db, token, [...changed.values()], sourceId, undefined, () => signal.aborted, signal);
+      if (signal.aborted) return;
     }
-  }
-
-  if (changedPages.length === 0) {
-    // 即便没有变更,也推进 last_synced 到 scanStartedAt,下次查询范围收窄,
-    // 避免每次都拿历史所有页面做比较
-    db.prepare('UPDATE note_sources SET last_synced = ? WHERE id = ?')
-      .run(scanStartedAt, sourceId);
-
-    // 周期性删除检测
-    const counter = (syncCounters.get(sourceId) ?? 0) + 1;
-    syncCounters.set(sourceId, counter);
-    if (counter % 10 === 0) {
-      await detectDeletedPages(db, token, sourceId);
+    const polls = full ? 0 : poller.polls + 1;
+    if (polls % 10 === 0) {
+      await confirmMissingPages(db, token, sourceId, edits, signal, full ? previous : undefined);
+      if (signal.aborted) return;
     }
-    return;
-  }
-
-  log.info(`增量同步: ${changedPages.length} 个页面变更`);
-  await processNotionPages(db, token, changedPages, sourceId);
-
-  // 用扫描开始时间作为 last_synced,下次不漏处理期间被编辑的页面
-  db.prepare('UPDATE note_sources SET last_synced = ? WHERE id = ?')
-    .run(scanStartedAt, sourceId);
+    recordScanCompleted(db, sourceId, scanStartedAt, full);
+    if (poller) {
+      poller.polls = polls;
+      poller.edits = edits;
+    }
+  });
 }
-
-// ── 删除检测 ──────────────────────────────────────────────────
 
 export async function detectDeletedPages(
   db: Database.Database,
   token: string,
   sourceId: string,
 ): Promise<void> {
-  log.debug('执行周期性删除检测...');
+  await runNotionWork(sourceId, async signal => {
+    const currentIds = new Set<string>();
+    for await (const page of listAllPages(token, { signal })) {
+      if (!page.inTrash) currentIds.add(page.id);
+    }
+    await confirmMissingPages(db, token, sourceId, currentIds, signal);
+  });
+}
 
-  const ctrl = getOrCreateController(sourceId);
-
-  const syncStates = getAllPageStates(db, sourceId);
-  const currentPageIds = new Set<string>();
-
-  for await (const page of listAllPages(token, { signal: ctrl.signal })) {
-    currentPageIds.add(page.id);
-  }
-
-  let deletedCount = 0;
-  for (const [pageId, state] of syncStates) {
-    if (!currentPageIds.has(pageId)) {
-      // 确认：尝试直接获取该页面
-      try {
-        await getPageProperties(token, pageId, { signal: ctrl.signal });
-        // 页面仍然可访问，只是 Search 索引延迟
-      } catch (err) {
-        if (!isConfirmedNotionPageGoneError(err)) {
-          log.warn(
-            `删除检测跳过 ${pageId}: Notion API 临时错误,保留 sync state (${(err as Error).message})`,
-          );
-          continue;
-        }
-        // 404/403 → 确认已删除/取消共享。走 archiveNode() 清理向量。
-        for (const nodeId of state.node_ids) {
-          archiveNodeWithVectors(db, nodeId);
-        }
-        removePageState(db, pageId, sourceId);
-        deletedCount++;
+/** Search 可能漏页。全量扫描和定期扫描都必须拿到单页消失的明确信号。 */
+async function confirmMissingPages(
+  db: Database.Database, token: string, sourceId: string,
+  currentIds: ReadonlySet<string> | ReadonlyMap<string, string>, signal: AbortSignal,
+  storedEdits?: ReadonlyMap<string, string>,
+): Promise<void> {
+  if (signal.aborted) return;
+  // 只有 Search 缺失的页面需要读取和解析节点列表。
+  for (const pageId of (storedEdits ?? getPageEdits(db, sourceId)).keys()) {
+    if (currentIds.has(pageId)) continue;
+    const state = getPageState(db, pageId, sourceId);
+    if (!state) continue;
+    try {
+      const page = await getPageProperties(token, pageId, { signal });
+      if (signal.aborted) return;
+      if (!page?.archived && !page?.in_trash) continue;
+    } catch (err) {
+      if (signal.aborted) return;
+      if (!isConfirmedNotionPageGoneError(err)) {
+        log.warn(`删除确认暂不可用，保留原页: ${pageId}`);
+        continue;
       }
     }
-  }
-
-  if (deletedCount > 0) {
-    log.info(`删除检测: 清理了 ${deletedCount} 个页面`);
+    db.transaction(() => {
+      // 单页确认需要等待网络，期间已被其他连接更新的版本不能据此归档。
+      if (!isDeepStrictEqual(state, getPageState(db, pageId, sourceId))) return;
+      for (const id of state.node_ids) archiveNodeWithVectors(db, id);
+      removePendingRelationsForSource(db, pageId, sourceId);
+      clearPageFailure(db, pageId, sourceId);
+      removePageState(db, pageId, sourceId);
+    }).immediate();
+    // 手动重扫也可能移除或遇到新版页面；下轮需要重新确认，不能沿用旧缓存。
+    pollers.get(sourceId)?.edits?.delete(pageId);
   }
 }
 
-// ── 辅助 ──────────────────────────────────────────────────────
-
 function extractToken(path: string): string | null {
-  // 格式: notion://<token>
-  if (path.startsWith('notion://')) {
-    return path.slice('notion://'.length);
-  }
-  // 直接传 token 的兼容模式
-  if (path.startsWith('ntn_') || path.startsWith('secret_')) {
-    return path;
-  }
+  if (path.startsWith('notion://')) return path.slice('notion://'.length);
+  if (path.startsWith('ntn_') || path.startsWith('secret_')) return path;
   return null;
 }

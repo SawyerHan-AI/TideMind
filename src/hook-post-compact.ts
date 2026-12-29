@@ -19,8 +19,7 @@
  */
 
 import { handleDiagnosticHook, isDiagnosticRequested } from './agent-diagnostic-runtime.js';
-import { loadConfig, ensureDataDirs } from './config.js';
-import { getDb, closeDb } from './db/connection.js';
+import { closeDb } from './db/connection.js';
 import { SqliteRepository } from './db/sqlite-repository.js';
 import { recordHookActivityEvidence } from './db/agent-host-activity.js';
 import { prepare } from './tools/prepare.js';
@@ -29,7 +28,7 @@ export { formatBriefContext } from './hook-brief-context.js';
 import { migrateDataDirIfNeeded } from './utils/migrate-data-dir.js';
 import { createLogger } from './utils/logger.js';
 import { writeHookOutput as outputHook, writeHookOutputBeforeEvidence } from './hook-output.js';
-import { hookBridgeRejection } from './hook-bridge-guard.js';
+import { getHookDb, hookBridgeRejection } from './hook-bridge-guard.js';
 import { getTideMindVersion } from './utils/app-version.js';
 
 import { recordCodexPostCompactCapture } from './hook-codex-restore-capture.js';
@@ -102,7 +101,7 @@ async function main(): Promise<void> {
 
   const { agentId, tool, activityGenerationToken } = parseArgs();
 
-  if (hookBridgeRejection({ scope: 'hook-post-compact', agentId, activityGenerationToken })) {
+  if (hookBridgeRejection({ scope: 'hook-post-compact', agentId, activityGenerationToken, keepDatabaseOpen: true })) {
     await outputHook(tool === 'openclaw'
       ? JSON.stringify({ protocol: 'tidemind-openclaw-context-v1', content: '', evidenceEligible: false })
       : '', tool, 'PostCompact');
@@ -112,16 +111,14 @@ async function main(): Promise<void> {
   let briefText: string;
   let contextPrepared = false;
   try {
-    loadConfig();
-    ensureDataDirs();
-    const db = getDb();
+    const db = getHookDb();
     const repo = new SqliteRepository(db);
 
     const result = await prepare(repo, {
       tool,
       agent_id: agentId,
       detail_level: 'brief',
-    });
+    }, { scheduleMaintenance: false });
 
     briefText = formatBriefContext(result);
     contextPrepared = true;
@@ -134,8 +131,6 @@ async function main(): Promise<void> {
       process.stderr.write(err.stack.split('\n').slice(0, 3).join('\n') + '\n');
     }
     briefText = '（外脑上下文恢复失败，如需参照用户画像请手动调用 brain_prepare 工具）';
-  } finally {
-    try { closeDb(); } catch { /* ignore */ }
   }
 
   const content = `[TIDE MIND — CONTEXT RESTORED]
@@ -151,9 +146,7 @@ ${briefText}
   await writeHookOutputBeforeEvidence(hostOutput, tool, 'PostCompact', () => {
     if (tool === 'openclaw') return;
     try {
-      loadConfig();
-      ensureDataDirs();
-      const activity = recordHookActivityEvidence(getDb(), {
+      const activity = recordHookActivityEvidence(getHookDb(), {
         agentId,
         tool,
         signalName: 'post_compact',
@@ -165,8 +158,6 @@ ${briefText}
       }
     } catch (error) {
       process.stderr.write(`[eb:hook-post-compact] activity evidence unavailable — ${error instanceof Error ? error.message : String(error)}\n`);
-    } finally {
-      try { closeDb(); } catch { /* ignore */ }
     }
   });
 
@@ -196,4 +187,6 @@ main().catch(async (err: unknown) => {
     process.stderr.write(`[eb:hook-post-compact] fallback output failed — ${outputError instanceof Error ? outputError.message : String(outputError)}\n`);
     process.exitCode = 1;
   }
+}).finally(() => {
+  try { closeDb(); } catch { /* best effort */ }
 });

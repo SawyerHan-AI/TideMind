@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // @ts-expect-error local plain-ESM release helper has no declaration file
 import {
@@ -20,6 +21,36 @@ describe('physical Tide Mind candidate identity', () => {
   it('uses the repository-authoritative bundle and Developer ID Team', () => {
     expect(TIDEMIND_RELEASE_BUNDLE_ID).toBe('com.tidemind.app')
     expect(TIDEMIND_RELEASE_TEAM_ID).toBe('Z4U232GXH5')
+  })
+
+  it('preserves the physical digest format without loading entire binaries', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind-candidate-format-'))
+    roots.push(root)
+    const data = Buffer.alloc(2 * 1024 * 1024 + 19, 0x8f)
+    data.write('chunk tail', data.length - 10)
+    const binary = path.join(fs.realpathSync(root), 'Contents/binary')
+    fs.mkdirSync(path.join(root, 'Contents'))
+    fs.writeFileSync(binary, data)
+    fs.writeFileSync(path.join(root, 'Contents/empty'), '')
+    fs.symlinkSync('Contents/binary', path.join(root, 'Current'))
+
+    const expected = createHash('sha256')
+    for (const [relative, type, bytes] of [
+      ['Contents', 'directory', Buffer.alloc(0)],
+      ['Contents/binary', 'file', data],
+      ['Contents/empty', 'file', Buffer.alloc(0)],
+      ['Current', 'symlink', Buffer.from('Contents/binary')],
+    ] as const) {
+      const mode = fs.lstatSync(path.join(root, relative)).mode & 0o777
+      expected.update([relative, type, mode, bytes.length, ''].join('\0')).update(bytes).update('\0')
+    }
+    const read = vi.spyOn(fs, 'readFileSync')
+    try {
+      expect(hashPhysicalAppBundle(root)).toBe(expected.digest('hex'))
+      expect(read.mock.calls.some(([file]) => file === binary)).toBe(false)
+    } finally {
+      read.mockRestore()
+    }
   })
 
   it('hashes physical paths, modes, symlink targets, and file bytes deterministically', () => {

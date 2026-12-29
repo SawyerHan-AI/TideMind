@@ -13,7 +13,7 @@ import { clearClientCache } from '@server/llm/client'
 import { getMetabolismWorkerDegradedReason, restartMetabolismWorkerAndTriggerImmediate } from '../daemon'
 import { createLogger } from '../../../src/utils/logger'
 import { getConfig } from '@server/config.js'
-import { buildConnectionModelsView, routesUsingConnection } from '@server/llm/model-catalog-view'
+import { buildInUseRoutes, routesUsingConnection, type InUseRoute } from '@server/llm/model-catalog-view'
 import { MetabolismWorkerActiveTaskMirror } from '../workers/metabolism-worker-active-task-mirror'
 import type { MetabolismWorkerToMainMessage } from '../workers/metabolism-worker-protocol'
 
@@ -126,6 +126,7 @@ export function readLLMHealthSnapshot(db: Database.Database): LLMHealthSnapshot 
       && (!healthConnections.has(connection.id)
         || (connection.status === 'ambiguous' && !errors.some(error => error.connectionId === connection.id && ['ambiguous', 'ambiguous_outcome'].includes(error.kind))))
     ) {
+      healthConnections.add(connection.id)
       errors.push({
         connectionId: connection.id,
         connectionName: connection.name,
@@ -146,13 +147,15 @@ export function readLLMHealthSnapshot(db: Database.Database): LLMHealthSnapshot 
   const routeFaultReasons = new Set([
     'model_rejected', 'model_mismatch', 'backoff', 'scope_unknown', 'invalid_model_id',
   ])
-  let config: ReturnType<typeof getConfig> | null = null
+  let config: ReturnType<typeof getConfig> | null
   try { config = getConfig() } catch { config = null }
   if (config) {
+    const cliRoutes = new Map<string, InUseRoute[]>()
     for (const connection of connections) {
       if (connection.provider_type !== 'claude-cli' && connection.provider_type !== 'codex-cli') continue
-      const view = buildConnectionModelsView(db, connection, config)
-      for (const route of view.inUse) {
+      const routes = buildInUseRoutes(db, connection, config)
+      cliRoutes.set(connection.id, routes)
+      for (const route of routes) {
         if (route.admission.allowed || !routeFaultReasons.has(route.admission.reason)) continue
         routeFaults.push({
           tier: route.tier,
@@ -166,18 +169,14 @@ export function readLLMHealthSnapshot(db: Database.Database): LLMHealthSnapshot 
         })
       }
     }
-  }
 
-  if (config) {
     for (const error of errors) {
-      const connection = connectionById.get(error.connectionId)
-      if (!connection) continue
+      const routes = cliRoutes.get(error.connectionId)
       // An open connection circuit blocks every route, even if the model itself is admitted.
       if (error.circuitState === 'open') {
-        error.affectedTiers = routesUsingConnection(config, connection.id).map(route => route.tier)
-      } else if (['claude-cli', 'codex-cli'].includes(connection.provider_type)) {
-        const view = buildConnectionModelsView(db, connection, config)
-        error.affectedTiers = view.inUse.filter(route => !route.admission.allowed).map(route => route.tier)
+        error.affectedTiers = (routes ?? routesUsingConnection(config, error.connectionId)).map(route => route.tier)
+      } else if (routes) {
+        error.affectedTiers = routes.filter(route => !route.admission.allowed).map(route => route.tier)
       }
     }
   }
@@ -188,7 +187,7 @@ export function readLLMHealthSnapshot(db: Database.Database): LLMHealthSnapshot 
   })
   // 与统一调用准入同一口径：CLI 连接环境已验证（untested/online）即可承担首次
   // 业务调用；某个模型的故障记在 routeFaults，不把整条连接算作不可用。
-  const availableCount = connections.filter(row => !errors.some(error => error.connectionId === row.id) && (
+  const availableCount = connections.filter(row => !healthConnections.has(row.id) && (
     row.provider_type === 'claude-cli' || row.provider_type === 'codex-cli'
       ? row.status === 'online' || row.status === 'untested'
       : row.status === 'online' || row.status === 'degraded'

@@ -1,10 +1,14 @@
+import { isDeepStrictEqual } from 'node:util'
 import type Database from 'better-sqlite3'
 import { archiveNode } from '@server/db/nodes.js'
 import { deleteLink } from '@server/db/links.js'
 import { excludeFromCloudSync } from '@server/db/cloud-sync-exclusions.js'
 import { isDerivedNode, PROFILE_SOURCE_TOOL } from '@server/metabolism/derived-sources.js'
 import { createLogger } from '@server/utils/logger.js'
+import { readLocalRoleRecord } from '@server/metabolism/local-role.js'
+import { normalizeUploadRow } from './reconciler-utils.js'
 import { withApplyGuard } from './local-apply.js'
+import { shouldSendInitialFlagForUplink } from './initial-sync-state.js'
 import { syncRoleOutcome } from './primary-device.js'
 import { DEVICE_NOT_REGISTERED, deferUpload } from './upload-deferral.js'
 
@@ -21,12 +25,29 @@ export interface RejectionOutcome {
   requeued: string[]
 }
 
-interface NodeRow {
+interface NodeRow extends Record<string, unknown> {
   source_tool: string | null
   is_crystal: number
   is_tag: number
   is_meta: number
   is_superseded: number
+}
+
+interface UploadContext {
+  items: ReadonlyArray<Record<string, unknown>>
+  cancelled: () => boolean
+  isInitial: boolean
+}
+
+/** 必须在归档或暂存的事务里读，旧版拒收不能清除网络等待期间新版本的脏标记。 */
+function rejectedNodeReader(db: Database.Database, context?: UploadContext) {
+  const submitted = context && new Map(context.items.map(item => [item.id, item]))
+  const select = db.prepare('SELECT * FROM nodes WHERE id = ?')
+  return (id: string) => {
+    const row = select.get(id) as NodeRow | undefined
+    if (row && submitted && !isDeepStrictEqual(normalizeUploadRow(row), submitted.get(id))) return false
+    return row
+  }
 }
 
 /**
@@ -41,20 +62,31 @@ export async function handleUploadRejections(
   db: Database.Database,
   table: 'nodes' | 'links',
   skipped: Array<{ id: string; reason: string }>,
+  context?: UploadContext,
 ): Promise<RejectionOutcome> {
   const rejected = skipped.filter(s => s.reason === NOT_PRIMARY_DEVICE).map(s => s.id)
   if (rejected.length === 0) return { handled: [], requeued: [] }
 
-  const outcome = await syncRoleOutcome(db, { force: true })
-  if (!db.open) return { handled: [], requeued: [] }
-  if (outcome.status === 'device_limit') return parkUntilRegistered(db, table, rejected)
+  const outcome = await syncRoleOutcome(db, { force: true, cancelled: context?.cancelled })
+  if (context?.cancelled() || !db.open) return { handled: [], requeued: [] }
+  if (outcome.status === 'device_limit') return parkUntilRegistered(db, table, rejected, context)
   const registration = outcome.status === 'registered' ? outcome.registration : null
-  if (!registration || registration.cloudNotUpgraded || registration.isPrimary) {
+  // 复核在途时可能已收到更新的通道通知。写角色时拒绝了旧 revision，处理拒收也须遵守。
+  const role = readLocalRoleRecord(db)
+  const stale = role?.source === 'server' && (role.revision ?? 0) > (registration?.revision ?? 0)
+  // 设备可能直到这次复核才首次注册成功。旧请求没带首次同步标志时，先让下一轮
+  // 按已有的 24 小时规则重试一次，不能直接归档单机时期的整理结果。
+  const retryInitial = context && !context.isInitial && table === 'nodes'
+    && registration && !registration.cloudNotUpgraded && !registration.isPrimary && !stale
+    && shouldSendInitialFlagForUplink(db)
+    && context.items.some(row => rejected.includes(String(row.id)) && isDerivedNode(row))
+  if (!registration || registration.cloudNotUpgraded || registration.isPrimary || stale || retryInitial) {
     db.transaction(() => {
       const requeue = db.prepare('INSERT OR IGNORE INTO cloud_dirty (tbl, id) VALUES (?, ?)')
       for (const id of rejected) requeue.run(table, id)
     })()
-    // 放回的记录必须推迟:上行循环以“待上传集合为空”为出口,立刻重试会没有尽头。
+    if (retryInitial) return { handled: [], requeued: rejected }
+    // 同一轮不会重复取这些 ID。暂时无法定论的记录还需跨轮次退避。
     const attempts = deferUpload(table, rejected)
     const why = registration?.isPrimary ? '本机是主设备' : '无法复核主设备'
     if (registration?.isPrimary && attempts >= REPEATED_REJECTION_WARN) {
@@ -74,10 +106,10 @@ export async function handleUploadRejections(
   let archived = 0
   withApplyGuard(db, () => db.transaction(() => {
     const forget = db.prepare('DELETE FROM cloud_dirty WHERE tbl = ? AND id = ?')
+    const readNode = rejectedNodeReader(db, context)
     for (const id of rejected) {
-      const row = db.prepare(
-        'SELECT source_tool, is_crystal, is_tag, is_meta, is_superseded FROM nodes WHERE id = ?',
-      ).get(id) as NodeRow | undefined
+      const row = readNode(id)
+      if (row === false) continue
       if (!row) { handled.push(id); continue }
       if (row.source_tool === PROFILE_SOURCE_TOOL && row.is_superseded === 1) {
         // 云端拒绝了“旧画像被取代”：云端的旧画像保持有效。本机数据不动，只是不再上传这一行。
@@ -123,10 +155,12 @@ function parkUntilRegistered(
   db: Database.Database,
   table: 'nodes' | 'links',
   rejected: string[],
+  context?: UploadContext,
 ): RejectionOutcome {
   const handled: string[] = []
   db.transaction(() => {
     const forget = db.prepare('DELETE FROM cloud_dirty WHERE tbl = ? AND id = ?')
+    const readNode = rejectedNodeReader(db, context)
     for (const id of rejected) {
       if (table === 'links') {
         excludeFromCloudSync(db, 'links', id, DEVICE_NOT_REGISTERED)
@@ -134,9 +168,8 @@ function parkUntilRegistered(
         handled.push(id)
         continue
       }
-      const row = db.prepare(
-        'SELECT source_tool, is_crystal, is_tag, is_meta, is_superseded FROM nodes WHERE id = ?',
-      ).get(id) as NodeRow | undefined
+      const row = readNode(id)
+      if (row === false) continue
       if (!row) { handled.push(id); continue }
       if (!isDerivedNode(row) && !(row.source_tool === PROFILE_SOURCE_TOOL && row.is_superseded === 1)) {
         log.warn(`云端以 not_primary_device 拒收了非整理结果节点 ${id}，未做处理`)

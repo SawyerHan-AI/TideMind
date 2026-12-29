@@ -3,6 +3,16 @@ import { parseCodexJsonLines } from '../../../src/llm/cli/parser-codex.js';
 const line = (value: unknown) => JSON.stringify(value);
 
 describe('Codex CLI JSONL parser', () => {
+  it('does not accept a partial second turn as part of an earlier completed result', () => {
+    expect(() => parseCodexJsonLines([
+      line({ type: 'turn.started' }),
+      line({ type: 'item.completed', item: { type: 'agent_message', text: 'complete' } }),
+      line({ type: 'turn.completed' }),
+      line({ type: 'turn.started' }),
+      line({ type: 'item.completed', item: { type: 'agent_message', text: 'unfinished' } }),
+    ].join('\n'), 'default')).toThrowError(expect.objectContaining({ kind: 'protocol' }));
+  });
+
   it('aggregates messages and usage', () => {
     const result = parseCodexJsonLines([
       line({ type: 'thread.started', model: 'gpt-5.6-sol' }),

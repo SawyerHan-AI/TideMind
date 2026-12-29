@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MetabolismWorkerController, type WorkerLike } from '../../client/electron/workers/metabolism-worker-controller.js'
+import { MetabolismWorkerGenerationManager } from '../../client/electron/workers/metabolism-worker-generation-manager.js'
 import type { MetabolismWorkerBootstrapV1 } from '../../client/electron/workers/metabolism-worker-protocol.js'
 
 const hash = (digit: string) => digit.repeat(64)
@@ -35,6 +36,43 @@ class FakeWorker extends EventEmitter implements WorkerLike {
 afterEach(() => vi.useRealTimers())
 
 describe('metabolism Worker controller', () => {
+  it('dispatches the initial tick only to the current snapshot when settings change during boot', async () => {
+    const workers: FakeWorker[] = []
+    const manager = new MetabolismWorkerGenerationManager({
+      buildBootstrap: async generation => bootstrap(generation),
+      createController: () => new MetabolismWorkerController({
+        workerPath: '/worker.cjs',
+        workerFactory: () => {
+          const worker = new FakeWorker()
+          workers.push(worker)
+          return worker
+        },
+      }),
+      initialMode: 'background', initialCadence: 'active',
+    })
+    const starting = manager.start()
+    await vi.waitFor(() => expect(workers).toHaveLength(1))
+    const restarting = manager.requestRestart()
+    manager.setScheduleContext('foreground', 'idle')
+    const ready = { protocolVersion: 1, kind: 'ready', runtimeRevision: 1, databaseIdentityCommitment: hash('b'), vecCapability: 'unavailable' }
+    workers[0].emit('message', { ...ready, lifecycleGeneration: 1 })
+    await starting
+    await vi.waitFor(() => expect(workers[0].sent.at(-1)).toMatchObject({ kind: 'drain_for_restart' }))
+    workers[0].emit('message', { protocolVersion: 1, lifecycleGeneration: 1, kind: 'stopped', reason: 'restart' })
+    workers[0].emit('exit', 0)
+    await vi.waitFor(() => expect(workers).toHaveLength(2))
+    workers[1].emit('message', { ...ready, lifecycleGeneration: 2 })
+    await restarting
+    const shutdown = manager.shutdown()
+    workers[1].emit('message', { protocolVersion: 1, lifecycleGeneration: 2, kind: 'stopped', reason: 'shutdown' })
+    workers[1].emit('exit', 0)
+    await shutdown
+    expect(workers[0].sent).not.toContainEqual(expect.objectContaining({ kind: 'trigger' }))
+    expect(workers[0].sent.at(-2)).toMatchObject({ kind: 'set_schedule_context', mode: 'paused' })
+    expect(workers[1].sent[0]).toMatchObject({ kind: 'set_schedule_context', mode: 'foreground', cadence: 'idle' })
+    expect(workers[1].sent[1]).toMatchObject({ kind: 'trigger', reason: 'initial' })
+  })
+
   it('lets restart drain exceed 15 seconds but retains the shutdown deadline', async () => {
     vi.useFakeTimers()
     const worker = new FakeWorker()

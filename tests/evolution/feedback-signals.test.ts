@@ -158,6 +158,19 @@ describe('collectLinkSurvival', () => {
 // ── collectRecallHitRate ─────────────────────────────────────
 
 describe('collectRecallHitRate', () => {
+  it('按 JSON 数组里的完整 ID 去重，跳过损坏的历史日志和其他操作', () => {
+    const ids = Array.from({ length: 10 }, () => insertOldNode(db, 45));
+    db.prepare('UPDATE nodes SET id = ? WHERE id = ?').run('fixture_1', ids[0]);
+    insertOperation(db, 'recall', { output_node_ids: ['fixturex1', ids[1], ids[1]] });
+    insertOperation(db, 'recall', { output_node_ids: [ids[1], ids[2]] });
+    insertOperation(db, 'digest', { output_node_ids: [ids[3]] });
+    const bad = db.prepare("INSERT INTO operation_log(operation, created, output_node_ids) VALUES ('recall', datetime('now'), ?)");
+    bad.run('["' + ids[4] + '"');
+    bad.run(JSON.stringify({ id: ids[5] }));
+    collectRecallHitRate(db);
+    expect(JSON.parse(getParamFeedbackRows(db)[0].context)).toEqual({ total: 10, hit: 2, rate: 0.2 });
+  });
+
   it('样本不足时不写入反馈', () => {
     // 创建 5 个旧节点（< 10）
     for (let i = 0; i < 5; i++) insertOldNode(db, 45);
@@ -233,6 +246,21 @@ describe('collectCorrectionRate', () => {
 // ── collectSessionContinuity ─────────────────────────────────
 
 describe('collectSessionContinuity', () => {
+  it('同一会话只计其后 30 分钟内的写入，支持混合时间格式和毫秒边界', () => {
+    const add = db.prepare('INSERT INTO operation_log(operation, session, created) VALUES (?, ?, ?)');
+    const time = Date.parse(new Date(Date.now() - 86400000).toISOString().slice(0, 10) + 'T01:00:00Z');
+    for (let i = 0; i < 10; i++) add.run('recall', 's' + i, new Date(time).toISOString());
+    add.run('digest', 's0', new Date(time).toISOString());
+    add.run('digest', 's1', new Date(time + 1800000).toISOString().slice(0, 19).replace('T', ' '));
+    add.run('digest', 's2', new Date(time + 1800001).toISOString());
+    add.run('digest', 's3', new Date(time + 1).toISOString());
+    add.run('digest', 's3', new Date(time + 2).toISOString());
+    add.run('digest', 'other', new Date(time + 1).toISOString());
+    add.run('recall', null, new Date(time).toISOString());
+    collectSessionContinuity(db);
+    expect(JSON.parse(getParamFeedbackRows(db)[0].context)).toEqual({ total: 10, followed: 2, rate: 0.2 });
+  });
+
   it('样本不足时不写入反馈', () => {
     for (let i = 0; i < 5; i++) {
       insertOperation(db, 'recall', { session: 'sess-1' });
@@ -268,6 +296,24 @@ describe('collectSessionContinuity', () => {
 // ── collectAllSignals ────────────────────────────────────────
 
 describe('collectAllSignals', () => {
+  it('同一天零点的 ISO 时间按实际先后计入 7 天和 30 天边界', () => {
+    const nodes = Array.from({ length: 10 }, () => seedNode(db));
+    for (let i = 0; i < 5; i++) seedLink(db, nodes[i].id, nodes[i + 1].id);
+    db.exec(`
+      UPDATE links SET created = date('now', '-7 days') || 'T00:00:00.000Z';
+      UPDATE nodes SET created = date('now', '-30 days') || 'T00:00:00.000Z';
+      INSERT INTO operation_log(operation, input_summary, created)
+      VALUES('digest', 'correction: old', date('now', '-30 days') || 'T00:00:00.000Z');
+    `);
+    for (let i = 0; i < 10; i++) insertOperation(db, 'digest', { input_summary: 'recent' });
+    collectAllSignals(db);
+    const rows = getParamFeedbackRows(db);
+    const context = (type: string) => JSON.parse(rows.find(r => r.signal_type === type)?.context ?? '{}');
+    expect(context('link_survival')).toMatchObject({ current_count: 5 });
+    expect(context('recall_hit')).toMatchObject({ total: 10 });
+    expect(context('correction')).toMatchObject({ total: 10, corrections: 0 });
+  });
+
   it('空数据库不抛错', () => {
     expect(() => collectAllSignals(db)).not.toThrow();
     // 样本不够，不应写入任何反馈

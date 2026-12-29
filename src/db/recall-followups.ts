@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { generateId } from '../utils/id.js';
 import { now } from '../utils/time.js';
+import { createLogger } from '../utils/logger.js';
+
+const log = createLogger('recall-followups');
 
 /**
  * recall 后续工作队列的存取（设计 §5）。全部为同步 SQLite 操作。
@@ -41,13 +44,12 @@ function dedupeKey(nodeIds: string[], discriminator: string | null): string {
     .slice(0, 16);
 }
 
-function parseList(raw: string | null): string[] {
-  if (!raw) return [];
+function parseList(raw: string): string[] | null {
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every(item => typeof item === 'string') ? parsed : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -108,14 +110,23 @@ export function claimNextRecallFollowup(
       context: string | null; handled_json: string; attempts: number; updated: string;
     } | undefined;
     if (!row) return null;
+    const nodeIds = parseList(row.node_ids_json);
+    const handled = parseList(row.handled_json);
+    if (!nodeIds?.length || !handled) {
+      // 损坏的处理记录不能当作“尚未执行”，否则可能重复调用模型。保留原文并
+      // 沿用现有退避，让其他行仍能推进。
+      releaseRecallFollowup(db, row.id, { backoff: true, nowMs: Date.parse(nowIso) });
+      log.warn(`${kind}: 后续工作 ${row.id} 节点或处理记录异常，已延后重试`);
+      return null;
+    }
     const claimed = db.prepare(`
       UPDATE recall_followups SET status = 'processing', claimed_at = ?
       WHERE id = ? AND status = 'pending'
     `).run(nowIso, row.id);
     if (claimed.changes !== 1) return null;
     return {
-      id: row.id, kind: row.kind, nodeIds: parseList(row.node_ids_json), query: row.query,
-      context: row.context, handled: parseList(row.handled_json), attempts: row.attempts, updated: row.updated,
+      id: row.id, kind: row.kind, nodeIds, query: row.query,
+      context: row.context, handled, attempts: row.attempts, updated: row.updated,
     };
   }).immediate();
 }
@@ -124,9 +135,11 @@ function updateHandled(db: Database.Database, id: string, mutate: (handled: stri
   db.transaction(() => {
     const row = db.prepare('SELECT handled_json FROM recall_followups WHERE id = ?')
       .get(id) as { handled_json: string } | undefined;
-    if (!row) return;
-    db.prepare('UPDATE recall_followups SET handled_json = ? WHERE id = ?')
-      .run(JSON.stringify(mutate(parseList(row.handled_json))), id);
+    const handled = row && parseList(row.handled_json);
+    if (!handled) throw new Error('Recall follow-up progress is missing or invalid');
+    const result = db.prepare('UPDATE recall_followups SET handled_json = ? WHERE id = ?')
+      .run(JSON.stringify(mutate(handled)), id);
+    if (result.changes !== 1) throw new Error('Recall follow-up progress was not saved');
   }).immediate();
 }
 

@@ -51,6 +51,7 @@ export function parseProfileResponse(response: string): ParsedProfile | null {
     && !Array.isArray(fastParsed)
     && typeof fastParsed.profile_text === 'string'
   ) {
+    if (!fastParsed.profile_text.trim() || looksLikeRawJsonBlob(fastParsed.profile_text)) return null;
     return { profileText: fastParsed.profile_text, structured: fastParsed.structured ?? {} };
   }
 
@@ -64,7 +65,7 @@ export function parseProfileResponse(response: string): ParsedProfile | null {
     // 没有任何 JSON 结构——纯散文。合理降级为原文画像（非失败）。
     // 但空白/空串视为失败(null):不该用空画像 supersede 健康旧画像。
     const prose = response.trim();
-    return prose ? { profileText: prose, structured: {} } : null;
+    return prose && !looksLikeRawJsonBlob(prose) ? { profileText: prose, structured: {} } : null;
   }
 
   // 慢路径：profile_text 中包含未转义引号导致整体 JSON 无法 parse
@@ -151,11 +152,14 @@ export function parseProfileResponse(response: string): ParsedProfile | null {
  * 判断一段文本是否"看起来仍是未解析的 JSON 原文"(本次事故的危害形态)。
  * 用于 F2 失败判定与 F3 污染检测。
  *
- * 自然语言画像绝不会以 ``` 或 { 开头,所以这两者足以判定"是原文 blob、不是干净画像"。
- * (不再额外要求含 "profile_text" 子串——那会漏掉"缺 profile_text 键的畸形对象"这类原文。)
+ * 不再额外要求含 "profile_text" 子串，避免漏掉缺键的畸形对象。
+ * 以 [ 开头的文本也可能是 Markdown 链接，只有完整数组才拦截。
  */
 function looksLikeRawJsonBlob(text: string): boolean {
   const t = text.trimStart();
+  if (t.startsWith('[')) {
+    try { return Array.isArray(JSON.parse(t)); } catch { return false; }
+  }
   return t.startsWith('```') || t.startsWith('{');
 }
 
@@ -172,6 +176,7 @@ export function sanitizeProfileContent(content: string): ParsedProfile | null {
   // 标准格式：profileText + '\n\n---\n\n```json\n' + structured + '\n```'
   const parts = content.split('\n\n---\n\n```json\n');
   const head = parts[0];
+  if (!head.trim()) return null;
 
   // 头部不像 JSON blob → 健康，直接用（structured 尽力解析，失败不影响 text）
   if (!looksLikeRawJsonBlob(head)) {

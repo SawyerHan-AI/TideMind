@@ -19,6 +19,8 @@ import {
   getRecallCount,
   logStrategyFeedback,
   getStrategyFeedback,
+  getParamFeedback,
+  getParamFeedbackByRange,
 } from '../../src/db/log.js';
 
 let db: Database.Database;
@@ -171,6 +173,35 @@ describe('logStrategyFeedback', () => {
     expect(rows[0].node_id).toBeNull();
     expect(rows[0].was_used).toBeNull();
     expect(rows[0].feedback_signal).toBeNull();
+  });
+});
+
+describe('参数反馈时间窗口', () => {
+  it.each(['hit', undefined])('最近 30 天按实际时间排除截止日更早的 ISO 时间，信号 %s', signal => {
+    db.exec(`
+      INSERT INTO param_feedback(strategy_name, signal_type, signal_value, created) VALUES
+        ('rank', 'hit', 1, date('now', '-30 days') || 'T00:00:00.000Z'),
+        ('rank', 'hit', 2, datetime('now', '-1 day'));
+    `);
+    expect(getParamFeedback(db, 'rank', signal, 30).map(row => row.signal_value)).toEqual([2]);
+  });
+
+  it('精确区间按 UTC 的毫秒边界筛选及排序，包含端点并保留原时间', () => {
+    db.exec(`
+      INSERT INTO param_feedback(strategy_name, signal_type, signal_value, created) VALUES
+        ('rank', 'hit', 1, '2025-02-28T19:00:00.000-05:00'),
+        ('rank', 'hit', 2, '2025-03-01 00:00:00.001'),
+        ('rank', 'hit', 3, '2025-03-01T08:00:00.500+08:00'),
+        ('rank', 'hit', 4, '2025-03-01T00:00:00.501Z'),
+        ('rank', 'other', 5, '2025-03-01T00:00:00.123Z'),
+        ('other', 'hit', 6, '2025-03-01T00:00:00.003Z');
+    `);
+    const start = '2025-03-01T00:00:00.000Z';
+    const end = '2025-03-01T00:00:00.500Z';
+    const rows = getParamFeedbackByRange(db, 'rank', 'hit', start, end);
+    expect(rows.map(row => row.signal_value)).toEqual([3, 2, 1]);
+    expect(rows[0].created).toBe('2025-03-01T08:00:00.500+08:00');
+    expect(getParamFeedbackByRange(db, 'rank', undefined, start, end).map(row => row.signal_value)).toEqual([3, 5, 2, 1]);
   });
 });
 

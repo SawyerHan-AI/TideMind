@@ -389,3 +389,53 @@ describe('rollbackNoteSource 多文件记录', () => {
     expect(remaining).toBe(0);
   });
 });
+
+describe('回退的事务边界', () => {
+  it.each(['logseq', 'obsidian', 'apple-notes'])('%s 在首次初始化前取消向导能删掉空来源', toolType => {
+    const empty = setupTestDb();
+    try {
+      const source = createNoteSource(empty, { name: 'empty', toolType, path: '/fixture' });
+      const keep = createNoteSource(empty, { name: 'keep', toolType, path: '/other' });
+      rollbackNoteSource(empty, source.id, toolType);
+      expect(empty.prepare('SELECT id FROM note_sources').pluck().all()).toEqual([keep.id]);
+    } finally {
+      empty.close();
+    }
+  });
+
+  it('Notion 队列清理失败时保留来源、同步记录和节点，允许重试', () => {
+    const source = createNoteSource(db, { name: 'N', toolType: 'notion', path: '/fixture' });
+    const node = seedNode(db);
+    db.prepare(`INSERT INTO notion_sync
+      (page_id, content_hash, last_edited_time, last_synced, node_ids, source_id)
+      VALUES ('p', 'hash', 'today', 'today', ?, ?)`).run(JSON.stringify([node.id]), source.id);
+    db.prepare("INSERT INTO notion_pending_retry (page_id, source_id, last_attempt) VALUES ('p', ?, 'today')").run(source.id);
+    db.exec(`CREATE TRIGGER fail_retry_delete BEFORE DELETE ON notion_pending_retry
+      BEGIN SELECT RAISE(ABORT, 'cannot remove pending retry'); END`);
+    expect(() => rollbackNoteSource(db, source.id, 'notion')).toThrow('cannot remove pending retry');
+    expect(db.prepare('SELECT id FROM note_sources').pluck().get()).toBe(source.id);
+    expect(db.prepare('SELECT source_id FROM notion_sync').pluck().get()).toBe(source.id);
+    expect(db.prepare('SELECT id FROM nodes').pluck().get()).toBe(node.id);
+
+    db.exec('DROP TRIGGER fail_retry_delete');
+    rollbackNoteSource(db, source.id, 'notion');
+    expect(db.prepare('SELECT COUNT(*) FROM notion_pending_retry').pluck().get()).toBe(0);
+  });
+});
+
+it.each(['obsidian', 'logseq'])('%s 仅清理本次来源登记的报告节点和标记', toolType => {
+  const source = createNoteSource(db, { name: 'first', toolType, path: '/fixture' });
+  const other = createNoteSource(db, { name: 'other', toolType, path: '/other' });
+  const firstReport = seedNode(db);
+  const secondReport = seedNode(db);
+  const keep = seedNode(db);
+  const prefix = `${toolType}_init_report:`;
+  const add = db.prepare('INSERT INTO metadata(key, value) VALUES (?, ?)');
+  for (const id of [firstReport.id, secondReport.id]) add.run(`${prefix}${source.id}:${id}`, id);
+  add.run(`${prefix}${other.id}:${keep.id}`, keep.id);
+
+  rollbackNoteSource(db, source.id, toolType);
+
+  expect(db.prepare('SELECT id FROM nodes').pluck().all()).toEqual([keep.id]);
+  expect(db.prepare('SELECT value FROM metadata WHERE substr(key, 1, ?) = ?').pluck().all(prefix.length, prefix)).toEqual([keep.id]);
+});

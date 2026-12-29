@@ -2,9 +2,21 @@ import { assertDiagnosticBridge, isDiagnosticRequested } from './agent-diagnosti
 import { getRuntimeDiagnosticContext } from './config.js';
 import { assertDiagnosticDatabase } from './agent-diagnostic-receipts.js';
 import { loadConfig, ensureDataDirs } from './config.js';
-import { getDb, closeDb } from './db/connection.js';
+import { getDb, getExistingDb, closeDb } from './db/connection.js';
 import { evaluateBridgeAdmission, type BridgeRejectionReason } from './agent-bridge-guard.js';
 import { callerWasDisconnected, currentCallerAttribution } from './agent-caller-observation.js';
+
+/**
+ * A retained admission connection already initialized the runtime. Legacy
+ * hooks and activity-only events still initialize it on first use.
+ */
+export function getHookDb(): ReturnType<typeof getDb> {
+  const existing = getExistingDb();
+  if (existing) return existing;
+  loadConfig();
+  ensureDataDirs();
+  return getDb();
+}
 
 /**
  * Hook-side bridge generation guard. Returns the rejection reason when this

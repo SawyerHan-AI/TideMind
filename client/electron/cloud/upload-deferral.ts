@@ -43,12 +43,16 @@ export function clearDeferredUploads(): void {
  * 并记下放行时间（放行后的第一轮实时上行按首次同步处理这些整理结果）。
  */
 export function releaseParkedUploads(db: Database.Database): number {
-  const released = releaseExcludedByReason(db, DEVICE_NOT_REGISTERED)
-  if (released > 0) {
-    db.prepare('INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(RELEASE_KEY, new Date().toISOString())
-    clearDeferredUploads()
-  }
+  // 重新入队与首次同步标志必须一同提交，否则下轮可能把刚放行的整理结果误归档。
+  const released = db.transaction(() => {
+    const count = releaseExcludedByReason(db, DEVICE_NOT_REGISTERED)
+    if (count > 0) {
+      db.prepare('INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .run(RELEASE_KEY, new Date().toISOString())
+    }
+    return count
+  })()
+  if (released > 0) clearDeferredUploads()
   return released
 }
 

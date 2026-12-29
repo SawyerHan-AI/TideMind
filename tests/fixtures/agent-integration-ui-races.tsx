@@ -8,11 +8,11 @@ import { AgentIntegration, SupportCatalogDialog } from '../../client/src/compone
 import { ManagedAgentDetail } from '../../client/src/components/settings/agent-integration-managed/ManagedAgentDetail'
 import { ManagedFamilyList } from '../../client/src/components/settings/agent-integration-managed/ManagedFamilyList'
 import { BatchConnectDialog } from '../../client/src/components/settings/agent-integration-managed/BatchConnectDialog'
-import { CustomLocalAgentDialog } from '../../client/src/components/settings/agent-integration-managed/CustomLocalAgentDialog'
 import type {
   AgentIntegrationApplyTaskDto,
   AgentIntegrationAuthenticationDto,
   AgentIntegrationConnectionDto,
+  AgentIntegrationCustomRequestDto,
   AgentIntegrationDetailDto,
   AgentIntegrationInstallationDto,
   AgentIntegrationSnapshotDto,
@@ -23,7 +23,7 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message)
 }
 
-function deferred<T = any>() {
+function deferred<T = unknown>() {
   let resolve!: (value: T) => void
   let reject!: (error: Error) => void
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
@@ -50,11 +50,16 @@ async function run() {
     assert(button && !button.disabled, `missing or disabled control: ${selector}`)
     await change(() => button.click())
   }
+  const clickText = async (label: string) => {
+    const button = [...document.querySelectorAll('button')].find(item => item.textContent?.trim() === label)
+    assert(button && !button.disabled, `missing or disabled button: ${label}`)
+    await change(() => button.click())
+  }
   let open = true
-  let preparedCount = 0
+  const preparedIds: string[] = []
   const renderSupport = () => root.render(<SupportCatalogDialog open={open}
     onClose={() => { open = false; renderSupport() }}
-    onCoworkPrepared={() => { preparedCount += 1 }} />)
+    onCoworkPrepared={id => preparedIds.push(id)} />)
   const closeAndReopen = async () => {
     await change(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     assert(!document.querySelector('[data-support-catalog-dialog]'), 'Escape did not close support dialog')
@@ -78,7 +83,7 @@ async function run() {
   await closeAndReopen()
   await click(start)
   await change(() => prepares[0].resolve({ installationId: 'stale-installation' }))
-  assert(preparedCount === 0, 'closed preparation navigated to batch connect')
+  assert(preparedIds.length === 0, 'closed preparation navigated to batch connect')
   assert(document.querySelector<HTMLButtonElement>(start)?.disabled, 'stale prepare finally cleared a new request busy state')
   await change(() => previews[2].resolve(preflight))
 
@@ -99,14 +104,14 @@ async function run() {
   await change(() => previews[5].resolve(preflight))
   await click('[data-cowork-guided-confirm]')
   await change(() => prepares[2].resolve({ installationId: 'current-installation' }))
-  assert(preparedCount === 1, 'current preparation did not navigate exactly once')
+  assert(preparedIds.join(',') === 'current-installation', 'current preparation did not navigate exactly once')
   await change(() => root.render(null))
 
   let returned = false
   const installation = { id: 'test-installation' }
   const renderDetail = () => root.render(<ManagedAgentDetail
-    family={{ id: 'test', installationIds: [installation.id] } as any}
-    snapshot={{ installations: [installation] } as any}
+    family={{ id: 'test', installationIds: [installation.id] } as ManagedProductFamilyDto}
+    snapshot={{ installations: [installation] } as AgentIntegrationSnapshotDto}
     selectedInstallationId={installation.id}
     onSelectInstallation={() => {}}
     onCloseMobile={() => { returned = true; root.render(<p data-returned-to-list>List</p>) }}
@@ -165,10 +170,11 @@ async function run() {
     },
     recheckAuthentication: (id: string) => { authenticationCalls.push(id); return authenticationRequest.promise },
   })
-  const renderAuthenticationDetail = () => {
+  const reconnectReviews: string[] = []
+  const renderAuthenticationDetail = (historyOnly = false) => {
     const family: ManagedProductFamilyDto = {
       id: authConnection.id, displayName: authInstallation.displayName, installationIds: [authInstallation.id],
-      connection: authConnection, statusGroup: authConnection.statusGroup, accessLevels: [authInstallation.accessLevel],
+      connection: historyOnly ? undefined : authConnection, statusGroup: authConnection.statusGroup, accessLevels: [authInstallation.accessLevel],
       needsAttentionCount: 0, unreadEventCount: 0,
     }
     const snapshot: AgentIntegrationSnapshotDto = {
@@ -177,7 +183,7 @@ async function run() {
       lastScanAt: null,
     }
     root.render(<ManagedAgentDetail family={family} snapshot={snapshot} selectedInstallationId={authInstallation.id}
-      onSelectInstallation={() => {}} onCloseMobile={() => {}} onChanged={() => {}} onReconnect={() => {}} showBackButton />)
+      onSelectInstallation={() => {}} onCloseMobile={() => {}} onChanged={() => {}} onReconnect={id => reconnectReviews.push(id)} showBackButton historyOnly={historyOnly} />)
   }
   const authenticationPanel = () => document.querySelector<HTMLElement>('[data-agent-authentication]')
   const authenticationButton = () => document.querySelector<HTMLButtonElement>('[data-agent-authentication-recheck]')
@@ -219,6 +225,9 @@ async function run() {
   assert(authenticationCalls.length === 1 && authenticationCalls[0] === authInstallation.id, 'login recheck did not call the exact installation API once')
   assert(authenticationButton()?.disabled, 'in-flight login recheck remained clickable')
   assert(authenticationPanel()!.textContent?.includes(settings.agent.managed.authentication.status.checking), 'in-flight login check did not show its real busy state')
+  await clickText(settings.agent.managed.technicalDetails)
+  assert(authenticationButton()?.disabled && authenticationPanel()!.textContent?.includes(settings.agent.managed.authentication.status.checking),
+    'opening technical details cleared an in-flight login check')
   await change(() => {
     const authentication: AgentIntegrationAuthenticationDto = {
       status: 'authenticated', billing: 'metered', reason: rawAuthenticationReason, checkedAt: new Date().toISOString(),
@@ -250,6 +259,92 @@ async function run() {
     assert(authenticationCalls.length === 1, `${state}: disabled login recheck invoked the API`)
     assertMemoryStillUnconfirmed()
   }
+  await change(() => root.render(null))
+
+  // A manual retry may return before the authoritative background task.
+  const sourceCopy = settings.agent.managed.sourceVerification
+  authInstallation = { ...authInstallation, sourceVerification: { state: 'pending', evidence: 'none', checkedAt: null } }
+  Object.assign(window.api.agentIntegrations, { retrySourceCheck: async () => ({ status: 'in_progress' }) })
+  await change(renderAuthenticationDetail)
+  await click('[data-source-check-retry]')
+  assert(document.querySelector('[data-source-state]')?.textContent?.includes(sourceCopy.checking), 'source retry was lost')
+  await change(() => {
+    authInstallation = { ...authInstallation, sourceVerification: { state: 'pending', evidence: 'none', checkedAt: null,
+      task: { state: 'unavailable' } } }
+    renderAuthenticationDetail()
+  })
+  const sourcePanel = () => document.querySelector('[data-source-state]')?.textContent
+  assert(sourcePanel()?.includes(sourceCopy.unavailable) && !sourcePanel()?.includes(sourceCopy.checking),
+    'a finished source check still reported the old in-progress response')
+  const retryAt = new Date(Date.now() + 10_000)
+  Object.assign(window.api.agentIntegrations, { retrySourceCheck: async () => ({ status: 'throttled', retryAt: retryAt.toISOString() }) })
+  await click('[data-source-check-retry]')
+  assert(sourcePanel()?.includes(retryAt.toLocaleTimeString()), 'source retry omitted the throttle time')
+  await change(() => {
+    authInstallation = { ...authInstallation, sourceVerification: { state: 'trusted', evidence: 'npm_registry', checkedAt: null } }
+    renderAuthenticationDetail()
+  })
+  assert(!sourcePanel()?.includes(retryAt.toLocaleTimeString()), 'a verified source retained its old retry warning')
+  await change(() => root.render(null))
+
+  // A late automatic reconnect may require a second, explicit approval.
+  // It must not open that dialog after its detail page has gone away.
+  authInstallation = { ...authInstallation, desiredState: 'removed', statusGroup: 'disconnected',
+    statusReason: 'disconnect_verified', automaticConnectionEnabled: true }
+  authConnection = { ...authConnection, statusGroup: 'disconnected', intentState: 'disconnected', maintenance: 'unmanaged' }
+  for (const leave of [true, false]) {
+    const pendingSnapshot = deferred()
+    Object.assign(window.api.agentIntegrations, {
+      reconnectAutomaticInstallation: async () => null,
+      snapshot: () => pendingSnapshot.promise,
+    })
+    await change(renderAuthenticationDetail)
+    await clickText(settings.agent.managed.reconnect)
+    if (leave) await change(() => root.render(null))
+    await change(() => pendingSnapshot.resolve({ installations: [{ ...authInstallation, statusReason: 'native_permission_required' }] }))
+    assert(reconnectReviews.length === (leave ? 0 : 1), 'native permission review escaped its detail page or was lost')
+    await change(() => root.render(null))
+  }
+
+  // Rejected confirmations (e.g. an expired hash) require a fresh review.
+  authInstallation = { ...authInstallation, familyId: 'codex', hostVariant: 'codex-cli',
+    desiredState: 'managed', statusGroup: 'needs_attention', statusReason: 'host_confirmation',
+    components: authenticationComponents.map(component => component.key === 'lifecycle'
+      ? { ...component, state: 'confirmation_required' } : component) }
+  authConnection = { ...authConnection, familyId: 'codex', statusGroup: 'needs_attention',
+    statusReason: 'host_confirmation', intentState: 'active', maintenance: 'active', components: authInstallation.components }
+  let reviews = 0
+  const confirmations: string[] = []
+  Object.assign(window.api.agentIntegrations, {
+    reviewCodexHookTrust: async () => ({ status: 'action_required', actionHash: `review-${++reviews}` }),
+    confirmCodexHookTrust: async (hash: string) => {
+      confirmations.push(hash)
+      if (hash === 'review-1') throw new Error('Codex trust review has expired; check again')
+      return { status: 'trust_recorded' }
+    },
+  })
+  await change(renderAuthenticationDetail)
+  await click('[data-codex-trust-review]')
+  await click('[data-codex-trust-confirm]')
+  assert(document.querySelector('[role="alert"]') && !document.querySelector('[data-codex-trust-confirm]'),
+    'an expired Codex review left only the stale confirmation available')
+  await click('[data-codex-trust-review]')
+  await click('[data-codex-trust-confirm]')
+  assert(confirmations.join(',') === 'review-1,review-2' && document.body.textContent?.includes(settings.agent.managed.codexTrust.recorded),
+    'fresh Codex review did not recover the confirmation flow')
+  await change(() => root.render(null))
+
+  // The last run can still contain a manual removal step after uninstallation.
+  const history = { ...authInstallation, hostVariant: 'claude-cowork-local', statusReason: 'host_uninstalled',
+    manageable: false, statusGroup: 'disconnected', accessIsHistorical: true }
+  Object.assign(window.api.agentIntegrations, {
+    detail: async () => ({ installation: history, events: [], requiredUserActionDetails: [
+      { kind: 'claude_cowork_plugin_upload', operation: 'disconnect', packageLabel: 'fixture.zip' },
+    ] }),
+  })
+  await change(() => renderAuthenticationDetail(true))
+  assert(document.body.textContent?.includes(settings.agent.managed.reason.hostUninstalled)
+    && !document.querySelector('[data-guided-removal-review]'), 'uninstalled history offered a live removal confirmation')
   await change(() => root.render(null))
 
   // A shared memory check belongs to the connection, while account and
@@ -320,7 +415,7 @@ async function run() {
     assert(desktopComponents?.querySelector(`[aria-label="${label}：${verifiedLabel}"]`),
       'same-configuration shared Skill/MCP proof was hidden behind a gray member status')
   }
-  assert(connectionHeader.querySelector(`[aria-label="${lifecycleLabel}：${configuredLabel}"]`)
+  assert(connectionHeader?.querySelector(`[aria-label="${lifecycleLabel}：${configuredLabel}"]`)
     && desktopComponents?.querySelector(`[aria-label="${lifecycleLabel}：${configuredLabel}"]`)
     && !desktopComponents.querySelector(`[aria-label="${lifecycleLabel}：${verifiedLabel}"]`),
   'shared memory success promoted unobserved Desktop session linkage')
@@ -347,11 +442,12 @@ async function run() {
       : component),
     issue: { eventId: 'fixture-hook-action', reason: 'host_confirmation', dismissed: true },
   }
-  await change(() => root.render(<ManagedFamilyList snapshot={{
-    installations: [sharedDesktop, sharedCli], connections: [availableWithHookAction],
-    families: [], historyInstallations: [], lastScanAt: null,
-    summary: { familyCount: 1, installationCount: 2, availableCount: 1, needsAttentionCount: 1, awaitingConnectionCount: 0 },
-  }} selectedFamilyId={null} onSelect={() => {}} />))
+  const renderConnectionRow = (connection: AgentIntegrationConnectionDto, installations = [sharedDesktop, sharedCli]) =>
+    root.render(<ManagedFamilyList snapshot={{
+      installations, connections: [connection], families: [], historyInstallations: [], lastScanAt: null,
+      summary: { familyCount: 1, installationCount: 2, availableCount: 1, needsAttentionCount: 1, awaitingConnectionCount: 0 },
+    }} selectedFamilyId={null} onSelect={() => {}} />)
+  await change(() => renderConnectionRow(availableWithHookAction))
   const issueRow = document.querySelector('[data-agent-connection-row="binding:shared-fixture"]')
   const rowTrigger = issueRow?.querySelector('[data-agent-connection-trigger]')
   const accessibleSummary = document.getElementById(rowTrigger?.getAttribute('aria-describedby') ?? '')
@@ -361,6 +457,16 @@ async function run() {
     && Array.from(issueRow.querySelectorAll('span')).some(span => span.textContent === settings.agent.managed.status.connected
       && span.className.includes('text-emerald')),
   'a current Hook action was hidden or replaced the available connection badge')
+  const pausedCli = { ...sharedCli, desiredState: 'disabled' as const }
+  await change(() => renderConnectionRow({ ...availableWithHookAction, attentionReason: 'verification_failed', issue: null,
+    components: availableWithHookAction.components.map(item => item.key === 'lifecycle' ? { ...item, state: 'missing' } : item),
+  }, [sharedDesktop, pausedCli]))
+  assert(issueRow.querySelector(`[aria-label="${lifecycleLabel}：${settings.agent.managed.componentStatus.needsAction}"]`),
+    'one paused member hid a missing component on the active shared connection')
+  await change(() => renderConnectionRow({ ...sharedConnection, intentState: 'paused', maintenance: 'paused' },
+    [{ ...sharedDesktop, desiredState: 'disabled' }, pausedCli]))
+  assert(issueRow.textContent?.includes(settings.agent.managed.maintenancePaused)
+    && issueRow.textContent?.includes(settings.agent.managed.status.connected), 'working memory hid paused maintenance')
   await change(() => {
     sharedConnection = { ...sharedConnection, id: 'installation:desktop-independent', shared: false,
       installationIds: [sharedDesktop.id], statusGroup: 'awaiting_verification', statusReason: 'unverified',
@@ -380,14 +486,23 @@ async function run() {
       componentKeys: ['instruction'], requiredUserActions: [], targets: [{ componentKey: 'instruction',
         risk: 'low', reversible: true, scope: 'user', targetLabel: '~/.agent/skill', commandCategory: 'file_write' }] }],
   })
-  const task = (state = 'running', status = 'committed') => ({
-    id: 'old-task', planHash: 'old-plan', state, pendingInstallationIds: [],
+  const task = (state: AgentIntegrationApplyTaskDto['state'] = 'running',
+    status: AgentIntegrationApplyTaskDto['results'][number]['status'] = 'committed'): AgentIntegrationApplyTaskDto => ({
+    id: 'old-task', planHash: 'old-plan', state, installationIds: [installation.id],
+    startedAt: '2026-01-01T00:00:00Z', completedAt: state === 'completed' ? '2026-01-01T00:00:01Z' : null,
+    pendingInstallationIds: state === 'completed' ? [] : [installation.id],
     results: state === 'completed' ? [{ installationId: installation.id, status }] : [],
   })
-  const clickText = async (label: string) => {
-    const button = [...document.querySelectorAll('button')].find(item => item.textContent === label)
-    assert(button && !button.disabled, `missing batch button: ${label}`)
-    await change(() => button.click())
+  const waitingSnapshot = (variantLabel: string): AgentIntegrationSnapshotDto => {
+    const waiting: AgentIntegrationInstallationDto = { ...sharedDesktop, id: installation.id, variantLabel,
+      desiredState: 'unmanaged', statusGroup: 'awaiting_connection', automaticConnectionEnabled: false }
+    const connection = { ...sharedConnection, id: 'waiting', installationIds: [waiting.id], statusGroup: waiting.statusGroup }
+    return {
+      installations: [waiting], connections: [connection], historyInstallations: [], lastScanAt: null,
+      families: [{ id: waiting.familyId, displayName: waiting.displayName, installationIds: [waiting.id],
+        statusGroup: waiting.statusGroup, accessLevels: [waiting.accessLevel], needsAttentionCount: 0, unreadEventCount: 0 }],
+      summary: { familyCount: 1, installationCount: 1, availableCount: 0, needsAttentionCount: 0, awaitingConnectionCount: 1 },
+    }
   }
   for (const stage of ['start', 'readback', 'retry', 'recovery', 'reload']) {
     for (const reject of [false, true]) {
@@ -396,22 +511,24 @@ async function run() {
       let nextPreview: ReturnType<typeof deferred> | null = null
       const startRequest = deferred()
       const readRequest = deferred()
-      const updates: any[] = []
+      const updates: AgentIntegrationApplyTaskDto[] = []
       let completed = 0
-      let progress: ((value: any) => void) | null = null
+      let progress: ((value: AgentIntegrationApplyTaskDto) => void) | null = null
       Object.assign(window.api.agentIntegrations, {
         previewConnect: () => nextPreview?.promise ?? Promise.resolve(plan()),
         startApplyConnect: () => startRequest.promise,
         getApplyTask: () => readRequest.promise,
-        onTaskProgress: (listener: (value: any) => void) => { progress = listener; return () => { progress = null } },
+        onTaskProgress: (listener: (value: AgentIntegrationApplyTaskDto) => void) => { progress = listener; return () => { progress = null } },
       })
       const renderBatch = () => root.render(<StrictMode><BatchConnectDialog open={batchOpen}
-        snapshot={{ installations: [{ ...installation, manageable: true, statusGroup: 'awaiting_connection', variantLabel: 'Test' }] } as any}
+        snapshot={waitingSnapshot('Test')}
         onClose={() => { batchOpen = false; renderBatch() }}
         onComplete={() => { completed += 1 }} onTaskUpdate={value => { updates.push(value) }} /></StrictMode>)
       await change(renderBatch)
       await clickText('Continue with 1')
       await clickText('Connect 1 installations')
+      assert(document.body.textContent?.includes(settings.agent.managed.connectingAndVerifying),
+        'an unacknowledged start already showed the results screen')
       let oldRequest = startRequest
       if (stage === 'readback') {
         await change(() => startRequest.resolve(task()))
@@ -473,14 +590,17 @@ async function run() {
     nativePlugin: { name: 'tidemind-fixture', version: '1.0.23', sourceLabel: '~/data/local-extension' },
     targets: [{ ...plan().installations[0].targets[0], commandCategory: 'plugin_install' }],
   }] }
-  let nativeCalls: any[] = []
+  const nativeCalls: Array<[string, string[]]> = []
+  const pendingReadback = deferred()
+  let reportProgress: (value: ReturnType<typeof task>) => void
   Object.assign(window.api.agentIntegrations, {
     previewConnect: async () => nativePlan,
-    startApplyConnect: async (...args: any[]) => { nativeCalls.push(args); return task('completed') },
-    getApplyTask: async () => task('completed'), onTaskProgress: () => () => {},
+    startApplyConnect: async (...args: [string, string[]]) => { nativeCalls.push(args); return task() },
+    getApplyTask: () => pendingReadback.promise,
+    onTaskProgress: (listener: typeof reportProgress) => { reportProgress = listener; return () => {} },
   })
   await change(() => root.render(<BatchConnectDialog open
-    snapshot={{ installations: [{ ...installation, manageable: true, statusGroup: 'awaiting_connection', variantLabel: 'Gemini' }] } as any}
+    snapshot={waitingSnapshot('Gemini')}
     onClose={() => {}} onComplete={() => {}} onTaskUpdate={() => {}} />))
   const nativeCheckbox = document.querySelector<HTMLInputElement>('input[type="checkbox"]')!
   assert(nativeCheckbox && !nativeCheckbox.checked, 'native permission was selected automatically')
@@ -489,10 +609,15 @@ async function run() {
   for (const text of ['tidemind-fixture', '1.0.23', '~/data/local-extension', 'Host version: 1.2.3', 'extension security notice']) {
     assert(document.body.textContent?.includes(text), `native review omitted ${text}`)
   }
-  assert(nativeCalls.length === 0, 'preview already granted native permissions')
+  assert(nativeCalls.at(0) === undefined, 'preview already granted native permissions')
   await clickText('Authorize permissions and connect')
   assert(nativeCalls.length === 1 && nativeCalls[0][0] === 'NATIVE_PLAN'
     && JSON.stringify(nativeCalls[0][1]) === JSON.stringify([installation.id]), 'native approval lost the frozen plan binding')
+  await change(() => reportProgress(task('completed')))
+  await change(() => pendingReadback.resolve(task()))
+  assert(document.querySelector('[role="dialog"]')?.getAttribute('aria-busy') === 'false'
+    && document.body.textContent?.includes(settings.agent.managed.execution.committed),
+  'late running readback reverted a completed task to running')
   await change(() => root.render(null))
 
   const feedSnapshot: AgentIntegrationSnapshotDto = {
@@ -529,6 +654,21 @@ async function run() {
   assert(snapshotReads > beforeProgress, 'background progress did not refresh current Agent status')
   assert(feedReads === 0 && !feedCard() && !document.querySelector('#agent-task-history'),
     'Agent page still loads or renders global task history')
+
+  // The page and its open batch both receive the same completion event.
+  Object.assign(window.api.agentIntegrations, {
+    snapshot: async () => { snapshotReads += 1; return waitingSnapshot('Test') },
+    previewConnect: async () => plan(),
+    startApplyConnect: async () => task(),
+    getApplyTask: async () => task(),
+  })
+  await change(() => { for (const listener of stateListeners) listener() })
+  await clickText(settings.agent.managed.reviewAndConnect)
+  await clickText('Continue with 1')
+  await clickText('Connect 1 installations')
+  const beforeCompletion = snapshotReads
+  await change(() => { for (const listener of progressListeners) listener(task('completed')) })
+  assert(snapshotReads === beforeCompletion + 1, `one completion triggered ${snapshotReads - beforeCompletion} full snapshot reads`)
   await change(() => root.render(null))
 
   // Delay frames deterministically: an opening/closing frame may arrive after
@@ -539,21 +679,27 @@ async function run() {
   let frameId = 0
   window.requestAnimationFrame = callback => { frames.set(++frameId, callback); return frameId }
   window.cancelAnimationFrame = id => { frames.delete(id) }
-  let customOpen = true
-  let customRequest: any
+  const recoverySnapshot = waitingSnapshot('Custom')
+  const delayedRecovery = deferred<AgentIntegrationSnapshotDto>()
+  let applied = false
+  const customRequests: AgentIntegrationCustomRequestDto[] = []
   Object.assign(window.api.agentIntegrations, {
+    snapshot: async () => applied ? delayedRecovery.promise : feedSnapshot,
+    detail: async () => ({ installation: recoverySnapshot.installations[0], events: [] }),
+    prepareCustomConnect: async () => plan(),
+    applyConnect: async () => { applied = true; return task('completed', 'needs_recovery') },
     pickCustomPath: async () => '/isolated/private-agent',
-    previewCustomInstallation: async (request: any) => {
-      customRequest = request
+    previewCustomInstallation: async (request: AgentIntegrationCustomRequestDto) => {
+      customRequests.push(request)
       return { preflightHash: 'custom', displayName: 'Custom', hostLabel: 'Custom', targetLabel: 'User owned', agentId: 'custom-id', componentKeys: ['memory_tools'], warnings: [] }
     },
   })
-  const renderCustom = () => root.render(<StrictMode><button data-custom-origin>Origin</button><CustomLocalAgentDialog open={customOpen}
-    sourceInstallations={[]} legacyCustomInstallations={[]} initialLegacyInstallationId={null}
-    onClose={() => { customOpen = false; renderCustom() }} onComplete={() => {}} onReviewResult={() => {}} /></StrictMode>)
-  await change(renderCustom)
+  await change(() => root.render(<StrictMode><MemoryRouter><AgentIntegration /></MemoryRouter></StrictMode>))
+  await click('[aria-controls="agent-advanced-connections"]')
+  await click('[data-custom-agent-open]')
   await change(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  await change(() => { customOpen = true; renderCustom() })
+  assert(!document.querySelector('[data-custom-agent-dialog]'), 'Escape did not close the custom dialog')
+  await click('[data-custom-agent-open]')
   await click('input[value="manual_mcp_client"]')
   await change(() => {
     const input = document.querySelector<HTMLInputElement>('[data-custom-agent-dialog] input[maxlength="80"]')!
@@ -572,13 +718,27 @@ async function run() {
   const picker = document.querySelector<HTMLInputElement>('[data-custom-agent-dialog] input[readonly]')!.parentElement!.querySelector('button')!
   await change(() => picker.click())
   await click('[data-custom-agent-preview]')
-  assert(customRequest.configurationOwnership === 'user' && customRequest.schemaKind === 'opencode_mcp', 'guided request does not match visible schema')
+  const customRequest = customRequests[0]
+  assert(customRequest.mode === 'manual_mcp_client' && customRequest.configurationOwnership === 'user' && customRequest.schemaKind === 'opencode_mcp', 'guided request does not match visible schema')
+  assert(document.querySelector('[data-custom-agent-step-content]')?.textContent?.includes(settings.agent.managed.component.memoryTools),
+    'custom preflight rendered a raw memory_tools translation key')
   assert(document.activeElement === document.querySelector('[data-custom-agent-step-content]'), 'Custom preflight did not acquire focus')
   await change(() => { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(performance.now())) })
   assert(document.activeElement === document.querySelector('[data-custom-agent-step-content]'), 'delayed Custom opening/restoration frame stole step focus')
-  await change(() => root.unmount())
   window.requestAnimationFrame = nativeRaf
   window.cancelAnimationFrame = nativeCancelRaf
+
+  // Review recovery before the new Installation has appeared in the snapshot.
+  await click('[data-custom-agent-authorize]')
+  await click('[data-custom-agent-dialog] input[type="checkbox"]')
+  await click('[data-custom-agent-apply]')
+  await clickText(settings.agent.managed.custom.reviewRecovery)
+  await change(() => delayedRecovery.resolve(recoverySnapshot))
+  assert(document.getElementById(`components-${installation.id}`), 'late snapshot lost the requested custom recovery detail')
+  await change(() => backButton()!.click())
+  await change(() => { for (const listener of stateListeners) listener() })
+  assert(!document.querySelector('[data-agent-detail-pane]'), 'a refresh reopened the dismissed recovery detail')
+  await change(() => root.unmount())
   return { coworkDelayedSessions: true, narrowPendingAndFailedBackNavigation: true, loadedAuthenticationDetail: true, sharedDiagnosticTarget: true,
     batchDelayedSessions: true, customDelayedFocusAndSchema: true, backgroundTaskStateRefresh: true, sharedStatusSummary: true, availableConnectionIssue: true }
 }

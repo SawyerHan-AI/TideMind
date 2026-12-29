@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => {
@@ -63,8 +64,10 @@ const mocks = vi.hoisted(() => {
       return vi.fn(() => { order.push('unbind-mutation') })
     }),
     sourceWatcher: { acknowledgeCurrent: vi.fn(), poll: vi.fn(), close: vi.fn() },
+    externalChange: null as (() => void) | null,
     mutationRestart: null as ((kind: string) => Promise<void>) | null,
     setLLMSuccess: vi.fn(() => { order.push('llm-success-hook') }),
+    shutdownLLM: vi.fn(async () => {}),
     setLLMFailure: vi.fn(() => { order.push('llm-failure-hook') }),
     setEmbeddingSuccess: vi.fn(() => { order.push('embedding-success-hook') }),
     setEmbeddingFailure: vi.fn(() => { order.push('embedding-failure-hook') }),
@@ -102,7 +105,9 @@ vi.mock('@server/metabolism/worker-runtime-snapshot.js', () => ({
     allocate() { return ++this.revision }
   },
 }))
-vi.mock('@server/llm/client.js', () => ({ setLLMSuccessHook: mocks.setLLMSuccess }))
+vi.mock('@server/llm/client.js', () => ({
+  setLLMSuccessHook: mocks.setLLMSuccess, shutdownLLMClient: mocks.shutdownLLM, LLM_SHUTDOWN_GRACE_MS: 120_000,
+}))
 vi.mock('@server/llm/embedding.js', () => ({ setEmbeddingSuccessHook: mocks.setEmbeddingSuccess, setEmbeddingFailureHook: mocks.setEmbeddingFailure }))
 vi.mock('@server/graph/structure-holes.js', () => ({ setStructureHolesRunner: mocks.setStructureRunner }))
 vi.mock('@server/llm/cli/invocation-state.js', () => ({ reconcileCliRuntimeState: mocks.reconcile }))
@@ -134,11 +139,30 @@ vi.mock('../../client/electron/workers/metabolism-worker-generation-manager.js',
 vi.mock('../../client/electron/workers/metabolism-worker-startup-handoff.js', () => ({ createMetabolismWorkerStartupHandoffIssuer: mocks.createHandoff }))
 vi.mock('../../client/electron/workers/metabolism-worker-runtime-mutations.js', () => ({
   bindMetabolismWorkerRuntimeMutationRestart: mocks.bindMutation,
-  watchMetabolismWorkerExternalRuntimeSources: vi.fn(() => mocks.sourceWatcher),
+  watchMetabolismWorkerExternalRuntimeSources: vi.fn((_dir: string, changed: () => void) => {
+    mocks.externalChange = changed
+    return mocks.sourceWatcher
+  }),
 }))
 vi.mock('../../client/electron/ipc/llm-health.js', () => ({ applyMetabolismWorkerStatusMessage: mocks.applyStatus, clearMetabolismWorkerGenerationStatus: mocks.clearStatus }))
 
 const daemon = await import('../../client/electron/daemon.js')
+
+function mockWorkerStart(start: () => Promise<void>) {
+  const create = mocks.createManager.getMockImplementation()!
+  mocks.createManager.mockImplementationOnce(function (this: unknown, options: Record<string, unknown>) {
+    const manager = create.call(this, options)
+    manager.start.mockImplementationOnce(start)
+    return manager
+  })
+}
+
+function holdWorkerStart() {
+  let ready!: () => void
+  const blocked = new Promise<void>(resolve => { ready = resolve })
+  mockWorkerStart(() => blocked)
+  return ready
+}
 
 beforeEach(() => {
   for (const value of Object.values(mocks)) {
@@ -151,6 +175,7 @@ beforeEach(() => {
   mocks.mode.value = 'foreground'
   mocks.mode.listeners.clear()
   mocks.mutationRestart = null
+  mocks.externalChange = null
   mocks.db.pragma.mockClear()
   mocks.issuer.build.mockClear()
   mocks.issuer.invalidate.mockClear()
@@ -219,13 +244,28 @@ describe('Electron daemon Worker production path', () => {
     expect(daemon.getMetabolismWorkerDegradedReason()).toContain('source raced')
   })
 
+  it('still drains the obsolete Worker if acknowledging a settings mutation fails', async () => {
+    await daemon.startDaemon()
+    mocks.sourceWatcher.acknowledgeCurrent.mockImplementationOnce(() => { throw new Error('source raced') })
+    await expect(mocks.mutationRestart?.('config')).rejects.toThrow('source raced')
+    expect(mocks.managers[0].requestRestart).toHaveBeenCalledOnce()
+  })
+
+  it('contains a failed runtime revision write from the watcher and drains the obsolete Worker', async () => {
+    await daemon.startDaemon()
+    mocks.db.prepare.mockImplementationOnce(() => { throw new Error('database busy') })
+    expect(() => mocks.externalChange?.()).not.toThrow()
+    await vi.waitFor(() => expect(daemon.getMetabolismWorkerDegradedReason()).toContain('database busy'))
+    expect(mocks.managers[0].requestRestart).toHaveBeenCalledOnce()
+  })
+
   it('does not create a Worker when stop wins while initVec is pending', async () => {
-    let resolveInit: ((value: 'unavailable') => void) | null = null
+    let resolveInit!: (value: 'unavailable') => void
     mocks.initVec.mockImplementationOnce(() => new Promise(resolve => { resolveInit = resolve }))
     const starting = daemon.startDaemon()
     await Promise.resolve()
     const stopping = daemon.stopDaemon()
-    resolveInit?.('unavailable')
+    resolveInit('unavailable')
     await Promise.all([starting, stopping])
     expect(mocks.createHandoff).not.toHaveBeenCalled()
     expect(mocks.createManager).not.toHaveBeenCalled()
@@ -233,16 +273,87 @@ describe('Electron daemon Worker production path', () => {
   })
 
   it('continues shutdown cleanup when the in-flight startup rejects', async () => {
-    let rejectInit: ((error: Error) => void) | null = null
+    let rejectInit!: (error: Error) => void
     mocks.initVec.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectInit = reject }))
     const starting = daemon.startDaemon()
     await Promise.resolve()
     const stopping = daemon.stopDaemon()
-    rejectInit?.(new Error('init failed during shutdown'))
+    rejectInit(new Error('init failed during shutdown'))
     await expect(starting).rejects.toThrow('init failed during shutdown')
     await expect(stopping).resolves.toBeUndefined()
     expect(mocks.createManager).not.toHaveBeenCalled()
-    expect(mocks.closeDb).toHaveBeenCalled()
+    expect(mocks.closeDb).toHaveBeenCalledTimes(1)
+  })
+
+  it('forwards suspend and activity changes before Worker ready, then resumes once', async () => {
+    const ready = holdWorkerStart()
+    const starting = daemon.startDaemon()
+    await vi.waitFor(() => expect(mocks.managers).toHaveLength(1))
+    const manager = mocks.managers[0]
+    mocks.activity.state = 'idle'
+    for (const listener of mocks.activity.listeners) listener('idle')
+    mocks.mode.value = 'paused'
+    for (const listener of mocks.mode.listeners) listener('paused')
+    ready()
+    await starting
+    expect(manager.setScheduleContext).toHaveBeenLastCalledWith('paused', 'idle')
+    expect(manager.trigger).not.toHaveBeenCalled()
+    mocks.mode.value = 'background'
+    for (const listener of mocks.mode.listeners) listener('background')
+    expect(manager.trigger).toHaveBeenCalledExactlyOnceWith('resume')
+  })
+
+  it('pauses a starting Worker immediately on quit and drains owned resources once', async () => {
+    const ready = holdWorkerStart()
+    const starting = daemon.startDaemon()
+    await vi.waitFor(() => expect(mocks.managers).toHaveLength(1))
+    const manager = mocks.managers[0]
+    const stopping = daemon.stopDaemon()
+    const pausedBeforeReady = manager.setScheduleContext.mock.lastCall?.[0] === 'paused'
+    ready()
+    await Promise.all([starting, stopping])
+    expect(pausedBeforeReady).toBe(true)
+    expect(manager.shutdown).toHaveBeenCalledTimes(1)
+    expect(mocks.issuer.invalidate).toHaveBeenCalledTimes(1)
+    expect(mocks.stopSources).toHaveBeenCalledTimes(1)
+    expect(mocks.closeDb).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops the Worker while the main LLM drains and retains the DB through a failed drain', async () => {
+    await daemon.startDaemon()
+    let rejectLLM!: (reason: Error) => void
+    const llmDrain = new Promise<void>((_resolve, reject) => { rejectLLM = reject })
+    const stopping = daemon.stopDaemon(llmDrain)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(mocks.managers[0].shutdown).toHaveBeenCalledTimes(1)
+    expect(mocks.closeDb).not.toHaveBeenCalled()
+    rejectLLM(new Error('main LLM still active'))
+    await expect(stopping).rejects.toThrow('main LLM still active')
+    expect(mocks.closeDb).not.toHaveBeenCalled()
+    await daemon.stopDaemon(Promise.resolve())
+    expect(mocks.closeDb).toHaveBeenCalledTimes(1)
+  })
+
+  it('still waits for main LLM shutdown if quit precedes daemon startup', async () => {
+    await expect(daemon.stopDaemon(Promise.reject(new Error('main drain failed')))).rejects.toThrow('main drain failed')
+    expect(mocks.closeDb).not.toHaveBeenCalled()
+  })
+
+  it('transfers DB cleanup to quit when shutdown begins during startup rollback', async () => {
+    let finishRollback!: () => void
+    let finishLLM!: () => void
+    mocks.createHandoff.mockImplementationOnce(() => { throw new Error('invalid handoff') })
+    mocks.stopSources.mockReturnValueOnce(new Promise<void>(resolve => { finishRollback = resolve }))
+    const starting = daemon.startDaemon()
+    await vi.waitFor(() => expect(mocks.stopSources).toHaveBeenCalledOnce())
+    const stopping = daemon.stopDaemon(new Promise<void>(resolve => { finishLLM = resolve }))
+    finishRollback()
+    await expect(starting).rejects.toThrow('invalid handoff')
+    const closedEarly = mocks.closeDb.mock.calls.length
+    finishLLM()
+    await stopping
+    expect(closedEarly).toBe(0)
+    expect(mocks.closeDb).toHaveBeenCalledTimes(1)
   })
 
   it('forwards activity, mode, resume and immediate triggers to the current generation', async () => {
@@ -295,12 +406,7 @@ describe('Electron daemon Worker production path', () => {
   })
 
   it('rolls back daemon-owned resources when Worker startup fails', async () => {
-    const original = mocks.createManager.getMockImplementation()
-    mocks.createManager.mockImplementationOnce(function (this: unknown, options: Record<string, unknown>) {
-      const manager = original!.call(this, options) as (typeof mocks.managers)[number]
-      manager.start.mockRejectedValueOnce(new Error('ready failed'))
-      return manager
-    })
+    mockWorkerStart(async () => { throw new Error('ready failed') })
     await expect(daemon.startDaemon()).rejects.toThrow('ready failed')
     expect(mocks.issuer.invalidate).toHaveBeenCalledTimes(1)
     expect(mocks.stopSources).toHaveBeenCalledTimes(1)
@@ -326,6 +432,29 @@ describe('Electron daemon Worker production path', () => {
     await daemon.stopDaemon()
     expect(mocks.closeDb).toHaveBeenCalledTimes(1)
   })
+
+  it('does not lose an unfinished source drain when quit is retried after the deadline', async () => {
+    vi.useFakeTimers()
+    let release!: () => void
+    const drain = new Promise<void>(resolve => { release = resolve })
+    mocks.stopSources.mockReturnValueOnce(drain)
+    try {
+      await daemon.startDaemon()
+      const first = expect(daemon.stopDaemon()).rejects.toThrow('note source shutdown timed out')
+      await vi.advanceTimersByTimeAsync(10_001)
+      await first
+      const retry = daemon.stopDaemon()
+      await vi.advanceTimersByTimeAsync(1)
+      const closedEarly = mocks.closeDb.mock.calls.length
+      release()
+      await retry
+      expect(closedEarly).toBe(0)
+      expect(mocks.closeDb).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+      vi.useRealTimers()
+    }
+  })
 })
 
 it('bootstrap commissioning starts neither memory workers nor note watchers; normal restart resumes', async () => {
@@ -341,3 +470,44 @@ it('bootstrap commissioning starts neither memory workers nor note watchers; nor
     expect(mocks.createManager).toHaveBeenCalledTimes(1);
   } finally { process.argv = previous; await daemon.stopDaemon(); }
 });
+
+it('before-quit starts both grace periods immediately and waits for both before closing client SQLite', async () => {
+  const app = Object.assign(new EventEmitter(), {
+    whenReady: () => new Promise<void>(() => {}), requestSingleInstanceLock: () => true, quit: vi.fn(),
+  })
+  const closeClientDb = vi.fn()
+  const electron = { app, BrowserWindow: { getAllWindows: () => [] } }
+  vi.doMock('electron', () => electron)
+  vi.doMock('../../client/node_modules/electron/index.js', () => electron)
+  vi.doMock('../../client/electron/protocol-registration.js', () => ({ shouldRegisterProtocolHandler: () => false }))
+  vi.doMock('../../client/electron/ui-audit.js', () => ({ resolveUiAuditRoot: () => null }))
+  vi.doMock('../../client/electron/db.js', () => ({ closeClientDb }))
+  vi.doMock('../../client/electron/ipc/index.js', () => ({}))
+  vi.doMock('../../client/electron/agent-integration/production-service.js', () => ({ stopProductionAgentIntegrationRuntime: vi.fn() }))
+  vi.doMock('../../client/electron/data-watcher.js', () => ({ stopDataWatcher: vi.fn() }))
+  vi.doMock('../../client/electron/cloud/sync-client.js', () => ({ destroySyncClient: vi.fn() }))
+  vi.doMock('../../client/electron/runtime/shim-writer.js', () => ({}))
+  vi.doMock('../../client/electron/runtime/plugin-self-heal.js', () => ({}))
+  vi.doMock('../../client/electron/updater/index.js', () => ({}))
+  vi.doMock('../../client/electron/updater/scheduler.js', () => ({}))
+  vi.doMock('../../client/electron/i18n.js', () => ({}))
+  vi.doMock('../../client/electron/app-language.js', () => ({}))
+  vi.stubGlobal('process', Object.create(process, { on: { value: vi.fn() } }))
+  let finishLLM!: () => void
+  mocks.shutdownLLM.mockReturnValueOnce(new Promise<void>(resolve => { finishLLM = resolve }))
+  try {
+    await daemon.startDaemon()
+    await import('../../client/electron/main.js')
+    app.emit('before-quit', { preventDefault: vi.fn() })
+    await vi.waitFor(() => expect(mocks.shutdownLLM).toHaveBeenCalledWith({ graceMs: 120_000 }))
+    expect(mocks.managers[0].shutdown).toHaveBeenCalledOnce()
+    expect(mocks.closeDb).not.toHaveBeenCalled()
+    expect(closeClientDb).not.toHaveBeenCalled()
+    finishLLM()
+    await vi.waitFor(() => expect(app.quit).toHaveBeenCalledOnce())
+    expect(mocks.closeDb).toHaveBeenCalledBefore(closeClientDb)
+  } finally {
+    finishLLM()
+    vi.unstubAllGlobals()
+  }
+})

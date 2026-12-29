@@ -36,21 +36,12 @@ export async function loadProModules(ctx: PluginContext): Promise<void> {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') {
-        // 关键: MODULE_NOT_FOUND 有两种来源,必须区分:
-        //   (a) mod.path 本身不存在 → 开源版,静默跳过
-        //   (b) Pro 模块存在,但它 import 的某个依赖解析失败 → 真 bug,必须抛
-        // 之前一刀切吞掉会让开发者在 Pro 仓库里重构 import 时看不到失败。
-        //
-        // 修复(2026-05-09):历史按 `mod.path`(相对 `../pro/cloud-sync/index.js`)
-        // 子串匹配,但 ESM `ERR_MODULE_NOT_FOUND` message/url 都是绝对路径,
-        // `../` 前缀不会出现在错误信息里 → `includes` 永远 false → 开源版无
-        // pro/ 时启动直接抛错。改用 `pro/<name>/index.js` 子串匹配,绝对路径
-        // 中也包含此段。
-        const msg = String((err as Error).message ?? '');
-        const url = String((err as { url?: string }).url ?? '');
-        const proPathSegment = `pro/${mod.name}/index.js`;
-        const isSelfMissing =
-          msg.includes(proPathSegment) || url.includes(proPathSegment);
+        // Node 的 ESM 错误也会在 imported from 后列出导入方，CJS 则附加
+        // Require stack。只匹配缺失目标，否则会吞掉由插件入口直接导入的依赖错误。
+        const { message, url } = err as Error & { url?: string };
+        const missing = url || String(message ?? '').split(/ imported from |\r?\n/u, 1)[0];
+        const isSelfMissing = missing.replaceAll('\\', '/').replace(/['"]$/u, '')
+          .endsWith(`/pro/${mod.name}/index.js`);
         if (isSelfMissing) {
           log.debug(`Pro 模块未安装,跳过: ${mod.name}`);
         } else {

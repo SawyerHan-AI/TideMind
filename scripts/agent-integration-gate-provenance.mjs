@@ -92,6 +92,12 @@ function assertNoBuildEnvironmentFiles(repoRoot) {
   }
 }
 
+// Match the existing en_US CI receipts regardless of the operator's locale.
+const manifestCollator = new Intl.Collator('en-US')
+function compareManifestPaths(left, right) {
+  return manifestCollator.compare(left.relative, right.relative)
+}
+
 function collectRegularFiles(repoRoot, roots, excludedRoots = []) {
   const files = []
   const excluded = excludedRoots.map(root => path.resolve(repoRoot, root))
@@ -105,21 +111,20 @@ function collectRegularFiles(repoRoot, roots, excludedRoots = []) {
       return
     }
     if (!stat.isFile()) throw new Error(`gate provenance requires a regular file: ${absolute}`)
-    files.push(absolute)
+    files.push({ absolute, relative: normalizedRelative(repoRoot, absolute) })
   }
   for (const root of roots) {
     const absolute = path.join(repoRoot, root)
     if (!fs.existsSync(absolute)) throw new Error(`gate provenance input is missing: ${root}`)
     visit(absolute)
   }
-  return files.sort((left, right) => normalizedRelative(repoRoot, left).localeCompare(normalizedRelative(repoRoot, right)))
+  return files.sort(compareManifestPaths)
 }
 
 function physicalManifest(repoRoot, roots, excludedRoots = []) {
   const files = collectRegularFiles(repoRoot, roots, excludedRoots)
   const hash = crypto.createHash('sha256')
-  for (const absolute of files) {
-    const relative = normalizedRelative(repoRoot, absolute)
+  for (const { absolute, relative } of files) {
     const mode = normalizedExecutableMode(fs.lstatSync(absolute))
     const contentHash = crypto.createHash('sha256').update(fs.readFileSync(absolute)).digest('hex')
     hash.update(relative).update('\0').update(mode).update('\0').update(contentHash).update('\n')
@@ -145,15 +150,15 @@ function trackedSourceEntries(repoRoot, sourceCommit, roots) {
     }
     entries.push({ mode, objectId, relative })
   }
-  entries.sort((left, right) => left.relative.localeCompare(right.relative))
+  entries.sort(compareManifestPaths)
   if (entries.length === 0) throw new Error('Agent Integration source tree is empty')
   return entries
 }
 
 function assertExactTrackedSource(repoRoot, sourceCommit, roots, excludedRoots = []) {
   const tracked = trackedSourceEntries(repoRoot, sourceCommit, roots)
-  const physical = collectRegularFiles(repoRoot, roots, excludedRoots).map(absolute => ({
-    relative: normalizedRelative(repoRoot, absolute),
+  const physical = collectRegularFiles(repoRoot, roots, excludedRoots).map(({ absolute, relative }) => ({
+    relative,
     mode: normalizedExecutableMode(fs.lstatSync(absolute)),
   }))
   const physicalPaths = physical.map(entry => entry.relative)
@@ -228,6 +233,10 @@ export function verifyAgentIntegrationExactSource({
   }
 }
 
+/**
+ * @param {{repoRoot: string, expectedCommit?: string | null, requireClean?: boolean,
+ *    sourceRoots?: string[], sourceExcludedRoots?: string[], buildRoots?: string[]}} options
+ */
 export function captureAgentIntegrationGateProvenance({
   repoRoot,
   expectedCommit = null,

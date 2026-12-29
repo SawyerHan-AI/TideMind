@@ -145,6 +145,7 @@ export async function importVersionHistory(
   db: Database.Database,
   graphRoot: string,
   fileToNodeIds: Map<string, string[]>,
+  signal?: AbortSignal,
 ): Promise<number> {
   const repo = new SqliteRepository(db);
   const groups = scanVersionFiles(graphRoot);
@@ -153,6 +154,7 @@ export async function importVersionHistory(
   let totalImported = 0;
 
   for (const [key, versions] of groups) {
+    signal?.throwIfAborted();
     const deduped = deduplicateVersions(versions);
     if (deduped.length === 0) continue;
 
@@ -176,6 +178,7 @@ export async function importVersionHistory(
     const versionNodeIds: string[] = [];
 
     for (const v of deduped) {
+      signal?.throwIfAborted();
       try {
         const preprocessed = preprocessFile(v.absPath, graphRoot);
         if (!preprocessed || !preprocessed.cleanContent.trim()) continue;
@@ -211,6 +214,7 @@ export async function importVersionHistory(
       }
     }
 
+    signal?.throwIfAborted();
     if (versionNodeIds.length === 0) continue;
 
     // 建立版本链：v1 → v2 → v3 → ... → current

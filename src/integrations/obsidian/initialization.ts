@@ -20,9 +20,9 @@ import { walkMdFiles } from './preprocessor.js';
 import { classifyFiles, buildInDegreeMap } from './classifier.js';
 import { inferPageDates } from './time-inference.js';
 import { readVaultConfig, getExcludedDirs } from './vault-config.js';
-import { ensureSyncSchema, setFileState, getFileState, computeFileHash, markFullScanCompleted, resetFullScanState } from './sync-state.js';
+import { ensureSyncSchema, getFileState, computeFileHash, markFullScanCompleted, resetFullScanState } from './sync-state.js';
 import { digest } from '../../tools/digest.js';
-import { refreshObsidianLinks, clearDanglingTagCache } from './explicit-links.js';
+import { refreshObsidianLinks } from './explicit-links.js';
 export { clearDanglingTagCache } from './explicit-links.js';
 import { processFileQueue, getImportProgress } from './queue.js';
 
@@ -127,8 +127,6 @@ export async function runInitialization(
     }
   };
 
-  // 清空模块级悬空 tag 缓存，防止跨 vault / 跨轮次指向错误节点
-  clearDanglingTagCache();
   clearTagNodeCache();
 
   reloadConfig();
@@ -216,8 +214,6 @@ export async function runInitialization(
         ).get(id));
         if (!live) throw new Error('断点记录关联节点已失效，需要重新扫描恢复');
         if (hash !== existingState.content_hash) {
-          // 即使编辑器保留 mtime/size，也不能由增量快路径跳过已确认变化。
-          setFileState(db, { ...existingState, mtime: -1, size: -1 }, sourceId);
           await processFileQueue(db, [file.absPath], vaultRoot, { concurrency: 1, refreshLinks: false }, sourceId, () => signal.aborted);
           checkAborted();
           if (getImportProgress(sourceId).failedFiles > 0) throw new Error('断点文件更新失败');

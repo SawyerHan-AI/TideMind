@@ -8,6 +8,7 @@
 // ============================================================
 
 import crypto from 'node:crypto';
+import type { Stats } from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { FileSyncState } from './types.js';
@@ -45,7 +46,8 @@ export function ensureSyncSchema(db: Database.Database): void {
     const tableInfo = db.prepare("PRAGMA table_info(obsidian_sync)").all() as Array<{ name: string; pk: number }>;
     const pkColumns = tableInfo.filter(c => c.pk > 0).map(c => c.name);
     // 仅当主键只有 file_path 时才迁移
-    if (pkColumns.length === 1 && pkColumns[0] === 'file_path') {
+    const rebuild = pkColumns.length === 1 && pkColumns[0] === 'file_path';
+    if (rebuild) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS obsidian_sync_v2 (
           file_path TEXT NOT NULL,
@@ -67,6 +69,10 @@ export function ensureSyncSchema(db: Database.Database): void {
       db.exec('DROP TABLE obsidian_sync');
       db.exec('ALTER TABLE obsidian_sync_v2 RENAME TO obsidian_sync');
     }
+    // Older checkpoints have no generation proof. Validate once on the next scan.
+    if (rebuild || !tableInfo.some(column => column.name === 'verified_stamp')) {
+      db.exec('ALTER TABLE obsidian_sync ADD COLUMN verified_stamp TEXT');
+    }
   })();
 
   log.debug('同步表 obsidian_sync 已就绪');
@@ -82,8 +88,10 @@ export function getFileState(
 ): FileSyncState | null {
   const row = db.prepare('SELECT * FROM obsidian_sync WHERE file_path = ? AND source_id = ?').get(filePath, sourceId ?? '__default__') as Record<string, unknown> | undefined;
 
-  if (!row) return null;
+  return row ? decodeFileState(row) : null;
+}
 
+function decodeFileState(row: Record<string, unknown>): FileSyncState {
   return {
     file_path: row.file_path as string,
     content_hash: row.content_hash as string,
@@ -92,31 +100,17 @@ export function getFileState(
     last_synced: row.last_synced as string,
     node_ids: row.node_ids ? JSON.parse(row.node_ids as string) : [],
     segment_hashes: row.segment_hashes ? JSON.parse(row.segment_hashes as string) : [],
+    verified_stamp: typeof row.verified_stamp === 'string' ? row.verified_stamp : undefined,
   };
 }
 
-/**
- * 批量加载所有同步状态（启动时使用）
- */
-export function getAllFileStates(
-  db: Database.Database,
-  sourceId?: string,
-): Map<string, FileSyncState> {
-  const rows = db.prepare('SELECT * FROM obsidian_sync WHERE source_id = ?').all(sourceId ?? '__default__') as Array<Record<string, unknown>>;
+export function getAllFileStates(db: Database.Database, sourceId?: string): Map<string, FileSyncState> {
+  const rows = db.prepare('SELECT * FROM obsidian_sync WHERE source_id = ?').iterate(sourceId ?? '__default__');
   const map = new Map<string, FileSyncState>();
-
   for (const row of rows) {
-    map.set(row.file_path as string, {
-      file_path: row.file_path as string,
-      content_hash: row.content_hash as string,
-      mtime: row.mtime as number,
-      size: row.size as number,
-      last_synced: row.last_synced as string,
-      node_ids: row.node_ids ? JSON.parse(row.node_ids as string) : [],
-      segment_hashes: row.segment_hashes ? JSON.parse(row.segment_hashes as string) : [],
-    });
+    const state = decodeFileState(row as Record<string, unknown>);
+    map.set(state.file_path, state);
   }
-
   return map;
 }
 
@@ -130,8 +124,8 @@ export function setFileState(
 ): void {
   db.prepare(`
     INSERT OR REPLACE INTO obsidian_sync
-    (file_path, content_hash, mtime, size, last_synced, node_ids, source_id, segment_hashes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    (file_path, content_hash, mtime, size, last_synced, node_ids, source_id, segment_hashes, verified_stamp)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     state.file_path,
     state.content_hash,
@@ -141,6 +135,7 @@ export function setFileState(
     JSON.stringify(state.node_ids),
     sourceId ?? '__default__',
     JSON.stringify(state.segment_hashes ?? []),
+    state.verified_stamp ?? null,
   );
 }
 
@@ -209,21 +204,63 @@ export function markFullScanCompleted(db: Database.Database, sourceId?: string):
  */
 export function resetFullScanState(db: Database.Database, sourceId?: string): void {
   const key = sourceId ? `obsidian_full_scan_completed_${sourceId}` : 'obsidian_full_scan_completed';
-  db.prepare(
-    'DELETE FROM metadata WHERE key = ?',
-  ).run(key);
+  db.transaction(() => {
+    db.prepare('DELETE FROM metadata WHERE key = ?').run(key);
+    db.prepare('UPDATE obsidian_sync SET verified_stamp = NULL WHERE source_id = ? AND verified_stamp IS NOT NULL')
+      .run(sourceId ?? '__default__');
+  })();
   log.info('全量扫描状态已重置');
 }
 
 // --- 变更检测 ---
 
-/**
- * 检查文件是否需要重新处理
- *
- * 两步快速检测：
- * 1. 比较 mtime + size（零 I/O）
- * 2. mtime 不同时才读取文件计算 hash
- */
+// mtime can be preserved by a sync client. Reuse a verified hash only for
+// the same inode and high-resolution change time. Coarse clocks fall back to IO.
+function fileStamp(stat: Stats): string | undefined {
+  const { dev, ino, birthtimeMs, ctimeMs, mtimeMs, size } = stat;
+  if (!ino || !Number.isFinite(ctimeMs) || ctimeMs % 1000 === 0) return undefined;
+  return [dev, ino, birthtimeMs, ctimeMs, mtimeMs, size].join(':');
+}
+
+export async function collectVaultChanges(
+  db: Database.Database,
+  vaultRoot: string,
+  files: Map<string, { file: string; stat: Stats }>,
+  states: Map<string, FileSyncState>,
+  sourceId: string | undefined,
+  stopped: () => boolean,
+): Promise<{ changed: string[]; complete: boolean }> {
+  const changed: string[] = [];
+  const validated: Array<[string, string, string]> = [];
+  let complete = true;
+  let deadline = performance.now() + 8;
+  for (const [relPath, { file, stat }] of files) {
+    const state = states.get(relPath);
+    if (!state) { changed.push(file); continue; }
+    const stamp = fileStamp(stat);
+    if (stamp && stamp === state.verified_stamp) continue;
+    const hash = computeFileHash(file, vaultRoot);
+    if (hash === null) complete = false;
+    else if (hash !== state.content_hash) changed.push(file);
+    else if (stamp) validated.push([stamp, relPath, hash]);
+
+    if (performance.now() >= deadline) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (stopped()) return { changed: [], complete: false };
+      deadline = performance.now() + 8;
+    }
+  }
+  if (validated.length && !stopped()) {
+    const update = db.prepare(`UPDATE obsidian_sync SET verified_stamp = ?
+      WHERE file_path = ? AND content_hash = ? AND source_id = ?`);
+    db.transaction(() => {
+      for (const row of validated) update.run(...row, sourceId ?? '__default__');
+    })();
+  }
+  return { changed, complete };
+}
+
+/** 同步工具可能保留 mtime 并等长改写正文。只以安全读取的内容摘要判定是否改变。 */
 export function isFileChanged(
   filePath: string,
   syncState: FileSyncState | null,
@@ -235,13 +272,6 @@ export function isFileChanged(
 
   if (!syncState) return true; // 新文件
 
-  // Step 1: mtime + size 快速比较
-  const mtime = Math.floor(stat.mtimeMs);
-  if (mtime === syncState.mtime && stat.size === syncState.size) {
-    return false;
-  }
-
-  // Step 2: hash 比较（处理 mtime 漂移但内容未变的情况）
   const hash = computeFileHash(filePath, vaultRoot);
   if (hash === null) return false;
   return hash !== syncState.content_hash;
@@ -287,14 +317,13 @@ export function computeSegmentHash(content: string): string {
  *
  * 用于消除 TOCTOU:processOneFile 在预处理时抓 snapshot,digest(分钟级 LLM)期间
  * 用户若编辑文件,写回 sync state 的 mtime/size 必须来自被 digest 的那份内容,而不是
- * digest 后重读的新值——否则下次 isFileChanged 的 mtime+size 快速路径会直接短路,
- * hash 比对走不到,这次编辑永久丢失。
+ * digest 后重读的新值，避免进度中记录的文件信息与内容摘要不一致。
  *
  * dataless 返回 null(调用方应据此跳过写 state)。
  */
-export function getFileStat(filePath: string): { mtime: number; size: number } | null {
+export function getFileStat(filePath: string): { mtime: number; size: number; verified_stamp?: string } | null {
   const stat = safeStatSync(filePath);
   if (!stat) return null;
   if (isDataless(stat)) return null; // dataless：当作没有可用 stat（调用方应跳过写 state）
-  return { mtime: Math.floor(stat.mtimeMs), size: stat.size };
+  return { mtime: Math.floor(stat.mtimeMs), size: stat.size, verified_stamp: fileStamp(stat) };
 }

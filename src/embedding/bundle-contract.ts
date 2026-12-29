@@ -105,14 +105,20 @@ export function decodeVector(encoded: string, dimensions: number): Float32Array 
 function bundleChecksum(bundle: Omit<VectorBundle, 'checksum'>): string { return hash(canonical(bundle)); }
 
 /** Validate against current node input, not merely self-consistent client metadata. */
-export function validateVectorBundle(value: unknown, node: { id: string; content: string; title?: string | null }): VectorBundle {
+export function validateVectorBundle(
+  value: unknown,
+  node: { id: string; content: string; title?: string | null },
+  options?: { acceptLegacySegments: boolean },
+): VectorBundle {
   const b = record(value);
   keys(b, ['version','nodeId','inputHash','profile','profileId','segments','checksum']);
-  if (b.version !== 1 || !boundedText(b.nodeId, 256) || b.nodeId !== node.id
-    || b.inputHash !== nodeEmbeddingInputHash(node.content, node.title)) invalid('node input');
+  if (b.version !== 1 || !boundedText(b.nodeId, 256) || b.nodeId !== node.id) invalid('node input');
+  const legacy = b.inputHash !== nodeEmbeddingInputHash(node.content, node.title);
+  if (legacy && (!options?.acceptLegacySegments
+    || b.inputHash !== nodeEmbeddingInputHash(node.content, node.title, true))) invalid('node input');
   const profile = validateEmbeddingProfile(b.profile);
   if (b.profileId !== embeddingProfileId(profile)) invalid('profile checksum');
-  const expected = segmentForEmbedding(nodeEmbeddingInput(node.content, node.title));
+  const expected = segmentForEmbedding(nodeEmbeddingInput(node.content, node.title), legacy);
   if (!Array.isArray(b.segments) || !expected.length || expected.length > VECTOR_CACHE_LIMITS.segments
     || b.segments.length !== expected.length) invalid('segment completeness');
   if (b.segments.length * profile.dimensions * 4 > VECTOR_CACHE_LIMITS.vectorBytes) invalid('vector byte limit');

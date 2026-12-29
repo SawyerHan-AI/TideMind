@@ -13,7 +13,11 @@ vi.mock('../../src/strategy/loader.js', () => ({
 }));
 
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ensureSchema, CURRENT_SCHEMA_VERSION } from '../../src/db/schema.js';
+import { ensureVectorCacheSchema } from '../../src/db/vector-cache-schema.js';
 
 function freshDb(): Database.Database {
   return new Database(':memory:');
@@ -156,7 +160,174 @@ function makeLegacyEmptyDb(): Database.Database {
   return db;
 }
 
-describe('ensureSchema 旧空库判定', () => {
+// 保留当时真实缺列状态，仅把新库的版本号改小无法覆盖建索引时的失败。
+function makeEarlyDb(version: 5 | 6 | 16): Database.Database {
+  const db = makeLegacyEmptyDb();
+  db.exec(`
+    ALTER TABLE nodes ADD COLUMN specificity REAL DEFAULT 0.5;
+    ALTER TABLE nodes ADD COLUMN subjectivity REAL DEFAULT 0.5;
+    ALTER TABLE nodes ADD COLUMN actuality REAL DEFAULT 0.5;
+    ALTER TABLE nodes ADD COLUMN is_crystal INTEGER DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN is_tag INTEGER DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN is_meta INTEGER DEFAULT 0;
+    INSERT INTO nodes (id, type, content, project, created)
+      VALUES ('a', 'fact', 'recovered note', 'work', '2025-01-01'), ('b', 'fact', 'other note', NULL, '2025-01-02');
+    INSERT INTO links (id, from_id, to_id, relation, created) VALUES ('ab', 'a', 'b', '[]', '2025-01-03');
+  `);
+  if (version >= 6) {
+    db.exec(`UPDATE nodes SET tags='["work"]' WHERE id='a'; ALTER TABLE nodes DROP COLUMN project;`);
+  }
+  if (version >= 7) {
+    db.exec(`
+      ALTER TABLE nodes ADD COLUMN is_superseded INTEGER DEFAULT 0;
+      ALTER TABLE nodes ADD COLUMN title TEXT;
+      ALTER TABLE nodes ADD COLUMN source_device TEXT DEFAULT 'local';
+    `);
+  }
+  db.prepare("INSERT INTO metadata VALUES ('schema_version', ?)").run(String(version));
+  return db;
+}
+
+describe('ensureSchema 早期数据库迁移', () => {
+  beforeEach(() => {
+    // v8/v9 可能会读写旧配置，必须与本机配置隔离。
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind-legacy-'));
+    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(home);
+    return () => {
+      homedir.mockRestore();
+      fs.rmSync(home, { recursive: true, force: true });
+    };
+  });
+
+  it.each([5, 6, 16] as const)('v%i 缺少后续列时先迁移再建索引，并保留历史记录', version => {
+    const db = makeEarlyDb(version);
+    try {
+      ensureSchema(db);
+      ensureSchema(db);
+      expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+      expect(db.prepare("SELECT tags, updated FROM nodes WHERE id='a'").get()).toEqual({ tags: '["work"]', updated: '2025-01-01' });
+      expect(db.prepare("SELECT updated FROM links WHERE id='ab'").pluck().get()).toBe('2025-01-03');
+      expect(getIndexNames(db)).toContain('idx_nodes_active_updated');
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+    } finally { db.close(); }
+  });
+
+  it.each([false, true])('旧 v6 中断后从 nodes_new 恢复节点和关联，之前已补空 nodes 表 %s', hasEmptyNodes => {
+    const db = makeEarlyDb(6);
+    try {
+      // 模拟旧实现完成拷贝并删除旧表，links 的外键仍然引用 nodes。
+      db.exec(`
+        PRAGMA foreign_keys = OFF;
+        PRAGMA legacy_alter_table = ON;
+        ALTER TABLE nodes RENAME TO nodes_new;
+        PRAGMA legacy_alter_table = OFF;
+        UPDATE metadata SET value = '5' WHERE key = 'schema_version';
+      `);
+      if (hasEmptyNodes) {
+        // 旧的重试逻辑可能已执行新库 DDL，却在执行 v6 前再次中断。
+        const fresh = freshDb();
+        try {
+          ensureSchema(fresh);
+          db.exec(fresh.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='nodes'").pluck().get() as string);
+        } finally { fresh.close(); }
+      }
+      ensureSchema(db);
+      expect(db.prepare('SELECT id FROM nodes ORDER BY id').pluck().all()).toEqual(['a', 'b']);
+      expect(db.prepare("SELECT content FROM nodes_fts WHERE nodes_fts MATCH 'recovered'").pluck().get()).toBe('recovered note');
+      expect(db.prepare('SELECT from_id, to_id FROM links').all()).toEqual([{ from_id: 'a', to_id: 'b' }]);
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+      expect(getTableNames(db)).not.toContain('nodes_new');
+      expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    } finally { db.close(); }
+  });
+
+  it('v17 旧版升级先装过新触发器，重试时仍可完成历史数据回填', () => {
+    const db = makeEarlyDb(16);
+    try {
+      db.exec(`
+        ALTER TABLE nodes ADD COLUMN updated TEXT;
+        ALTER TABLE links ADD COLUMN updated TEXT;
+        UPDATE nodes SET updated=created, version=3;
+        UPDATE links SET updated=created;
+        UPDATE metadata SET value='17' WHERE key='schema_version';
+      `);
+      ensureVectorCacheSchema(db);
+      ensureSchema(db);
+      expect(db.prepare("SELECT edit_seq, updated FROM nodes WHERE id='a'").get()).toEqual({ edit_seq: 3, updated: '2025-01-01' });
+      expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    } finally { db.close(); }
+  });
+
+  it('v6 重建失败回滚节点、字段与版本，恢复外键后可以重试', () => {
+    const db = makeEarlyDb(5);
+    const exec = db.exec.bind(db);
+    const failure = vi.spyOn(db, 'exec').mockImplementation(sql => {
+      if (sql.includes('ALTER TABLE nodes_new RENAME TO nodes')) throw new Error('rename failed');
+      return exec(sql);
+    });
+    try {
+      expect(() => ensureSchema(db)).toThrow('rename failed');
+      failure.mockRestore();
+      expect(getSchemaVersion(db)).toBe(5);
+      expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+      expect(db.prepare("SELECT project, tags FROM nodes WHERE id='a'").get()).toEqual({ project: 'work', tags: null });
+      ensureSchema(db);
+      expect(db.prepare("SELECT tags FROM nodes WHERE id='a'").pluck().get()).toBe('["work"]');
+      expect(db.pragma('foreign_key_check')).toEqual([]);
+    } finally { failure.mockRestore(); db.close(); }
+  });
+
+  it('v6 两表都存在时保留有差异的副本，同内容的未完成副本可安全重建', () => {
+    const db = makeEarlyDb(5);
+    try {
+      db.exec("CREATE TABLE nodes_new AS SELECT * FROM nodes WHERE id='a'; UPDATE nodes_new SET content='other copy'");
+      expect(() => ensureSchema(db)).toThrow(/nodes_new/);
+      expect(getSchemaVersion(db)).toBe(5);
+      expect(db.prepare("SELECT content FROM nodes WHERE id='a'").pluck().get()).toBe('recovered note');
+      expect(db.prepare("SELECT content FROM nodes_new WHERE id='a'").pluck().get()).toBe('other copy');
+      db.exec("UPDATE nodes_new SET content='recovered note'");
+      ensureSchema(db);
+      expect(db.prepare('SELECT id FROM nodes ORDER BY id').pluck().all()).toEqual(['a', 'b']);
+      expect(getSchemaVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    } finally { db.close(); }
+  });
+
+  it('未带版本且已有项目的旧库可在没有全文索引时迁移', () => {
+    const db = makeLegacyEmptyDb();
+    try {
+      db.exec("INSERT INTO nodes(id,type,content,project,created) VALUES ('legacy','fact','original','work','2025-01-01')");
+      ensureSchema(db);
+      expect(db.prepare("SELECT tags FROM nodes_fts WHERE nodes_fts MATCH 'original'").pluck().get()).toBe('["work"]');
+    } finally { db.close(); }
+  });
+
+  it('旧版已预加 updated 且留下空 FTS 时，仍从项目字段和旧标签恢复', () => {
+    const db = makeLegacyEmptyDb();
+    try {
+      db.exec(`
+        ALTER TABLE nodes ADD COLUMN title TEXT;
+        ALTER TABLE nodes ADD COLUMN is_crystal INTEGER DEFAULT 0;
+        ALTER TABLE nodes ADD COLUMN is_tag INTEGER DEFAULT 0;
+        ALTER TABLE nodes ADD COLUMN is_meta INTEGER DEFAULT 0;
+        ALTER TABLE nodes ADD COLUMN is_superseded INTEGER DEFAULT 0;
+        ALTER TABLE nodes ADD COLUMN updated TEXT;
+        INSERT INTO nodes(id,type,content,project,tags,created) VALUES
+          ('old','fact','original','work','"personal"','2025-01-01'),
+          ('more','fact','additional','study','null','2025-01-02');
+        CREATE VIRTUAL TABLE nodes_fts USING fts5(title,content,tags,content=nodes,content_rowid=rowid);
+        CREATE TRIGGER nodes_au AFTER UPDATE OF title, content, tags ON nodes BEGIN
+          INSERT INTO nodes_fts(nodes_fts,rowid,title,content,tags) VALUES('delete',old.rowid,old.title,old.content,old.tags);
+        END;
+      `);
+      ensureSchema(db);
+      expect(db.prepare('SELECT id, tags FROM nodes ORDER BY id').all()).toEqual([
+        { id: 'more', tags: '["study"]' },
+        { id: 'old', tags: '["personal","work"]' },
+      ]);
+      db.exec("INSERT INTO nodes_fts(nodes_fts, rank) VALUES ('integrity-check', 1)");
+    } finally { db.close(); }
+  });
+
   it('旧空库（缺 updated 列、0 行、无 schema_version）会跑全量 migration 而非被盖戳', () => {
     const db = makeLegacyEmptyDb();
     expect(getSchemaVersion(db)).toBe(-1);
@@ -183,11 +354,20 @@ describe('ensureSchema 旧空库判定', () => {
     }).not.toThrow();
   });
 
+  it('新建和同版本修复均补齐 Notion 同步表，重复打开不重置内容', () => {
+    const current = freshDb();
+    try {
+      ensureSchema(current);
+      current.exec("INSERT INTO notion_sync(page_id,source_id,content_hash,last_edited_time,last_synced) VALUES ('p','source','a','2026','2026')");
+      current.exec('DROP TABLE notion_pending_relations');
+      ensureSchema(current);
+      expect(current.prepare('SELECT page_id FROM notion_sync').pluck().all()).toEqual(['p']);
+      expect(current.prepare('SELECT * FROM notion_pending_relations').all()).toEqual([]);
+      expect(current.prepare("SELECT name FROM sqlite_master WHERE name='idx_notion_pending_target'").get()).toBeDefined();
+    } finally { current.close(); }
+  });
+
   it('全量 migration 后含全新库的所有表（表集合为超集）', () => {
-    // 注意：不能要求"完全相等"。notion_sync / notion_pending_relations 由
-    // migration v11 创建但从未进 SCHEMA_SQL、也无后续 migration DROP，所以任何
-    // 走过全量 migration 的库(含真实老用户升级库)都比全新库多这两张表——这是
-    // 框架既有的 fresh-vs-migrated 漂移,与本修复无关。这里只断言"超集 + 版本对齐"。
     const legacy = makeLegacyEmptyDb();
     ensureSchema(legacy);
     const fresh = freshDb();
@@ -295,6 +475,28 @@ describe('索引', () => {
 // ===== FTS =====
 
 describe('FTS5', () => {
+  it.each([
+    'DROP TABLE nodes_fts',
+    'DROP TRIGGER nodes_ai',
+    "INSERT INTO nodes_fts(nodes_fts) VALUES ('delete-all')",
+  ])('同版本缺失全文索引或同步触发器时恢复存量笔记搜索及后续编辑，%s', drop => {
+    const db = freshDb();
+    try {
+      ensureSchema(db);
+      db.exec("INSERT INTO nodes (id, type, content, created) VALUES ('first', 'fact', 'original', '2025-01-01')");
+      db.exec(drop);
+      if (drop !== 'DROP TABLE nodes_fts') {
+        db.exec("INSERT INTO nodes (id, type, content, created) VALUES ('second', 'fact', 'original', '2025-01-02')");
+      }
+      ensureSchema(db);
+      expect(db.prepare("SELECT count(*) FROM nodes_fts WHERE nodes_fts MATCH 'original'").pluck().get())
+        .toBe(db.prepare('SELECT count(*) FROM nodes').pluck().get());
+      db.exec("UPDATE nodes SET content='updated'");
+      expect(db.prepare("SELECT count(*) FROM nodes_fts WHERE nodes_fts MATCH 'original'").pluck().get()).toBe(0);
+      db.exec("INSERT INTO nodes_fts(nodes_fts, rank) VALUES ('integrity-check', 1)");
+    } finally { db.close(); }
+  });
+
   it('nodes_fts 虚拟表存在', () => {
     const db = freshDb();
     ensureSchema(db);

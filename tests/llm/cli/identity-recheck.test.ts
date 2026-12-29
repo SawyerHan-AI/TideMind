@@ -135,6 +135,23 @@ describe('recheckIdentityWithRetry', () => {
     })).rejects.toMatchObject({ kind: 'not_authenticated' });
   });
 
+  it('ignores a successful identity result delivered after cancellation or the deadline', async () => {
+    const db = boundDb();
+    try {
+      const controller = new AbortController();
+      await expect(recheckIdentityWithRetry(db, CONNECTION, {
+        signal: controller.signal,
+        check: async () => { controller.abort(); return OBSERVED; },
+      })).rejects.toMatchObject({ kind: 'aborted' });
+      await expect(recheckIdentityWithRetry(db, CONNECTION, {
+        budgetMs: 10,
+        check: signal => new Promise(resolve => {
+          signal.addEventListener('abort', () => resolve(OBSERVED), { once: true });
+        }),
+      })).resolves.toEqual({ status: 'unobserved' });
+    } finally { db.close(); }
+  });
+
   it('the default wait returns as soon as the caller cancels', async () => {
     const db = boundDb();
     const controller = new AbortController();

@@ -33,7 +33,8 @@ export class RateLimiter {
     this.lastRefill = Date.now();
   }
 
-  async acquire(): Promise<void> {
+  async acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new InitAbortError('user');
     this.refill();
     if (this.tokens >= 1) {
       this.tokens -= 1;
@@ -49,7 +50,7 @@ export class RateLimiter {
       this.refill();
       if (this.tokens >= 1) break;
       const waitMs = ((1 - this.tokens) / this.refillRate) * 1000;
-      await sleep(Math.max(1, Math.ceil(waitMs)));
+      await sleepAbortable(Math.max(1, Math.ceil(waitMs)), signal);
     }
     this.tokens -= 1;
   }
@@ -99,9 +100,11 @@ const rateLimiter = new RateLimiter(5, 3); // burst 5, 3/s refill
 /**
  * 创建 Notion Client（内部使用，不直接暴露 Client 实例）
  */
-function createClient(token: string): Client {
+function createClient(token: string, signal?: AbortSignal): Client {
   return new Client({
     auth: token,
+    // SDK 的各端点不接收 AbortSignal，通过它支持的 fetch 选项中断在途请求。
+    fetch: signal ? (url, init) => fetch(url, { ...init, signal }) : undefined,
     notionVersion: '2022-06-28', // 使用稳定版本，SDK 会自动处理
   });
 }
@@ -109,18 +112,18 @@ function createClient(token: string): Client {
 /**
  * 验证 Token 有效性 + 返回可访问页面数
  */
-export async function validateToken(token: string): Promise<{
+export async function validateToken(token: string, options?: { signal?: AbortSignal }): Promise<{
   valid: boolean;
   pageCount: number;
   workspaceName?: string;
 }> {
   try {
-    const client = createClient(token);
+    const client = createClient(token, options?.signal);
     // retryWithBackoff 处理 429 / 502 等瞬时故障 — 老代码单次调用,偶发
     // 网络抖动会让用户看到 "token 无效",用户会去撤销/重建 token 然后
     // 发现没用。走 retry 路径和其他调用点一致。
-    await rateLimiter.acquire();
-    const response = await retryWithBackoff(() => client.search({ page_size: 1 }));
+    await rateLimiter.acquire(options?.signal);
+    const response = await retryWithBackoff(() => client.search({ page_size: 1 }), 3, options);
     return {
       valid: true,
       pageCount: response.results.length > 0 ? -1 : 0, // -1 表示有页面但数量未知
@@ -134,8 +137,11 @@ export async function validateToken(token: string): Promise<{
     //   - 401 / Unauthorized → valid:false (token 真坏)
     //   - 其他 (502, timeout, DNS 等) → throw,让上游决定"先启动再重试"
     //     而不是直接给用户"token 无效"的错误提示
+    if (options?.signal?.aborted) throw e;
     const msg = (e as Error).message || '';
-    const isAuth = /401|unauthor|invalid.*token/i.test(msg);
+    const { status, code } = e as { status?: number; code?: string };
+    const isAuth = status !== undefined ? status === 401 :
+      code === 'unauthorized' || /\b401\b|unauthor|invalid.*token|token.*invalid/i.test(msg);
     if (isAuth) {
       log.warn('Notion token invalid (401)');
       return { valid: false, pageCount: 0 };
@@ -157,14 +163,15 @@ export async function* listAllPages(
   token: string,
   options?: { signal?: AbortSignal },
 ): AsyncGenerator<NotionPageSummary> {
-  const client = createClient(token);
+  const client = createClient(token, options?.signal);
+  const seen = new Set<string>();
   let cursor: string | undefined;
 
   do {
     if (options?.signal?.aborted) {
       throw new InitAbortError('user');
     }
-    await rateLimiter.acquire();
+    await rateLimiter.acquire(options?.signal);
     if (options?.signal?.aborted) {
       throw new InitAbortError('user');
     }
@@ -186,7 +193,7 @@ export async function* listAllPages(
       yield extractPageSummary(page);
     }
 
-    cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
+    cursor = nextCursor(response, seen);
   } while (cursor);
 }
 
@@ -201,8 +208,8 @@ export async function getPageProperties(
   if (options?.signal?.aborted) {
     throw new InitAbortError('user');
   }
-  const client = createClient(token);
-  await rateLimiter.acquire();
+  const client = createClient(token, options?.signal);
+  await rateLimiter.acquire(options?.signal);
   if (options?.signal?.aborted) {
     throw new InitAbortError('user');
   }
@@ -222,7 +229,7 @@ export async function getPageProperties(
  */
 export function isConfirmedNotionPageGoneError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
-  if (status === 403 || status === 404) return true;
+  if (status !== undefined) return status === 403 || status === 404;
 
   const code = String((err as { code?: string })?.code ?? '');
   if (code === 'object_not_found' || code === 'restricted_resource') return true;
@@ -238,19 +245,21 @@ export async function getFullRelationProperty(
   token: string,
   pageId: string,
   propertyId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<string[]> {
-  const client = createClient(token);
+  const client = createClient(token, options?.signal);
   const pageIds: string[] = [];
+  const seen = new Set<string>();
   let cursor: string | undefined;
 
   do {
-    await rateLimiter.acquire();
+    await rateLimiter.acquire(options?.signal);
     const response = await retryWithBackoff(() =>
       client.pages.properties.retrieve({
         page_id: pageId,
         property_id: propertyId,
         start_cursor: cursor,
-      }),
+      }), 3, options,
     );
 
     if (response.object === 'list') {
@@ -259,9 +268,10 @@ export async function getFullRelationProperty(
           pageIds.push(item.relation.id);
         }
       }
-      cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
+      cursor = nextCursor(response, seen);
     } else {
-      // 单值响应（不需要分页）
+      if (cursor || response.type !== 'relation') throw new Error('Incomplete Notion relation pagination');
+      pageIds.push(response.relation.id);
       break;
     }
   } while (cursor);
@@ -275,14 +285,15 @@ export async function getFullRelationProperty(
 export async function getPageBlocks(
   token: string,
   pageId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<BlockObjectResponse[]> {
-  const client = createClient(token);
+  const client = createClient(token, options?.signal);
   const allBlocks: BlockObjectResponse[] = [];
   const queue: string[] = [pageId];
 
   while (queue.length > 0) {
     const parentId = queue.shift()!;
-    const children = await fetchBlockChildren(client, parentId);
+    const children = await fetchBlockChildren(client, parentId, options);
 
     for (const block of children) {
       allBlocks.push(block);
@@ -304,24 +315,26 @@ export async function getParentTitle(
   token: string,
   parentType: string,
   parentId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<string | null> {
-  const client = createClient(token);
+  const client = createClient(token, options?.signal);
   try {
-    await rateLimiter.acquire();
+    await rateLimiter.acquire(options?.signal);
     if (parentType === 'page_id') {
       const page = await retryWithBackoff(() =>
-        client.pages.retrieve({ page_id: parentId }),
+        client.pages.retrieve({ page_id: parentId }), 3, options,
       ) as PageObjectResponse;
       return extractTitleFromProperties(page.properties);
     } else if (parentType === 'database_id') {
       const db = await retryWithBackoff(() =>
-        client.databases.retrieve({ database_id: parentId }),
+        client.databases.retrieve({ database_id: parentId }), 3, options,
       );
       if ('title' in db && Array.isArray(db.title)) {
         return db.title.map((t: { plain_text: string }) => t.plain_text).join('') || null;
       }
     }
   } catch (e) {
+    if (options?.signal?.aborted) throw e;
     log.warn(`获取父级标题失败 (${parentType}:${parentId}): ${(e as Error).message}`);
   }
   return null;
@@ -329,30 +342,44 @@ export async function getParentTitle(
 
 // ── 内部辅助 ──────────────────────────────────────────────────
 
+/** 不能把缺失/循环游标当作已到末页，否则会用部分内容替换完整旧版本。 */
+function nextCursor(
+  response: { has_more: boolean; next_cursor: string | null }, seen: Set<string>,
+): string | undefined {
+  if (response.has_more === false) return undefined;
+  const cursor = response.next_cursor;
+  if (response.has_more !== true || typeof cursor !== 'string' || !cursor.trim() || seen.has(cursor)) {
+    throw new Error('Invalid Notion pagination cursor');
+  }
+  seen.add(cursor);
+  return cursor;
+}
+
 async function fetchBlockChildren(
   client: Client,
   blockId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<BlockObjectResponse[]> {
   const blocks: BlockObjectResponse[] = [];
+  const seen = new Set<string>();
   let cursor: string | undefined;
 
   do {
-    await rateLimiter.acquire();
+    await rateLimiter.acquire(options?.signal);
     const response = await retryWithBackoff(() =>
       client.blocks.children.list({
         block_id: blockId,
         page_size: 100,
         start_cursor: cursor,
-      }),
+      }), 3, options,
     );
 
     for (const block of response.results) {
-      if (isFullBlock(block)) {
-        blocks.push(block);
-      }
+      if (!isFullBlock(block)) throw new Error('Incomplete Notion block response');
+      blocks.push(block);
     }
 
-    cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
+    cursor = nextCursor(response, seen);
   } while (cursor);
 
   return blocks;
@@ -407,7 +434,7 @@ function extractPageSummary(page: PageObjectResponse): NotionPageSummary {
     lastEditedTime: page.last_edited_time,
     parentType,
     parentId,
-    inTrash: (page as unknown as { in_trash?: boolean }).in_trash ?? false,
+    inTrash: !!(page.archived || page.in_trash),
     icon,
     url: page.url,
   };
@@ -447,8 +474,11 @@ async function retryWithBackoff<T>(
       throw new InitAbortError('user');
     }
     try {
-      return await fn();
+      const result = await fn();
+      if (options?.signal?.aborted) throw new InitAbortError('user');
+      return result;
     } catch (e) {
+      if (options?.signal?.aborted) throw new InitAbortError('user');
       lastError = e as Error;
       const status = (e as { status?: number }).status;
 

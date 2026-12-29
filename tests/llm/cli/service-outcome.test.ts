@@ -74,6 +74,19 @@ async function setup() {
 }
 
 describe('CLI service post-provider durability boundary', () => {
+  it('does not persist a supplied environment or create work for an already cancelled request', async () => {
+    const state = await setup();
+    try {
+      await expect(runCliLLM(state.db, state.dataDir, {
+        connectionId: state.connectionId, providerType: 'claude-cli', modelAlias: 'default',
+        system: 'system', prompt: 'never submitted', timeoutMs: 10_000, purpose: 'connection_test',
+        signal: AbortSignal.abort(),
+      }, { environment: state.environment })).rejects.toMatchObject({ kind: 'aborted' });
+      expect(state.db.prepare('SELECT cli_path FROM model_connections').get()).toEqual({ cli_path: null });
+      expect(state.db.prepare('SELECT id FROM cli_invocations').all()).toEqual([]);
+    } finally { state.db.close(); rmSync(state.dataDir, { recursive: true, force: true }); }
+  });
+
   it.each([false, true])('keeps the saved candidate through fresh checks (UI environment: %s)', async (supplied) => {
     const state = await setup();
     state.db.prepare('UPDATE model_connections SET cli_path = ? WHERE id = ?')
@@ -133,6 +146,27 @@ describe('CLI service post-provider durability boundary', () => {
   afterAll(async () => {
     await shutdownCliRuntime();
   });
+
+  it('does not turn a durably completed result into an unresolved pause when the online indicator fails', async () => {
+    const state = await setup();
+    try {
+      state.db.exec(`
+        UPDATE model_connections SET status = 'untested';
+        CREATE TRIGGER fail_online BEFORE UPDATE OF status ON model_connections
+        WHEN NEW.status = 'online' BEGIN SELECT RAISE(ABORT, 'indicator unavailable'); END;
+      `);
+      await expect(runCliLLM(state.db, state.dataDir, {
+        connectionId: state.connectionId, providerType: 'claude-cli', modelAlias: 'default',
+        system: 'system', prompt: 'success', timeoutMs: 10_000, purpose: 'background',
+      }, {
+        environment: state.environment,
+        _testHooks: { recheckEnvironment: async () => state.environment },
+      })).resolves.toMatchObject({ text: expect.stringContaining('success') });
+      expect(state.db.prepare('SELECT outcome FROM cli_invocations').all()).toEqual([{ outcome: 'success' }]);
+      expect(state.db.prepare('SELECT status FROM model_connections').get()).toEqual({ status: 'untested' });
+      expect(listModelObservations(state.db, state.connectionId).map(o => o.lastOutcome)).toEqual(['success']);
+    } finally { state.db.close(); rmSync(state.dataDir, { recursive: true, force: true }); }
+  }, 20_000);
 
   it('turns a finalize failure after provider success into durable ambiguous', async () => {
     const state = await setup();

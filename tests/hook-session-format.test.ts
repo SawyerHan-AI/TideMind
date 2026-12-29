@@ -109,6 +109,18 @@ describe('assembleSessionContext - 规则 3：极端膨胀走硬截断', () => {
 });
 
 describe('assembleSessionContext - 边界:截断后含 emoji 仍不超上界', () => {
+  it.each(['profileSection', 'restSection'] as const)('截断 %s 时不留下孤立的 UTF-16 代理项', section => {
+    // 将同一个 emoji 序列错开一个 UTF-16 单元，覆盖两种切点。
+    for (const prefix of ['', '字']) {
+      const out = assembleSessionContext({
+        skillContent: '指南', profileSection: '', restSection: '', [section]: prefix + '🚀'.repeat(6000),
+      });
+      expect(out).toContain('已截断');
+      expect(out.length).toBeLessThanOrEqual(HARD_CAP_CHARS);
+      expect(Buffer.from(out, 'utf8').toString('utf8') === out).toBe(true);
+    }
+  });
+
   it('画像含大量 emoji、落在硬截断边界 → 长度仍 ≤ HARD_CAP(代理对不会反弹超界)', () => {
     const out = assembleSessionContext({
       skillContent: '指南',

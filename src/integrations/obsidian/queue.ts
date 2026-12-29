@@ -24,12 +24,11 @@ import {
 } from './sync-state.js';
 import { OBSIDIAN_EXCLUDED_DIRS } from './types.js';
 import { digest } from '../../tools/digest.js';
-import { createLink, linkExists, getLinksForNode, deleteLink } from '../../db/links.js';
-import { supersedeNodeWithLinks, markNodeSupersededRecordOnly } from '../../db/node-lifecycle.js';
+import { createLink, linkExists } from '../../db/links.js';
+import { replaceSourceSegments, discardSourceSegments } from '../shared/version.js';
 import { now } from '../../utils/time.js';
 import { promotePropertyValues as promoteProps, getOrCreateTagNode, createTagNodeScope, type TagNodeScope } from '../shared/property-promote.js';
 import { OBSIDIAN_SYSTEM_PROPERTIES } from './types.js';
-import fs from 'node:fs';
 
 export type ObsidianQueueOptions = Partial<QueueConfig> & {
   refreshLinks?: boolean;
@@ -217,7 +216,7 @@ async function processOneFile(
     // read-time snapshot:入口 getFileStat 抓到 dataless 返回 null,但 preprocessFile 随后
     // 成功(文件在 stat 与 read 之间被 iCloud 下载)→ 文件此刻可读,在 digest 前(此刻仍是被
     // digest 那份内容)补抓一次 stat,与下面用 rawContent 算的 hash 同源。绝不在 digest 后补抓。
-    const snapshotStat = entrySnapshotStat ?? getFileStat(filePath);
+    const snapshotStat = entrySnapshotStat ?? fallbackStat(filePath);
 
     // 避免 TOCTOU：用预处理时读到的 rawContent 计算 hash
     const contentHash = computeContentHash(preprocessed.rawContent);
@@ -302,20 +301,20 @@ async function processOneFile(
       });
 
       if (!result.created_nodes?.length) throw new Error(`digest 未产生节点: ${relPath}`);
-      if (result.created_nodes) {
-        const newIds = result.created_nodes.map(n => n.id);
-        allNodeIds.push(...newIds);
-        createdThisRun.push(...newIds);
-      }
+      const newIds = result.created_nodes.map(n => n.id);
+      allNodeIds.push(...newIds);
+      createdThisRun.push(...newIds);
     }
 
     // 属性值提升为 tag 节点
     if (shouldStop?.()) return false;
-    await promoteProps(db, preprocessed.metadata.properties, allNodeIds, 'obsidian', OBSIDIAN_SYSTEM_PROPERTIES, undefined, tagScope);
+    const propertyLinks: Array<() => void> = [];
+    await promoteProps(db, preprocessed.metadata.properties, allNodeIds, 'obsidian',
+      OBSIDIAN_SYSTEM_PROPERTIES, undefined, tagScope, create => propertyLinks.push(create));
 
     // 文件夹路径 → tag 节点链
     if (shouldStop?.()) return false;
-    await createFolderTagChain(db, relPath, allNodeIds, tagScope);
+    const folders = allNodeIds.length ? await resolveFolderTags(db, relPath, tagScope) : [];
 
     // 更新同步状态(包含 segment_hashes 供下次段级 dedup 用)
     if (shouldStop?.()) return false;
@@ -340,24 +339,10 @@ async function processOneFile(
 
       // 版本替代:段级 dedup 后,allNodeIds[i] === oldNodeIds[i] 时表示段未变(直接复用),
       // 此时不应再 supersede 自己到自己。只 supersede 真正变化的段 + 段数减少场景的多余旧段。
-      if (oldNodeIds.length > 0 && allNodeIds.length > 0) {
-        const pairs = Math.min(oldNodeIds.length, allNodeIds.length);
-        for (let i = 0; i < pairs; i++) {
-          // 跳过段级 dedup 命中的位置(同 ID 表示该段从旧版完整复用):
-          if (oldNodeIds[i] === allNodeIds[i]) continue;
-          supersedeNodeWithLinks(db, oldNodeIds[i], allNodeIds[i]);
-        }
-        // 多余旧段：supersede 到最后一个新节点，迁移链接、保留 updates 链
-        // （段数减少场景：把多余旧段的链接归并到最后一个新段上，而不是直接 DELETE 丢失关联）
-        if (oldNodeIds.length > allNodeIds.length) {
-          const targetNewId = allNodeIds[allNodeIds.length - 1];
-          for (let i = pairs; i < oldNodeIds.length; i++) {
-            supersedeNodeWithLinks(db, oldNodeIds[i], targetNewId);
-          }
-        }
-      }
-
-      updateSyncState(db, relPath, filePath, allNodeIds, sourceId, contentHash,
+      if (allNodeIds.length > 0) replaceSourceSegments(db, oldNodeIds, allNodeIds);
+      for (const create of propertyLinks) create();
+      linkFolderTags(db, allNodeIds[0], folders);
+      updateSyncState(db, relPath, allNodeIds, sourceId, contentHash,
         allNodeIds.length === segments.length ? allHashes : [], snapshotStat);
     })();
     committed = true;
@@ -377,12 +362,7 @@ async function processOneFile(
   } finally {
     if (!committed && createdThisRun.length > 0) {
       try {
-        for (const id of createdThisRun) {
-          db.transaction(() => {
-            for (const link of getLinksForNode(db, id)) deleteLink(db, link.id);
-            markNodeSupersededRecordOnly(db, id);
-          })();
-        }
+        discardSourceSegments(db, createdThisRun);
         log.warn(`部分失败回滚:已标记本轮新建的 ${createdThisRun.length} 个节点为 superseded (${relPath})`);
       } catch (cleanupErr) {
         log.error(`部分失败回滚清理也失败 (${relPath}):`, (cleanupErr as Error).message);
@@ -442,7 +422,7 @@ async function processCanvasFile(
 
   // read-time snapshot:入口 stat 为 null 但 parseCanvas 随后成功 ⇒ 文件此刻可读,在 digest
   // 前补抓 stat,与下面用 rawContent 算的 hash 同源。绝不在 digest 后补抓。
-  const snapshotStat = entrySnapshotStat ?? getFileStat(filePath);
+  const snapshotStat = entrySnapshotStat ?? fallbackStat(filePath);
 
   // 避免 TOCTOU：用 parse 时刻读到的 rawContent 算 hash,而不是 digest 后重读盘。
   const contentHash = computeContentHash(parsed.rawContent);
@@ -523,39 +503,12 @@ async function processCanvasFile(
   if (shouldStop?.()) return false;
 
   return db.transaction(() => {
-    if (oldNodeIds.length > 0 && nodeIds.length > 0) {
-      const pairs = Math.min(oldNodeIds.length, nodeIds.length);
-      for (let i = 0; i < pairs; i++) {
-        supersedeNodeWithLinks(db, oldNodeIds[i], nodeIds[i]);
-      }
-      // 多余旧段：supersede 到最后一个新节点，迁移链接、保留 updates 链
-      if (oldNodeIds.length > nodeIds.length) {
-        const targetNewId = nodeIds[nodeIds.length - 1];
-        for (let i = pairs; i < oldNodeIds.length; i++) {
-          supersedeNodeWithLinks(db, oldNodeIds[i], targetNewId);
-        }
-      }
-    }
-
-    if (nodeIds.length === 0 && oldNodeIds.length > 0) {
-      // 修复 canvas 死循环（对齐 .md M18，queue.ts:282-303）：canvas 被清空
-      // （内容删光 / 所有 text 节点变空）后 digest 不产节点。原代码直接 return 而
-      // 不 supersede 旧节点、不更新 sync state，下次 isFileChanged 因 hash 变化又判
-      // 为变更，每次同步/watcher 事件都重 parse + log，旧节点也一直保持活跃。
-      // 改为：旧节点逐个 markNodeSupersededRecordOnly（文件清空，链接已无意义，不抢救），
-      // 再写入空 node_ids + 当前 hash，让下次跳过此文件。
-      for (const oldId of oldNodeIds) {
-        markNodeSupersededRecordOnly(db, oldId);
-      }
-      log.info(`Canvas 清空到 0 节点:${oldNodeIds.length} 个旧节点已 supersede (${relPath})`);
-      updateSyncState(db, relPath, filePath, [], sourceId, contentHash, undefined, snapshotStat);
-      return true;
-    }
-
-    updateSyncState(db, relPath, filePath, nodeIds, sourceId, contentHash, undefined, snapshotStat);
+    if (nodeIds.length) replaceSourceSegments(db, oldNodeIds, nodeIds);
+    else discardSourceSegments(db, oldNodeIds);
+    updateSyncState(db, relPath, nodeIds, sourceId, contentHash, undefined, snapshotStat);
     // 已提交的节点不再属于补偿集合。
     createdThisRun.length = 0;
-    return nodeIds.length > 0;
+    return nodeIds.length > 0 || oldNodeIds.length > 0;
   })();
 }
 
@@ -565,118 +518,65 @@ async function processCanvasFile(
  * References/Books/xxx.md →
  *   tag "References" ──part_of──→ tag "Books" ──tagged──→ content node
  */
-async function createFolderTagChain(
-  db: Database.Database,
-  relPath: string,
-  nodeIds: string[],
-  scope?: TagNodeScope,
-): Promise<void> {
-  if (nodeIds.length === 0) return;
-
-  const parts = path.dirname(relPath).split('/').filter(p => p !== '.');
-  if (parts.length === 0) return;
-
-  // 跳过排除目录
-  const excludeSet = new Set(OBSIDIAN_EXCLUDED_DIRS);
-  const filteredParts = parts.filter(p => !excludeSet.has(p));
-  if (filteredParts.length === 0) return;
-
-  // 创建 tag 节点链
-  let prevTagNodeId: string | null = null;
-
-  for (const folderName of filteredParts) {
-    if (scope?.isStopped()) return;
+async function resolveFolderTags(db: Database.Database, relPath: string, scope: TagNodeScope): Promise<string[]> {
+  const tags: string[] = [];
+  for (const name of path.dirname(relPath).split('/')) {
+    if (name === '.' || OBSIDIAN_EXCLUDED_DIRS.includes(name)) continue;
+    if (scope.isStopped()) break;
     try {
-      const tagNodeId = await getOrCreateTagNode(db, folderName, 'obsidian', undefined, scope);
-      if (scope?.isStopped()) return;
-
-      // 层级间 part_of 连接
-      if (prevTagNodeId && prevTagNodeId !== tagNodeId) {
-        if (!linkExists(db, tagNodeId, prevTagNodeId)) {
-          createLink(db, {
-            from_id: tagNodeId,
-            to_id: prevTagNodeId,
-            relation: [{ type: 'part_of', confidence: 0.9 }],
-            strength: 0.8,
-            note: `Obsidian 文件夹层级`,
-            auto: true,
-            status: 'confirmed',
-          });
-        }
-      }
-
-      prevTagNodeId = tagNodeId;
+      tags.push(await getOrCreateTagNode(db, name, 'obsidian', undefined, scope));
     } catch (err) {
-      log.debug(`文件夹 tag 创建失败 ${folderName}: ${(err as Error).message}`);
+      log.debug(`文件夹 tag 创建失败 ${name}: ${(err as Error).message}`);
     }
   }
+  return tags;
+}
 
-  if (scope?.isStopped()) return;
-
-  // 最近一级 tag 节点 → 内容节点
-  if (prevTagNodeId && prevTagNodeId !== nodeIds[0]) {
-    if (!linkExists(db, nodeIds[0], prevTagNodeId)) {
-      createLink(db, {
-        from_id: nodeIds[0],
-        to_id: prevTagNodeId,
-        relation: [{ type: 'tagged', confidence: 0.7 }],
-        strength: 0.7,
-        note: 'Obsidian 文件夹分类',
-        auto: true,
-        status: 'confirmed',
-      });
-    }
+// Write both the folder hierarchy and the note edge with its checkpoint.
+// A link to a shared parent must not keep an uncommitted child tag alive.
+function linkFolderTags(db: Database.Database, note: string, folders: string[]): void {
+  for (let index = 0; index < folders.length; index++) {
+    const parent = folders[index];
+    const leaf = index === folders.length - 1;
+    const child = leaf ? note : folders[index + 1];
+    if (parent === child || linkExists(db, child, parent)) continue;
+    createLink(db, {
+      from_id: child,
+      to_id: parent,
+      relation: [leaf ? { type: 'tagged', confidence: 0.7 } : { type: 'part_of', confidence: 0.9 }],
+      strength: leaf ? 0.7 : 0.8,
+      note: leaf ? 'Obsidian 文件夹分类' : 'Obsidian 文件夹层级',
+      auto: true,
+      status: 'confirmed',
+    });
   }
 }
 
 // --- 工具 ---
 
+// A post-read stat can recover size/mtime for a returning iCloud file,
+// but cannot prove the identity of the earlier read. Rehash next time.
+function fallbackStat(filePath: string): ReturnType<typeof getFileStat> {
+  const stat = getFileStat(filePath);
+  return stat && { mtime: stat.mtime, size: stat.size };
+}
+
 function updateSyncState(
   db: Database.Database,
   relPath: string,
-  filePath: string,
   nodeIds: string[],
-  sourceId?: string,
-  contentHash?: string,
-  segmentHashes?: string[],
-  snapshotStat?: { mtime: number; size: number } | null,
+  sourceId: string | undefined,
+  contentHash: string,
+  segmentHashes: string[] | undefined,
+  snapshotStat: ReturnType<typeof getFileStat>,
 ): void {
-  // snapshotStat 三态语义(与 4 条路径一致):调用方已在「内容读取成功那一刻、digest 前」
-  // 把有效 snapshot 捕获/补抓好传进来,这里不再重抓(digest 后重抓会拿到编辑后的 mtime/size
-  // 配 digest 前的 hash,下轮 isFileChanged 快速路径短路丢编辑)。
-  let mtime = 0;
-  let size = 0;
-  if (snapshotStat) {
-    // 有 read-time snapshot:mtime/size 与 contentHash 同源(都反映被 digest 那份内容)。
-    mtime = snapshotStat.mtime;
-    size = snapshotStat.size;
-  } else if (snapshotStat === null && contentHash === undefined) {
-    // null 且无 contentHash = 内容根本没读到(dataless / 消失,本就没 digest)。整条跳过。
-    return;
-  } else if (snapshotStat === null) {
-    // null 但有 contentHash = 极罕见:内容读成功却连 read-time 补抓 stat 都失败。用 mtime=0/
-    // size=0 + 已算出的 hash——0/0 永不等于真实值,强制下轮走 hash 比对(既不丢编辑也无孤儿)。
-    mtime = 0;
-    size = 0;
-  } else {
-    // 未传(undefined,旧调用点) → 退回重读盘(保持旧行为)。
-    try {
-      const stat = fs.statSync(filePath);
-      mtime = Math.floor(stat.mtimeMs);
-      size = stat.size;
-    } catch {
-      // File may have become dataless or disappeared between scan and state write.
-    }
-  }
-
-  // 只提交调用方成功读取的 snapshot hash，禁止在异步 digest 后重读正文。
-  const hash = contentHash;
-  if (hash === undefined) return; // dataless / missing — 不写入空 hash
+  // Never attach metadata read after digest to a previously captured body.
   setFileState(db, {
     file_path: relPath,
-    content_hash: hash,
-    mtime,
-    size,
+    content_hash: contentHash,
+    mtime: snapshotStat?.mtime ?? 0,
+    size: snapshotStat?.size ?? 0,
+    verified_stamp: snapshotStat?.verified_stamp,
     last_synced: now(),
     node_ids: nodeIds,
     segment_hashes: segmentHashes ?? [],

@@ -5,6 +5,7 @@ import {
   Pencil, Check, X, Archive, RotateCcw, Trash2, Upload,
   MoreHorizontal, Link, Eye, EyeOff, Copy, ShieldCheck, Terminal,
 } from 'lucide-react'
+import { checkWrite } from './useSettingsAutosave'
 import { useIPC } from '../../hooks/useIPC'
 import { Section, Field, inputClass, ComingSoonBadge } from './shared'
 import { safeJsonParse } from '../../lib/json'
@@ -261,6 +262,10 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
   // 刷新时把所有连接的密钥扇出到 renderer 内存。creds === null 表示尚未加载,
   // Save 在此期间 disabled,杜绝"空表单写回 DB 擦凭证"路径。
   const [creds, setCreds] = useState<Record<string, string> | null>(null)
+  const [loadError, setLoadError] = useState(false)
+  const [retryLoad, setRetryLoad] = useState(0)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState(false)
   const [apiKey, setApiKey] = useState('')
   const [projectId, setProjectId] = useState('')
   const [region, setRegion] = useState('us-central1')
@@ -282,9 +287,12 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
       return
     }
     let cancelled = false
+    setLoadError(false)
+    setCreds(null)
     window.api.connections.getCredentials(conn.id)
       .then(c => {
         if (cancelled) return
+        checkWrite(c)
         setCreds(c)
         setApiKey(c.api_key ?? '')
         setProjectId(c.project_id ?? '')
@@ -295,13 +303,17 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
         setOpenaiApiKey(c.api_key ?? '')
       })
       .catch(() => {
-        // IPC 报错(校验失败 / 通道异常)时降级为空凭证视图,
-        // 不让 Save 永远 disabled 卡住用户。
-        if (cancelled) return
-        setCreds({})
+        // A failed read does not mean the connection has empty credentials.
+        if (!cancelled) setLoadError(true)
       })
     return () => { cancelled = true }
-  }, [conn.id, isCli])
+  }, [conn.id, isCli, retryLoad])
+
+  useEffect(() => {
+    if (!saved) return
+    const timer = setTimeout(() => setSaved(false), 2000)
+    return () => clearTimeout(timer)
+  }, [saved])
 
   useEffect(() => {
     if (!isCli || !window.api.connections.onTestProgress) return
@@ -323,27 +335,33 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
 
   const handleRename = async () => {
     if (!editName.trim()) return
-    await window.api.connections.update(conn.id, { name: editName.trim() })
-    setEditing(false)
-    onRefresh()
+    setSaveError(false)
+    try {
+      checkWrite(await window.api.connections.update(conn.id, { name: editName.trim() }))
+      setEditing(false)
+      onRefresh()
+    } catch {
+      setSaveError(true)
+    }
   }
 
   const handleSaveCredentials = async () => {
     // creds 还在加载就不允许保存,否则空表单会写回 DB 擦掉凭证
-    if (creds === null) return
-    let credentials: Record<string, unknown>
-    switch (conn.provider_type) {
-      case 'anthropic': credentials = { api_key: apiKey }; break
-      case 'vertex': credentials = { project_id: projectId, region }; break
-      case 'gemini': credentials = { api_key: geminiKey }; break
-      case 'ollama': credentials = { url: ollamaUrl }; break
-      case 'openai-compatible': credentials = { base_url: openaiBaseUrl, api_key: openaiApiKey }; break
-      default: return
+    if (creds === null || saving || uploading) return
+    const fields = buildFormOverride()
+    if (!Object.keys(fields).length) return
+    setSaving(true)
+    setSaved(false)
+    setSaveError(false)
+    try {
+      checkWrite(await window.api.connections.update(conn.id, { credentials: { ...creds, ...fields } }))
+      setSaved(true)
+      onRefresh()
+    } catch {
+      setSaveError(true)
+    } finally {
+      setSaving(false)
     }
-    await window.api.connections.update(conn.id, { credentials })
-    setSaved(true)
-    setTimeout(() => setSaved(false), 2000)
-    onRefresh()
   }
 
   // 把当前表单值收集成 IPC override。IPC 端会跟 DB 已存 credentials merge
@@ -370,7 +388,7 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
   // 覆盖 DB 已存的 region / LAN URL,probe 用错凭证。useEffect 异步回填前点测试
   // 触发此 race。跟 handleSaveCredentials 对齐:加 guard,按钮在加载完成前 disabled。
   const handleTest = async (models?: string[]) => {
-    if (creds === null) return
+    if (creds === null || testing || saving || uploading) return
     setTesting(true)
     setProgress(null)
     setTestResult(null)
@@ -446,6 +464,7 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
   }
 
   const handleUploadVertex = async () => {
+    setSaved(false)
     setUploading(true)
     try {
       const result = await window.api.connections.pickVertexFile(conn.id)
@@ -522,78 +541,88 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
         />
       )}
 
-      {conn.provider_type === 'anthropic' && (
-        <Field label="API Key" tip={t('model.connection.anthropicTip')}>
-          <SecretInput value={apiKey} onChange={setApiKey} placeholder="sk-ant-..."
-            show={showSecret} onToggleShow={() => setShowSecret(!showSecret)} />
-        </Field>
+      {loadError && (
+        <div role="alert" className="flex items-center gap-2 text-xs text-red-400">
+          {t('common:errors.unexpectedError')}
+          <button className="underline" onClick={() => setRetryLoad(count => count + 1)}>{t('common:errors.retry')}</button>
+        </div>
       )}
+      {!isCli && (
+        <fieldset disabled={creds === null || saving || uploading} onChange={() => setSaved(false)}>
+          {conn.provider_type === 'anthropic' && (
+            <Field label="API Key" tip={t('model.connection.anthropicTip')}>
+              <SecretInput value={apiKey} onChange={setApiKey} placeholder="sk-ant-..."
+                show={showSecret} onToggleShow={() => setShowSecret(!showSecret)} />
+            </Field>
+          )}
 
-      {conn.provider_type === 'vertex' && (
-        <div className="space-y-3">
-          <Field label="Project ID" tip={t('model.connection.vertexProjectTip')}>
-            <input value={projectId} onChange={e => setProjectId(e.target.value)}
-              placeholder="my-gcp-project" className={inputClass} />
-          </Field>
-          <Field label="Region" tip={t('model.connection.vertexRegionTip')}>
-            <select value={region} onChange={e => setRegion(e.target.value)} className={inputClass}>
-              {VERTEX_REGIONS.map(r => <option key={r} value={r}>{r}</option>)}
-            </select>
-          </Field>
-          <div>
-            <label className="text-xs text-gray-400 mb-1 block">{t('model.connection.vertexCredLabel')}</label>
-            <div className="flex items-center gap-3">
-              <button onClick={handleUploadVertex} disabled={uploading}
-                className="flex items-center gap-2 px-3 py-1.5 text-xs bg-white/5 hover:bg-white/10 rounded-lg text-gray-300 transition-colors disabled:opacity-50">
-                {uploading ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
-                {t('model.connection.selectFile')}
-              </button>
-              {vertexCredStatus?.configured && (
-                <span className="flex items-center gap-1 text-[10px] text-emerald-400">
-                  <CheckCircle2 size={10} />
-                  {t('model.connection.uploaded')}{vertexCredStatus.projectId && ` (${vertexCredStatus.projectId})`}
-                </span>
-              )}
-              {vertexCredStatus?.error && (
-                <span className="text-[10px] text-rose-400">
-                  {vertexCredStatus.error}
-                </span>
-              )}
+          {conn.provider_type === 'vertex' && (
+            <div className="space-y-3">
+              <Field label="Project ID" tip={t('model.connection.vertexProjectTip')}>
+                <input value={projectId} onChange={e => setProjectId(e.target.value)}
+                  placeholder="my-gcp-project" className={inputClass} />
+              </Field>
+              <Field label="Region" tip={t('model.connection.vertexRegionTip')}>
+                <select value={region} onChange={e => setRegion(e.target.value)} className={inputClass}>
+                  {VERTEX_REGIONS.map(r => <option key={r} value={r}>{r}</option>)}
+                </select>
+              </Field>
+              <div>
+                <label className="text-xs text-gray-400 mb-1 block">{t('model.connection.vertexCredLabel')}</label>
+                <div className="flex items-center gap-3">
+                  <button onClick={handleUploadVertex} disabled={uploading}
+                    className="flex items-center gap-2 px-3 py-1.5 text-xs bg-white/5 hover:bg-white/10 rounded-lg text-gray-300 transition-colors disabled:opacity-50">
+                    {uploading ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
+                    {t('model.connection.selectFile')}
+                  </button>
+                  {vertexCredStatus?.configured && (
+                    <span className="flex items-center gap-1 text-[10px] text-emerald-400">
+                      <CheckCircle2 size={10} />
+                      {t('model.connection.uploaded')}{vertexCredStatus.projectId && ` (${vertexCredStatus.projectId})`}
+                    </span>
+                  )}
+                  {vertexCredStatus?.error && (
+                    <span className="text-[10px] text-rose-400">
+                      {vertexCredStatus.error}
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          )}
 
-      {conn.provider_type === 'gemini' && (
-        <Field label="API Key" tip={t('model.connection.geminiTip')}>
-          <SecretInput value={geminiKey} onChange={setGeminiKey} placeholder="AIza..."
-            show={showSecret} onToggleShow={() => setShowSecret(!showSecret)} />
-        </Field>
-      )}
+          {conn.provider_type === 'gemini' && (
+            <Field label="API Key" tip={t('model.connection.geminiTip')}>
+              <SecretInput value={geminiKey} onChange={setGeminiKey} placeholder="AIza..."
+                show={showSecret} onToggleShow={() => setShowSecret(!showSecret)} />
+            </Field>
+          )}
 
-      {conn.provider_type === 'ollama' && (
-        <Field label={t('model.connection.serviceUrl')} tip={t('model.connection.ollamaTip')}>
-          <input value={ollamaUrl} onChange={e => setOllamaUrl(e.target.value)} className={inputClass} />
-        </Field>
-      )}
+          {conn.provider_type === 'ollama' && (
+            <Field label={t('model.connection.serviceUrl')} tip={t('model.connection.ollamaTip')}>
+              <input value={ollamaUrl} onChange={e => setOllamaUrl(e.target.value)} className={inputClass} />
+            </Field>
+          )}
 
-      {conn.provider_type === 'openai-compatible' && (
-        <div className="space-y-3">
-          <Field label="Base URL" tip={t('model.connection.openaiBaseUrlTip')}>
-            <input value={openaiBaseUrl} onChange={e => setOpenaiBaseUrl(e.target.value)}
-              placeholder="http://localhost:8000" className={inputClass} />
-          </Field>
-          <Field label="API Key" tip={t('model.connection.openaiApiKeyTip')}>
-            <SecretInput value={openaiApiKey} onChange={setOpenaiApiKey}
-              placeholder={t('model.connection.openaiApiKeyPlaceholder')}
-              show={showSecret} onToggleShow={() => setShowSecret(!showSecret)} />
-          </Field>
-        </div>
+          {conn.provider_type === 'openai-compatible' && (
+            <div className="space-y-3">
+              <Field label="Base URL" tip={t('model.connection.openaiBaseUrlTip')}>
+                <input value={openaiBaseUrl} onChange={e => setOpenaiBaseUrl(e.target.value)}
+                  placeholder="http://localhost:8000" className={inputClass} />
+              </Field>
+              <Field label="API Key" tip={t('model.connection.openaiApiKeyTip')}>
+                <SecretInput value={openaiApiKey} onChange={setOpenaiApiKey}
+                  placeholder={t('model.connection.openaiApiKeyPlaceholder')}
+                  show={showSecret} onToggleShow={() => setShowSecret(!showSecret)} />
+              </Field>
+            </div>
+          )}
+        </fieldset>
       )}
 
       {/* 操作按钮 */}
       <div className="flex items-center gap-2">
-        {!isCli && <button onClick={handleSaveCredentials} disabled={creds === null}
+        {!isCli && <button onClick={handleSaveCredentials} disabled={creds === null || saving || uploading}
           className="flex items-center gap-2 px-3 py-1.5 text-xs bg-white/5 hover:bg-white/10 rounded-lg text-gray-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
           {t('model.connection.save')}
         </button>}
@@ -614,7 +643,7 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
         )}
         {/* CLI 连接的测试目标在模型目录面板中明确选择；这里只保留取消入口。 */}
         {(!isCli || testing) && (
-          <button onClick={testing && isCli ? handleCancelTest : () => { void handleTest() }} disabled={creds === null || (testing && isCli && !window.api.connections.cancelTest)}
+          <button onClick={testing && isCli ? handleCancelTest : () => { void handleTest() }} disabled={creds === null || saving || uploading || (testing && (!isCli || !window.api.connections.cancelTest))}
             className="flex items-center gap-2 px-3 py-1.5 text-xs bg-white/5 hover:bg-white/10 rounded-lg text-gray-300 transition-colors disabled:opacity-50">
             {testing && <Loader2 size={12} className="animate-spin" />}
             {testing && isCli ? t('model.connection.cancelTest') : t('model.connection.testConnection')}
@@ -624,7 +653,8 @@ function ConnectionDetailPanel({ conn, onRefresh }: { conn: Connection; onRefres
           className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-gray-500 hover:text-gray-300 hover:bg-white/5 rounded-lg transition-colors disabled:opacity-50">
           <Archive size={11} /> {t('model.connection.archive')}
         </button>
-        {saved && (
+        {saveError && <span role="alert" className="text-xs text-red-400">{t('external.saveFailed')}</span>}
+        {saved && !saveError && (
           <span className="flex items-center gap-1 text-[10px] text-emerald-400"><Check size={10} /> {t('model.connection.saved')}</span>
         )}
       </div>

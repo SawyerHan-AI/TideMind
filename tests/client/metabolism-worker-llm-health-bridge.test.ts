@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import type { ConnectionHealthState } from '../../src/llm/connection-health.js'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ensureSchema } from '../../src/db/schema.js'
 
@@ -6,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   send: vi.fn(),
   setMainActiveListener: vi.fn(),
   degradedReason: null as string | null,
-  health: [] as any[],
+  health: [] as Partial<ConnectionHealthState>[],
 }))
 
 vi.mock('electron', () => ({
@@ -95,4 +96,38 @@ it('shows affected routes for an open connection circuit even when models are ot
   try {
     expect(bridge.readLLMHealthSnapshot(db).errors[0].affectedTiers).toEqual(['light','standard'])
   } finally { mocks.health=[];db.prepare("DELETE FROM model_connections WHERE id='mc_healthtest'").run() }
+})
+
+it('health only queries in-use routes and still reports the exact current-account failure', () => {
+  const fixture = new Database(':memory:')
+  try {
+    ensureSchema(fixture)
+    const add = fixture.prepare("INSERT INTO model_connections(id,name,provider_type,status,created) VALUES (?, 'CLI', 'codex-cli', 'online', '2026-11-06')")
+    add.run('mc_healthtest')
+    fixture.exec(`
+      INSERT INTO llm_connection_auth_bindings(connection_id,scope_state,scope_key,auth_epoch,observed_at,epoch_started_at)
+        VALUES ('mc_healthtest','known','current',2,'2026-11-06','2026-11-06');
+      INSERT INTO llm_model_observations (connection_id,scope_key,auth_epoch,model_id,selection_mode,last_outcome,last_source,updated_at)
+        VALUES ('mc_healthtest','current',2,'default','follow_default','model_rejected','test','2026-11-06'),
+               ('mc_healthtest','old',1,'default','follow_default','success','test','2026-11-05');
+    `)
+    mocks.health = [{ connectionId: 'mc_healthtest', providerType: 'codex-cli', circuitState: 'closed', lastErrorKind: 'transient', lastErrorMessage: 'fixture' }]
+    const spy = vi.spyOn(fixture, 'prepare')
+    const initial = bridge.readLLMHealthSnapshot(fixture)
+    const queries = spy.mock.calls.length
+    spy.mockClear()
+    for (let i = 0; i < 8; i++) add.run('unused-' + i)
+    const updated = bridge.readLLMHealthSnapshot(fixture)
+    expect(updated.availableCount).toBe(initial.availableCount + 8)
+    expect(updated.routeFaults.map(fault => [fault.tier, fault.reason])).toEqual([
+      ['light', 'model_rejected'], ['standard', 'model_rejected'],
+    ])
+    expect(updated.errors[0].affectedTiers).toEqual(['light', 'standard'])
+    expect(spy.mock.calls).toHaveLength(queries)
+    expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('llm_model_catalog_snapshots'))
+    spy.mockRestore()
+  } finally {
+    mocks.health = []
+    fixture.close()
+  }
 })

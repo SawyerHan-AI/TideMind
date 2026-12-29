@@ -139,20 +139,26 @@ describe('removeStaleFiles', () => {
 // ===== isFileChanged =====
 
 describe('isFileChanged', () => {
+  function readableHash(file: string): string {
+    const hash = computeFileHash(file);
+    if (hash === null) throw new Error('Expected a readable note fixture');
+    return hash;
+  }
+
   it('无 syncState（新文件） → true', () => {
     const fp = path.join(tmpDir, 'new.md');
     fs.writeFileSync(fp, 'new content');
     expect(isFileChanged(fp, null)).toBe(true);
   });
 
-  it('mtime + size 相同 → false', () => {
+  it('内容摘要相同才跳过', () => {
     const fp = path.join(tmpDir, 'unchanged.md');
     fs.writeFileSync(fp, 'content');
     const stat = fs.statSync(fp);
 
     expect(isFileChanged(fp, {
       file_path: fp,
-      content_hash: 'whatever',
+      content_hash: readableHash(fp),
       mtime: Math.floor(stat.mtimeMs),
       size: stat.size,
       last_synced: 't',
@@ -163,7 +169,7 @@ describe('isFileChanged', () => {
   it('内容变化 → true', () => {
     const fp = path.join(tmpDir, 'changed.md');
     fs.writeFileSync(fp, 'original');
-    const oldHash = computeFileHash(fp);
+    const oldHash = readableHash(fp);
     fs.writeFileSync(fp, 'modified');
 
     expect(isFileChanged(fp, {
@@ -179,7 +185,7 @@ describe('isFileChanged', () => {
   it('dataless 回流后内容 hash 相同 → false，避免重复 digest', () => {
     const fp = path.join(tmpDir, 'icloud-returned.md');
     fs.writeFileSync(fp, 'same content after iCloud returns');
-    const hash = computeFileHash(fp);
+    const hash = readableHash(fp);
 
     expect(isFileChanged(fp, {
       file_path: fp,

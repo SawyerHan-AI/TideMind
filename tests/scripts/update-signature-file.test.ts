@@ -74,7 +74,7 @@ describe('public update-signature handoff', () => {
 // Exercise the actual ESM cycle in a separate Node process. Unit imports alone
 // never take the verifier's direct-CLI branch and cannot detect exit code 13.
 it('runs the real CLI with release.mjs imports, verifies and emits public signatures, and fails tampering', () => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind-signature-cli-'))); dirs.push(dir);
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tidemind 校验 #cli-'))); dirs.push(dir);
   const scripts = path.join(dir, 'scripts'), ipc = path.join(dir, 'client/electron/ipc'), output = path.join(dir, 'public-signatures');
   fs.mkdirSync(scripts); fs.mkdirSync(ipc, { recursive: true }); fs.mkdirSync(output);
   for (const name of ['verify-update-signature-file.mjs', 'release.mjs', 'local-packaged-metabolism-evidence.mjs', 'evaluate-metabolism-performance-result.mjs', 'agent-integration-host-acceptance-requirements.json']) {

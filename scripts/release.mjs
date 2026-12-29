@@ -148,6 +148,7 @@ const HISTORICAL_RELEASE_CONTRACTS = Object.freeze({
   '0.2.101': Object.freeze({ macArchitectures: ['arm64'], upgradeFromAppVersions: ['0.2.100'] }),
   '0.2.102': Object.freeze({ macArchitectures: ['arm64'], upgradeFromAppVersions: ['0.2.101'] }),
   '0.2.103': Object.freeze({ macArchitectures: ['arm64'], upgradeFromAppVersions: ['0.2.102'] }),
+  '0.2.104': Object.freeze({ macArchitectures: ['arm64'], upgradeFromAppVersions: ['0.2.103'] }),
 });
 
 function releaseAcceptanceRequirements() {

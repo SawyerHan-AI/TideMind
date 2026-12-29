@@ -956,7 +956,7 @@ export interface AppApi {
     triggerReembed: () => Promise<{ success: boolean; error?: string }>
   }
   write: {
-    editNode: (nodeId: string, newContent: string, newTitle: string | null, reason: string) => Promise<{ success: boolean; newVersion?: number; newNodeId?: string; error?: string }>
+    editNode: (nodeId: string, newContent: string, newTitle: string | null, reason: string, version?: number, editSeq?: number) => Promise<{ success: boolean; newVersion?: number; newNodeId?: string; error?: string }>
     archiveNode: (nodeId: string) => Promise<{ success: boolean }>
     deleteLink: (linkId: string) => Promise<{ success: boolean }>
     submitFeedback: (strategyName: string, signal: number) => Promise<{ success: boolean }>
@@ -1108,13 +1108,13 @@ export interface AppApi {
     onReconcileProgress: (cb: (progress: unknown) => void) => () => void
     /** Audit-3 F14: null 表示查询失败(DB 关 / 异常),UI 应显示 "—" 而非 0。 */
     outboxCount: () => Promise<number | null>
-    memoryUsage: () => Promise<{ used: number; limit: number; plan: 'free' | 'pro' | 'pro_plus' }>
+    memoryUsage: (source?: 'resume') => Promise<{ used: number; limit: number; plan: 'free' | 'pro' | 'pro_plus' }>
     loginUrl: () => Promise<string>
     registerUrl: () => Promise<string>
     billingPortalUrl: () => Promise<string>
     billingCheckoutUrl: (plan: 'pro', interval: 'yearly' | 'monthly') => Promise<string>
     /** 账号下的设备与主设备（主设备负责后台记忆整理）。 */
-    devices: () => Promise<{ success: boolean; data?: CloudDeviceListData; error?: string }>
+    devices: (source?: 'automatic' | 'resume') => Promise<{ success: boolean; data?: CloudDeviceListData; error?: string }>
     setPrimaryDevice: (deviceId: string) => Promise<{ success: boolean; error?: string }>
   }
   app: {

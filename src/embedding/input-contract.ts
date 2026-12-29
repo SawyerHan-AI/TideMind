@@ -1,62 +1,83 @@
-import { createHash } from 'node:crypto';
+import crypto from 'node:crypto';
 
 /** Pure shared input contract: no config, database or provider/model calls. */
 export const EMBEDDING_INPUT_VERSION = 'title-content-v1';
 export const EMBEDDING_SEGMENT_VERSION = 'boundary-500-400-overlap50-v1';
 
-const SEGMENT_THRESHOLD = 500;    // 超过此长度才分段
-const SEGMENT_TARGET = 400;       // 每段目标长度
-const SEGMENT_OVERLAP = 50;       // 段间重叠字符数
+const SEGMENT_THRESHOLD = 500;
+const SEGMENT_TARGET = 400;
+const SEGMENT_OVERLAP = 50;
 
-// ---- 分段策略 ----
+function splitsSurrogate(text: string, index: number): boolean {
+  return (text.charCodeAt(index - 1) & 0xfc00) === 0xd800
+    && (text.charCodeAt(index) & 0xfc00) === 0xdc00;
+}
 
 /**
- * 将内容拆分为 embedding 分段
- *
- * 短内容（< 500 字符）不分段。
- * 长内容按段落/句子边界拆分，每段约 300-500 字符，
- * 相邻段有 50 字符重叠保持语义连续。
+ * 对未修复版本也使用有界查找。旧 lastIndexOf 从 end 一路向前扫到全文开头，
+ * 实际只接受 (start,end] 内的边界。多读一字符是为了识别恰好始于 end 的双字符分隔符。
  */
-export function segmentForEmbedding(content: string): string[] {
+function segmentWindow(text: string, start: number) {
+  const end = start + SEGMENT_THRESHOLD;
+  const window = text.slice(start + 1, end + 2);
+  let offset = -1;
+  for (const separator of ['\n\n', '\n', '。', '. ']) {
+    offset = window.lastIndexOf(separator, SEGMENT_THRESHOLD - 1);
+    if (offset >= 0) break;
+  }
+  const cut = offset < 0 ? end : start + offset + 2;
+  const next = Math.max(cut - SEGMENT_OVERLAP, start + SEGMENT_TARGET);
+  // 短标题后的换行曾使第一段只剩标题，而下一段从第 400 字符开始。
+  const gap = cut < next && text.slice(cut, next).trim().length > 0;
+  return { cut, next, repair: gap || splitsSurrogate(text, cut) || splitsSurrogate(text, next) };
+}
+
+function needsRepair(text: string): boolean {
+  for (let start = 0; start + SEGMENT_THRESHOLD < text.length;) {
+    const window = segmentWindow(text, start);
+    if (window.repair) return true;
+    start = window.next;
+  }
+  return false;
+}
+
+/** Legacy mode is only for validating uploads and downloads from older clients. */
+export function segmentForEmbedding(content: string, legacy = false): string[] {
   if (!content.trim()) return [];
   if (content.length < SEGMENT_THRESHOLD) return [content];
-
   const segments: string[] = [];
   let start = 0;
-
-  while (start < content.length) {
-    const end = Math.min(start + SEGMENT_TARGET + 100, content.length);
-
-    if (end < content.length) {
-      // 在 target 附近找段落或句子边界
-      let breakAt = content.lastIndexOf('\n\n', end);
-      if (breakAt <= start) breakAt = content.lastIndexOf('\n', end);
-      if (breakAt <= start) breakAt = content.lastIndexOf('。', end);
-      if (breakAt <= start) breakAt = content.lastIndexOf('. ', end);
-      if (breakAt <= start) breakAt = end; // 找不到边界就硬切
-      else breakAt += 1; // 包含边界字符
-
-      segments.push(content.slice(start, breakAt).trim());
-      // 历史 bug(2026-05-09):兜底用 `start + 1` 在极端情形下让 start 每轮只
-      // 前进 1 字符 —— 用户笔记里贴大段无标点串(base64、minified 代码、
-      // 长 token 列表)且某次 breakAt - SEGMENT_OVERLAP <= start + 1 时,
-      // 会产生数千个 1 字符递增的 segment,getEmbedding 调用爆量、nodes_vec 写爆。
-      // 改为保证最小前进 SEGMENT_TARGET,与正常切分步长一致,牺牲一些 overlap
-      // 但避免 quadratic 爆炸。
-      start = Math.max(breakAt - SEGMENT_OVERLAP, start + SEGMENT_TARGET);
-    } else {
-      segments.push(content.slice(start).trim());
-      break;
+  while (start + SEGMENT_THRESHOLD < content.length) {
+    const window = segmentWindow(content, start);
+    let { cut, next } = window;
+    if (window.repair && !legacy) {
+      cut = start + SEGMENT_THRESHOLD;
+      if (splitsSurrogate(content, cut)) cut--;
+      next = cut - SEGMENT_OVERLAP;
+      if (splitsSurrogate(content, next)) next--;
     }
+    const part = content.slice(start, cut).trim();
+    if (part) segments.push(part);
+    start = next;
   }
-
-  return segments.filter(s => s.length > 0);
+  const last = content.slice(start).trim();
+  if (last) segments.push(last);
+  return segments;
 }
 
 export function nodeEmbeddingInput(content: string, title?: string | null): string {
   return content.trim() ? (title ? `${title}\n\n${content}` : content) : (title ?? '');
 }
-export function nodeEmbeddingInputHash(content: string, title?: string | null): string {
-  return createHash('sha256').update(nodeEmbeddingInput(content,title)).digest('hex');
-}
 
+/**
+ * Keep the model profile and all unaffected cache keys stable. Only an input
+ * whose old boundaries lost text gets a distinct key. FF cannot be the first
+ * byte of the original UTF-8 input. The source text itself is never modified.
+ */
+export function nodeEmbeddingInputHash(content: string, title?: string | null, legacy = false): string {
+  const input = nodeEmbeddingInput(content, title);
+  if (!legacy && needsRepair(input)) {
+    return crypto.createHash('sha256').update(Buffer.from([0xff])).update('segment-coverage-v2\0').update(input).digest('hex');
+  }
+  return crypto.hash ? crypto.hash('sha256', input) : crypto.createHash('sha256').update(input).digest('hex');
+}

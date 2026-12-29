@@ -61,6 +61,8 @@ describe('Electron first-run database handoff', () => {
     // No mocks for the client/schema/migration/database entrypoints.
     const client = getClientDb(dataDir)
     expect(client.open).toBe(true)
+    if (process.platform !== 'win32') expect(fs.statSync(path.dirname(filename)).mode & 0o077).toBe(0)
+    expect(client.pragma('temp_store', { simple: true })).toBe(2)
     expect(client.prepare("SELECT value FROM metadata WHERE key='schema_version'").get())
       .toEqual({ value: String(CURRENT_SCHEMA_VERSION) })
     expect(client.prepare("SELECT value FROM metadata WHERE key='schema_lineage'").get())

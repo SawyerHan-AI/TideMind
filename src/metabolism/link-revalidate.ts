@@ -8,8 +8,11 @@
 
 import type Database from 'better-sqlite3';
 import type { RelationType, LinkRelation } from '../types.js';
-import { getNode } from '../db/nodes.js';
-import { getLinksForNode, updateLinkRelation, updateLinkStrength, deleteLink } from '../db/links.js';
+import { getNode, isCurrentModelInput } from '../db/nodes.js';
+import {
+  getLinksForNode, getLinkSnapshot, isCurrentModelLink, parseRelations,
+  updateLinkRelation, updateLinkStrength, deleteLink,
+} from '../db/links.js';
 import { isLlmConfigured } from '../config.js';
 import { callLLM } from '../llm/client.js';
 import { getPrompt, getLLMOptions, getParam, renderUserPrompt } from '../strategy/loader.js';
@@ -102,7 +105,10 @@ export async function revalidateOneLink(
 ): Promise<RevalidationResult> {
   const fromNode = getNode(db, item.fromId);
   const toNode = getNode(db, item.toId);
-  if (!fromNode || !toNode) return 'skipped';
+  if (!fromNode || !toNode || fromNode.archived || toNode.archived || fromNode.is_superseded || toNode.is_superseded) return 'skipped';
+  const link = getLinkSnapshot(db, item.linkId);
+  if (!link || link.status !== 'confirmed' || link.from_id !== item.fromId || link.to_id !== item.toId
+    || link.strength !== item.strength || JSON.stringify(parseRelations(link.relation)) !== JSON.stringify(item.relation)) return 'skipped';
 
   const contextStr = [
     `当前 recall 查询: ${context.query}`,
@@ -143,34 +149,38 @@ export async function revalidateOneLink(
     confidence?: number;
     reason?: string;
   }>(response);
-  if (!parsed) return 'skipped';
+  if (typeof parsed?.still_valid !== 'boolean') return 'skipped';
 
-  if (!parsed.still_valid) {
-    // 链接不再成立:若原 strength 已经极低(< 0.05),再做 max(0.05, x*0.3)
-    // 等于把本该衰减至近乎 0 的链接反弹回 0.05 地板,永远无法被
-    // synaptic 清掉。此时直接删除,跳过不必要的"降级→再衰减"循环。
-    if (item.strength < 0.05) {
-      deleteLink(db, item.linkId);
-      log.debug(`链接删除 ${item.linkId}: strength ${item.strength.toFixed(3)} 已极低且不再成立`);
-    } else {
-      const newStrength = Math.max(0.05, item.strength * 0.3);
-      updateLinkStrength(db, item.linkId, newStrength);
-      log.debug(`链接降级 ${item.linkId}: strength ${item.strength.toFixed(2)} → ${newStrength.toFixed(2)}`);
+  return db.transaction((): RevalidationResult => {
+    if (!isCurrentModelLink(db, link) || !isCurrentModelInput(db, fromNode) || !isCurrentModelInput(db, toNode)) return 'skipped';
+    if (!parsed.still_valid) {
+      // 链接不再成立:若原 strength 已经极低(< 0.05),再做 max(0.05, x*0.3)
+      // 等于把本该衰减至近乎 0 的链接反弹回 0.05 地板,永远无法被
+      // synaptic 清掉。此时直接删除,跳过不必要的"降级→再衰减"循环。
+      if (item.strength < 0.05) {
+        deleteLink(db, item.linkId);
+        log.debug(`链接删除 ${item.linkId}: strength ${item.strength.toFixed(3)} 已极低且不再成立`);
+      } else {
+        const newStrength = Math.max(0.05, item.strength * 0.3);
+        updateLinkStrength(db, item.linkId, newStrength);
+        log.debug(`链接降级 ${item.linkId}: strength ${item.strength.toFixed(2)} → ${newStrength.toFixed(2)}`);
+      }
+      return 'downgraded';
     }
-    return 'downgraded';
-  }
-  if (parsed.relation && VALID_RELATIONS.has(parsed.relation) && parsed.relation !== primaryRelation) {
-    // 关系类型需要调整
-    const confidence = parsed.confidence ?? 0.7;
-    updateLinkRelation(db, item.linkId, [{ type: parsed.relation as RelationType, confidence }]);
-    // 同时提升 strength（因为被重新验证过了）
-    updateLinkStrength(db, item.linkId, Math.min(1.0, item.strength * 1.1));
-    log.debug(`链接更新 ${item.linkId}: ${primaryRelation} → ${parsed.relation}`);
-    return 'updated';
-  }
-  // 链接仍然成立且类型没变 → 小幅提升 strength
-  updateLinkStrength(db, item.linkId, Math.min(1.0, item.strength * 1.05));
-  return 'kept';
+    if (parsed.relation && VALID_RELATIONS.has(parsed.relation) && parsed.relation !== primaryRelation) {
+      // 关系类型需要调整
+      const confidence = typeof parsed.confidence === 'number' && parsed.confidence >= 0 && parsed.confidence <= 1
+        ? parsed.confidence : 0.7;
+      updateLinkRelation(db, item.linkId, [{ type: parsed.relation as RelationType, confidence }]);
+      // 同时提升 strength（因为被重新验证过了）
+      updateLinkStrength(db, item.linkId, Math.min(1.0, item.strength * 1.1));
+      log.debug(`链接更新 ${item.linkId}: ${primaryRelation} → ${parsed.relation}`);
+      return 'updated';
+    }
+    // 链接仍然成立且类型没变 → 小幅提升 strength
+    updateLinkStrength(db, item.linkId, Math.min(1.0, item.strength * 1.05));
+    return 'kept';
+  }).immediate();
 }
 
 /**

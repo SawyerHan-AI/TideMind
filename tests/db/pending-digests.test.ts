@@ -23,6 +23,7 @@ import {
   claimNextPendingDigest,
   completePendingDigest,
   failPendingDigest,
+  markPendingDigestAmbiguous,
   getFailedDigests,
   getPendingDigestCount,
 } from '../../src/db/pending-digests.js';
@@ -250,63 +251,30 @@ describe('getFailedDigests', () => {
   });
 });
 
-// 2026-05-21 回归:digest.ts 异步 catch 路径里 SELECT 找 pending 行的语句
-// 必须过滤 status,否则会把已经 terminal 的 'failed' 行复活回 'pending'。
-// 这里直接演练这条 SELECT 语句的语义。
-describe('digest catch-path race: SELECT must filter status', () => {
-  it('同 traceId 有 failed 终态行时,带 status 过滤的 SELECT 应该跳过它', () => {
-    const t = '2026-04-01';
+describe('pending digest settlement', () => {
+  it.each(['failed', 'ambiguous', 'pending'])('迟到的收尾不得更改 %s 行', status => {
     db.prepare(`INSERT INTO pending_digests
-      (id, trace_id, input_json, status, error_message, retry_count, created, next_retry_at, completed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run('pd-failed', 'trace-race', '{}', 'failed', 'gave up', 3, t, t, t);
-
-    // 修复后的 SELECT(过滤 status)— 找不到这行
-    const filtered = db.prepare(
-      "SELECT id FROM pending_digests WHERE trace_id = ? AND status IN ('pending', 'processing')"
-    ).get('trace-race') as { id: string } | undefined;
-    expect(filtered).toBeUndefined();
-
-    // 旧 SELECT(不过滤)— 会捞到这条 terminal 行
-    const unfiltered = db.prepare(
-      "SELECT id FROM pending_digests WHERE trace_id = ?"
-    ).get('trace-race') as { id: string } | undefined;
-    expect(unfiltered?.id).toBe('pd-failed');
+      (id,trace_id,input_json,status,retry_count,created,next_retry_at)
+      VALUES ('old','shared','{}',?,0,'2026-01-01','2026-01-01')`).run(status);
+    completePendingDigest(db, 'old', 0);
+    failPendingDigest(db, 'old', 'stale', 0);
+    markPendingDigestAmbiguous(db, 'old', 'invocation', 'stale', 0);
+    expect(db.prepare("SELECT status, retry_count FROM pending_digests WHERE id='old'").get())
+      .toEqual({ status, retry_count: 0 });
   });
 
-  it('failPendingDigest 误调用在 failed 行上会把它复活为 pending — 这就是 bug', () => {
-    // 直接调用 failPendingDigest 模拟"旧 SELECT 捞到 failed 行 → 调 fail" 的场景
-    const t = '2026-04-01';
-    db.prepare(`INSERT INTO pending_digests
-      (id, trace_id, input_json, status, error_message, retry_count, created, next_retry_at, completed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      // retry_count = 0,这样 fail 后 retry_count+1=1 < 3(MAX_RETRIES),状态会被 SET 成 'pending'
-      // 但我们手动写了 status='failed' 模拟它已经在终态(也许通过其他路径,比如 schema 重置)
-      .run('pd-revived', 'trace-revive', '{}', 'failed', 'gave up', 0, t, t, t);
-
-    failPendingDigest(db, 'pd-revived', 'spurious retry');
-    const row = db.prepare("SELECT status, retry_count FROM pending_digests WHERE id = 'pd-revived'")
-      .get() as { status: string; retry_count: number };
-    // 这正是要避免的:failed 被无意义地复活为 pending → 卡住 retry 队列
-    expect(row.status).toBe('pending');
-    expect(row.retry_count).toBe(1);
-  });
-
-  it('同 traceId 同时存在 failed + processing 时,filter 后只挑活跃那条', () => {
-    const t = '2026-04-01';
-    db.prepare(`INSERT INTO pending_digests
-      (id, trace_id, input_json, status, error_message, retry_count, created, next_retry_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run('pd-old-failed', 'trace-mix', '{}', 'failed', 'gave up', 3, t, t);
-    db.prepare(`INSERT INTO pending_digests
-      (id, trace_id, input_json, status, error_message, retry_count, created, next_retry_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run('pd-active', 'trace-mix', '{}', 'processing', '', 0, t, t);
-
-    const picked = db.prepare(
-      "SELECT id FROM pending_digests WHERE trace_id = ? AND status IN ('pending', 'processing')"
-    ).get('trace-mix') as { id: string } | undefined;
-    expect(picked?.id).toBe('pd-active');
+  it('当前认领才可收尾，同一追踪编号的其他行不受影响', () => {
+    const put = db.prepare(`INSERT INTO pending_digests
+      (id,trace_id,input_json,status,retry_count,created,next_retry_at)
+      VALUES (?,'shared','{}','processing',1,'2026-01-01','2026-01-01')`);
+    put.run('a'); put.run('b');
+    completePendingDigest(db, 'a', 0);
+    failPendingDigest(db, 'a', 'stale', 0);
+    markPendingDigestAmbiguous(db, 'a', 'old', 'stale', 0);
+    expect(db.prepare("SELECT status, retry_count FROM pending_digests WHERE id='a'").get())
+      .toEqual({ status: 'processing', retry_count: 1 });
+    completePendingDigest(db, 'a', 1);
+    expect(db.prepare('SELECT id FROM pending_digests').pluck().all()).toEqual(['b']);
   });
 });
 

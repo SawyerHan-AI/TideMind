@@ -1,6 +1,7 @@
 import type { SearchResult, HybridWeights, Intent, BrainNode, RelationType, BrainLink } from '../types.js';
 import type { IRepository } from '../db/repository.js';
-import { searchBM25 } from './bm25.js';
+import { searchBM25, type SearchOptions } from './bm25.js';
+import { filterCandidateIds } from '../db/node-filter.js';
 import { searchVector } from './vector.js';
 import { getParam } from '../strategy/loader.js';
 import { getGateStatus } from '../db/stats.js';
@@ -14,17 +15,7 @@ const log = createLogger('search');
 export async function searchHybrid(
   repo: IRepository,
   query: string,
-  options: {
-    limit?: number;
-    type?: string;
-    intent?: Intent;
-    context?: string;
-    createdAfter?: string;
-    createdBefore?: string;
-    excludeMeta?: boolean;
-    /** brain_recall match: 'and' = 严格全词必含; 'or'/undefined = 默认 OR 召回 */
-    matchMode?: 'and' | 'or';
-  } = {},
+  options: SearchOptions & { intent?: Intent; context?: string } = {},
 ): Promise<SearchResult[]> {
   const limit = options.limit ?? 10;
   // match=all（严格 AND）：BM25 走 AND 模式，并跳过模糊向量召回 + 邻居扩展，
@@ -32,33 +23,37 @@ export async function searchHybrid(
   // 原实现完全忽略 match，恒按 OR + 向量 + 邻居召回。
   const strictAnd = options.matchMode === 'and';
   // 过渡期：getGateStatus 尚未迁移到 repo 接口
-  const gates = getGateStatus(repo.rawDb);
+  const useVector = !strictAnd && getGateStatus(repo.rawDb).features.vector_search;
   const weights = getIntentWeights(options.intent);
-  log.debug(`hybrid query="${query.slice(0, 60)}" intent=${options.intent ?? 'default'} vectorEnabled=${gates.features.vector_search}`);
+  log.debug(`hybrid query="${query.slice(0, 60)}" intent=${options.intent ?? 'default'} vectorEnabled=${useVector}`);
 
-  // BM25 搜索（始终可用）
-  const bm25Results = searchBM25(repo, query, {
-    limit: 20,
-    type: options.type,
-    createdAfter: options.createdAfter,
-    createdBefore: options.createdBefore,
-    excludeMeta: options.excludeMeta,
-    matchMode: options.matchMode,
-  });
-
+  // 20 是小请求的候选池下限，不能截断索引模式或显式大请求。
+  const candidateLimit = Math.max(20, limit);
+  const byOrder = options.sort === 'recent' ? compareRecent : compareResults;
   // 向量搜索（需要门控通过）。strictAnd 时跳过：向量是模糊语义召回，
   // 会引入不含全部关键词的结果，违反 match=all 的"全词必含"语义。
   let vectorResults: SearchResult[] = [];
-  if (gates.features.vector_search && !strictAnd) {
+  if (useVector) {
+    // 最近排序在语义候选内进行，额外取一批相近的结果供重排。
+    const scoped = options.tags?.length || options.fromAgents?.length;
     vectorResults = await searchVector(repo, query, {
-      limit: 20,
+      limit: options.sort === 'recent' ? Math.max(candidateLimit, Math.min(limit * 5, 100)) : candidateLimit,
+      tags: options.tags,
+      fromAgents: options.fromAgents,
       type: options.type,
       context: options.context,
       createdAfter: options.createdAfter,
       createdBefore: options.createdBefore,
       excludeMeta: options.excludeMeta,
     });
+    if (scoped && vectorResults.length) {
+      const ids = new Set(filterCandidateIds(repo.rawDb, vectorResults.map(r => r.node.id), options));
+      vectorResults = vectorResults.filter(r => ids.has(r.node.id));
+    }
   }
+
+  // 等待向量期间节点可能被归档或编辑。异步调用结束后再同步读取关键词命中。
+  const bm25Results = searchBM25(repo, query, { ...options, limit: candidateLimit });
 
   // 合并结果
   const merged = new Map<string, {
@@ -107,6 +102,9 @@ export async function searchHybrid(
     results.push({ node: item.node, score, source: 'hybrid' });
   }
 
+  // 严格 AND 无需读取、展开并丢弃整批邻居；仍按相同的同分规则截取结果。
+  if (strictAnd) return results.sort(byOrder).slice(0, limit);
+
   // 排序，取 top 结果用于邻居扩展
   results.sort((a, b) => b.score - a.score);
 
@@ -138,8 +136,8 @@ export async function searchHybrid(
   const linksBySourceNeighbor = new Map<string, typeof allLinks[number]>();
   for (const link of allLinks) {
     // 确保链接两端包含某个 topResult
-  let sourceId: string | null;
-  let neighborId: string | null;
+    let sourceId: string;
+    let neighborId: string;
     if (resultIds.has(link.from_id) && !resultIds.has(link.to_id)) {
       sourceId = link.from_id;
       neighborId = link.to_id;
@@ -168,7 +166,8 @@ export async function searchHybrid(
   }
 
   // 批量获取所有邻居节点
-  const neighborNodeMap = repo.nodes.getNodesByIds([...neighborIdSet]);
+  const neighborIds = filterCandidateIds(repo.rawDb, [...neighborIdSet], options);
+  const neighborNodeMap = repo.nodes.getNodesByIds(neighborIds);
 
   // 对每个邻居,按 topForExpansion 顺序选第一个"有边"的 source;邻居分数只算一次。
   // topForExpansion 顺序由 results.sort(b.score - a.score) 得到,本身是确定性的。
@@ -180,7 +179,7 @@ export async function searchHybrid(
       if (seenNeighbors.has(neighborId) || resultIds.has(neighborId)) continue;
 
       const neighborNode = neighborNodeMap.get(neighborId);
-      if (!neighborNode || neighborNode.heat < 0.01) continue;
+      if (!neighborNode || neighborNode.heat <= 0.01) continue;
       // archived/superseded 不能只靠 heat 阈值兜:归档把 heat 设为 0.02(恰好 > 0.01),
       // supersede 保留 confirmed 链接——两者都会经邻居扩展把过时记忆泄漏回召回结果。
       // 与 bm25(SQL 层 archived=0 AND is_superseded=0)/ vector.ts:49 语义对齐。
@@ -213,16 +212,19 @@ export async function searchHybrid(
     }
   }
 
-  // 合并邻居结果,按分数降序、ID 字典序升序(tiebreak,避免两条同分节点顺序随机)。
-  let allResults = results.concat(neighborResults);
-  allResults.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
-  // match=all：只保留 BM25 严格 AND 命中集，丢弃邻居扩展（邻居可能不含全部关键词）。
-  if (strictAnd) {
-    const andIds = new Set(bm25Results.map(r => r.node.id));
-    allResults = allResults.filter(r => andIds.has(r.node.id));
-  }
-  log.debug(`bm25=${bm25Results.length} vector=${vectorResults.length} merged=${merged.size} 邻居=${neighborResults.length} strictAnd=${strictAnd} final=${Math.min(allResults.length, limit)}`);
+  // 合并邻居后按请求排序，同分时按 ID 稳定截取。
+  const allResults = results.concat(neighborResults).sort(byOrder);
+  log.debug(`bm25=${bm25Results.length} vector=${vectorResults.length} merged=${merged.size} 邻居=${neighborResults.length} final=${Math.min(allResults.length, limit)}`);
   return allResults.slice(0, limit);
+}
+
+function compareRecent(a: SearchResult, b: SearchResult): number {
+  if (a.node.created !== b.node.created) return a.node.created < b.node.created ? 1 : -1;
+  return compareResults(a, b);
+}
+
+function compareResults(a: SearchResult, b: SearchResult): number {
+  return b.score - a.score || a.node.id.localeCompare(b.node.id);
 }
 
 /**

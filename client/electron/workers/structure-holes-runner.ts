@@ -14,6 +14,7 @@
  *   绝不回退到主线程内联计算(那会重新引入冻结 bug)。打包后 worker 万一起不来,最坏
  *   结果是 structure-holes 面板显示旧缓存/空,严格优于 107s 冻结。
  */
+import { statSync } from 'node:fs'
 import { Worker } from 'node:worker_threads'
 import type Database from 'better-sqlite3'
 import type { StructureHole } from '@server/graph/structure-holes.js'
@@ -31,8 +32,13 @@ interface WorkerOutput {
   error?: string
 }
 
-let inflight: Promise<StructureHole[]> | null = null
-let activeWorker: Worker | null = null
+const inflight = new Map<string, Promise<StructureHole[]>>()
+const activeWorkers = new Set<Worker>()
+
+function databaseIdentity(dbPath: string): string {
+  const stat = statSync(dbPath, { bigint: true })
+  return `${stat.dev}:${stat.ino}`
+}
 
 function spawnAndCompute(dbPath: string): Promise<StructureHole[]> {
   const workerPath = getStructureHolesWorkerPath()
@@ -53,7 +59,7 @@ function spawnAndCompute(dbPath: string): Promise<StructureHole[]> {
       reject(err instanceof Error ? err : new Error(String(err)))
       return
     }
-    activeWorker = worker
+    activeWorkers.add(worker)
 
     const timer = setTimeout(() => {
       finish(() => {
@@ -79,6 +85,7 @@ function spawnAndCompute(dbPath: string): Promise<StructureHole[]> {
       })
     })
     worker.on('exit', (code) => {
+      activeWorkers.delete(worker)
       finish(() => {
         if (code === 0) reject(new Error('structure-holes worker 退出但未返回结果'))
         else reject(new Error(`structure-holes worker 异常退出,code=${code}`))
@@ -87,24 +94,26 @@ function spawnAndCompute(dbPath: string): Promise<StructureHole[]> {
   })
 }
 
-/**
- * 在 worker 里计算结构洞。single-flight:并发调用复用同一个 inflight Promise。
- * @param db 主线程的 better-sqlite3 连接,只用来取 db.name(DB 文件路径)传给 worker。
- */
+/** Only share a flight between connections to the same on-disk database. */
 export function runStructureHolesInWorker(db: Database.Database): Promise<StructureHole[]> {
-  if (inflight) return inflight
-  const dbPath = db.name
-  inflight = spawnAndCompute(dbPath).finally(() => {
-    inflight = null
-    activeWorker = null
-  })
-  return inflight
+  try {
+    if (!db.open || db.memory) throw new Error('Structure holes require an open file database')
+    const dbPath = db.name
+    const key = databaseIdentity(dbPath)
+    const pending = inflight.get(key)
+    if (pending) return pending
+    const job = spawnAndCompute(dbPath).then(holes => {
+      if (databaseIdentity(dbPath) !== key) throw new Error('Database changed while computing structure holes')
+      return holes
+    }).finally(() => { inflight.delete(key) })
+    inflight.set(key, job)
+    return job
+  } catch (error) {
+    return Promise.reject(error)
+  }
 }
 
-/** 停 daemon / 退出时调用:等待线程真实退出，避免sidecar/read connection泄漏。 */
+/** 等到所有线程退出才允许关闭或替换数据库。 */
 export async function terminateStructureHolesWorker(): Promise<void> {
-  const worker = activeWorker
-  if (!worker) return
-  activeWorker = null
-  await worker.terminate()
+  await Promise.all([...activeWorkers].map(worker => worker.terminate()))
 }

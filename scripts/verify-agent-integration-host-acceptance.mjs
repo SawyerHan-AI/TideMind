@@ -809,7 +809,7 @@ export function validateAntigravitySharedActivityReceipt(raw, expected, assertio
     'releaseContractSha256','databaseSchemaVersion','databaseSchemaSha256','evidenceScope','id','requestedInstallationId',
     'bindingId','bindingGeneration','agentId','activationRunId','activityGenerationSha256','artifactSha256','componentKey',
     'signalName','tideMindVersion','adapterVersion','projectionVersion','domainEvidenceHash','observedAt','evidenceHash','exportHash'], label)
-  if (!['0.2.101', '0.2.102', '0.2.103', '0.2.104'].includes(expected.appVersion) || !['antigravity-app','antigravity-cli'].includes(expected.hostVariant)
+  if (!['0.2.101', '0.2.102', '0.2.103', '0.2.104', '0.2.105'].includes(expected.appVersion) || !['antigravity-app','antigravity-cli'].includes(expected.hostVariant)
     || expected.stepId !== 'lifecycle_session_start') throw new Error(`${label} is outside the Antigravity startup contract`)
   for (const [key,value] of Object.entries({exporterVersion:2,evidenceScope:'configuration_domain',
     ledgerSource:expected.allowFixtureActivity ? 'fixture' : 'real_profile',captureNonce:expected.captureNonce,

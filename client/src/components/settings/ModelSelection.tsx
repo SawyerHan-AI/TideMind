@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AlertTriangle, Check, Loader2 } from 'lucide-react'
+import { useConfigAutosave } from './useSettingsAutosave'
 import { useIPC } from '../../hooks/useIPC'
 import { safeJsonParse } from '../../lib/json'
 import { Field, Section } from './shared'
@@ -58,6 +59,7 @@ interface ModelRouteConfig {
     provider?: string
     connection?: string
     model?: string
+    dimensions?: number
   }
 }
 
@@ -337,36 +339,41 @@ export function ModelSelection() {
     return () => { cancelled = true }
   }, [cliConnectionIds, config])
 
-  const [lightValue, setLightValue] = useState('')
-  const [standardValue, setStandardValue] = useState('')
-  const [heavyValue, setHeavyValue] = useState('')
-  const [embValue, setEmbValue] = useState('')
-  const [saved, setSaved] = useState(false)
-  const [saveError, setSaveError] = useState(false)
   const [reembedding, setReembedding] = useState(false)
   const [reembedError, setReembedError] = useState(false)
-  const dirty = useRef(false)
-  const saveNowRef = useRef<((light: string, standard: string, heavy: string, embedding: string) => void) | null>(null)
+  const { edits, edit, status, retry } = useConfigAutosave(300)
+  const current = config as ModelRouteConfig | null
+  const llm = { ...current?.llm, ...edits.llm }
+  const embedding = { ...current?.embedding, ...edits.embedding }
+  const resolve = (connectionId: string | undefined, provider: string, model: string) => {
+    if (connectionId) return encode(connectionId, model)
+    const matching = connections.find(connection => !connection.archived && connection.provider_type === provider)
+    return encode(matching?.id ?? '', model)
+  }
+  const provider = llm.provider ?? 'anthropic'
+  const lightValue = resolve(llm.light_connection, llm.light_provider ?? provider, llm.light_model || 'claude-haiku-4-5')
+  const standardValue = resolve(llm.standard_connection, llm.standard_provider ?? provider, llm.standard_model || 'claude-sonnet-4-6')
+  const heavyValue = resolve(llm.heavy_connection, llm.heavy_provider ?? provider, llm.heavy_model || 'claude-opus-4-7')
+  const embValue = resolve(embedding.connection, embedding.provider ?? 'vertex', embedding.model || 'gemini-embedding-001')
 
-  const userSetter = (setter: React.Dispatch<React.SetStateAction<string>>) => (value: string) => {
-    dirty.current = true
-    setter(value)
+  // Only bind a route that the user selected. Inferred legacy connections and
+  // custom dimensions in other routes must never be persisted as side effects.
+  const selectRoute = (tier: 'light' | 'standard' | 'heavy' | 'embedding') => (value: string) => {
+    const { connectionId, model } = decode(value)
+    const provider = connMap.get(connectionId)?.provider_type
+    if (!provider || !model) return
+    if (tier === 'embedding') {
+      edit({ embedding: { connection: connectionId, provider, model, dimensions: provider === 'ollama' ? 768 : 3072 } })
+    } else {
+      edit({ llm: { [`${tier}_connection`]: connectionId, [`${tier}_provider`]: provider, [`${tier}_model`]: model } })
+    }
   }
 
   useEffect(() => {
-    if (!config || connectionData === null) return
-    const current = config as ModelRouteConfig
-    const resolve = (connectionId: string | undefined, provider: string | undefined, model: string, fallbackModel: string) => {
-      if (connectionId) return encode(connectionId, model || fallbackModel)
-      const matching = connections.find(connection => !connection.archived && connection.provider_type === provider)
-      return encode(matching?.id ?? '', model || fallbackModel)
-    }
-    const provider = current.llm?.provider ?? 'anthropic'
-    setLightValue(resolve(current.llm?.light_connection, current.llm?.light_provider ?? provider, current.llm?.light_model ?? '', 'claude-haiku-4-5'))
-    setStandardValue(resolve(current.llm?.standard_connection, current.llm?.standard_provider ?? provider, current.llm?.standard_model ?? '', 'claude-sonnet-4-6'))
-    setHeavyValue(resolve(current.llm?.heavy_connection, current.llm?.heavy_provider ?? provider, current.llm?.heavy_model ?? '', 'claude-opus-4-7'))
-    setEmbValue(resolve(current.embedding?.connection, current.embedding?.provider ?? 'vertex', current.embedding?.model ?? '', 'gemini-embedding-001'))
-  }, [config, connectionData, connections, connMap])
+    if (status !== 'saved') return
+    refetchConfig()
+    recheckReembed()
+  }, [status, refetchConfig, recheckReembed])
 
   useEffect(() => {
     const timer = setInterval(() => recheckReembed(), reembedding || reembedStatus?.needed ? 5000 : 15000)
@@ -377,65 +384,17 @@ export function ModelSelection() {
     if (reembedStatus?.coverage.mode === 'ready') setReembedError(false)
   }, [reembedStatus])
 
-  const saveNow = useCallback(async (lightValue: string, standardValue: string, heavyValue: string, embeddingValue: string) => {
-    const light = decode(lightValue)
-    const standard = decode(standardValue)
-    const heavy = decode(heavyValue)
-    const embedding = decode(embeddingValue)
-    const current = config as ModelRouteConfig | null
-    const provider = (connectionId: string, fallback: string) => connMap.get(connectionId)?.provider_type ?? fallback
-    try {
-      const result = await window.api.config.update({
-        llm: {
-          provider: provider(light.connectionId, 'anthropic'),
-          light_connection: light.connectionId || undefined,
-          light_provider: provider(light.connectionId, current?.llm?.light_provider ?? current?.llm?.provider ?? 'anthropic'),
-          standard_connection: standard.connectionId || undefined,
-          standard_provider: provider(standard.connectionId, current?.llm?.standard_provider ?? current?.llm?.provider ?? 'anthropic'),
-          heavy_connection: heavy.connectionId || undefined,
-          heavy_provider: provider(heavy.connectionId, current?.llm?.heavy_provider ?? current?.llm?.provider ?? 'anthropic'),
-          light_model: light.model,
-          standard_model: standard.model,
-          heavy_model: heavy.model,
-        },
-        embedding: {
-          connection: embedding.connectionId || undefined,
-          provider: provider(embedding.connectionId, current?.embedding?.provider ?? 'vertex'),
-          model: embedding.model,
-          dimensions: provider(embedding.connectionId, 'vertex') === 'ollama' ? 768 : 3072,
-        },
-      })
-      if (result?.success === false) throw new Error('save failed')
-      dirty.current = false
-      setSaveError(false)
-      setSaved(true)
-      setTimeout(() => setSaved(false), 2000)
-      refetchConfig()
-      recheckReembed()
-    } catch {
-      setSaved(false)
-      setSaveError(true)
-    }
-  }, [config, connMap, refetchConfig, recheckReembed])
-  saveNowRef.current = saveNow
-
-  useEffect(() => {
-    if (!dirty.current) return
-    const timer = setTimeout(() => saveNowRef.current?.(lightValue, standardValue, heavyValue, embValue), 300)
-    return () => clearTimeout(timer)
-  }, [lightValue, standardValue, heavyValue, embValue])
-
   const selectedEmbedding = decode(embValue)
-  const embeddingDimensions = connMap.get(selectedEmbedding.connectionId)?.provider_type === 'ollama' ? 768 : 3072
+  const embeddingDimensions = embedding.dimensions ?? (connMap.get(selectedEmbedding.connectionId)?.provider_type === 'ollama' ? 768 : 3072)
 
   return (
     <div className="space-y-6 max-w-lg">
       <Section title="LLM">
         <div className="space-y-5">
           {[
-            ['light', t('model.selection.lightModel'), t('model.selection.lightModelTip'), t('model.selection.lightModelUsage'), lightValue, userSetter(setLightValue)],
-            ['standard', t('model.selection.standardModel'), t('model.selection.standardModelTip'), t('model.selection.standardModelUsage'), standardValue, userSetter(setStandardValue)],
-            ['heavy', t('model.selection.heavyModel'), t('model.selection.heavyModelTip'), t('model.selection.heavyModelUsage'), heavyValue, userSetter(setHeavyValue)],
+            ['light', t('model.selection.lightModel'), t('model.selection.lightModelTip'), t('model.selection.lightModelUsage'), lightValue, selectRoute('light')],
+            ['standard', t('model.selection.standardModel'), t('model.selection.standardModelTip'), t('model.selection.standardModelUsage'), standardValue, selectRoute('standard')],
+            ['heavy', t('model.selection.heavyModel'), t('model.selection.heavyModelTip'), t('model.selection.heavyModelUsage'), heavyValue, selectRoute('heavy')],
           ].map(([key, label, tip, usage, value, onChange]) => (
             <div key={key as string} className="space-y-2">
               <Field label={label as string} tip={tip as string}>
@@ -456,7 +415,7 @@ export function ModelSelection() {
       <Section title="Embedding">
         <div className="space-y-3">
           <Field label={t('model.selection.embeddingModel')} tip={t('model.selection.embeddingModelTip')}>
-            <ModelRouteFields value={embValue} onChange={userSetter(setEmbValue)} connections={connections} catalogs={catalogs} embedding />
+            <ModelRouteFields value={embValue} onChange={selectRoute('embedding')} connections={connections} catalogs={catalogs} embedding />
           </Field>
           <div className="flex items-center gap-4 text-[10px] text-gray-500">
             <span>{t('model.selection.dimensions')}: {embeddingDimensions}</span>
@@ -498,11 +457,11 @@ export function ModelSelection() {
         </div>
       </Section>
 
-      {saved && <div className="flex items-center gap-1.5 text-xs text-green-400"><Check size={12} />{t('model.selection.saved')}</div>}
-      {saveError && (
+      {status === 'saved' && <div className="flex items-center gap-1.5 text-xs text-green-400"><Check size={12} />{t('model.selection.saved')}</div>}
+      {status === 'error' && (
         <div className="flex items-center gap-1.5 text-xs text-red-400">
           <AlertTriangle size={12} />{t('model.selection.saveFailed')}
-          <button onClick={() => saveNow(lightValue, standardValue, heavyValue, embValue)} className="ml-1 underline hover:text-red-300">
+          <button onClick={retry} className="ml-1 underline hover:text-red-300">
             {t('model.selection.retry')}
           </button>
         </div>

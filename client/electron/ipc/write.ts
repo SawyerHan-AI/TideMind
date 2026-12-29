@@ -1,11 +1,10 @@
 import { ipcMain } from 'electron'
 import type Database from 'better-sqlite3'
 import { digest } from '@server/tools/digest.js'
-import { getNode, listArchivedNodes } from '@server/db/nodes.js'
+import { getNode, listArchivedNodes, parseTags } from '@server/db/nodes.js'
 import { logOperation, logStrategyFeedback } from '@server/db/log.js'
 import {
   reArchiveNodeWithVectors,
-  supersedeNodeWithLinks,
   unarchiveNodeRecordOnly,
 } from '@server/db/node-lifecycle.js'
 import { SqliteRepository } from '@server/db/sqlite-repository.js'
@@ -23,7 +22,7 @@ export function registerWriteHandlers(db: Database.Database): void {
   const repo = new SqliteRepository(db)
 
   // editNode → 创建新节点 + supersede 旧节点（与笔记同步更新行为一致）
-  ipcMain.handle('write:editNode', async (_e, nodeId: unknown, newContent: unknown, newTitle: unknown, reason: unknown) => {
+  ipcMain.handle('write:editNode', async (_e, nodeId: unknown, newContent: unknown, newTitle: unknown, reason: unknown, version?: unknown, editSeq?: unknown) => {
     const parsed = parseEditNodeArgs(nodeId, newContent, newTitle, reason)
     if (!parsed.ok) return parsed.error
     const args = parsed.data
@@ -34,32 +33,25 @@ export function registerWriteHandlers(db: Database.Database): void {
         return { success: false, error: `节点 ${args.nodeId} 不存在` }
       }
 
-      // 创建新版本节点
+      if (oldNode.archived || oldNode.is_superseded
+        || (version !== undefined && version !== oldNode.version)
+        || (editSeq !== undefined && editSeq !== oldNode.edit_seq)) {
+        return { success: false, error: 'edit_conflict' }
+      }
+
       const result = await digest(repo, {
         content: args.newContent,
         title: args.newTitle ?? undefined,
         source: { tool: 'client' },
         context: args.reason,
-        tags: oldNode.tags ? JSON.parse(oldNode.tags) : undefined,
+        tags: oldNode.tags ? parseTags(oldNode.tags) : undefined,
         async: false,
-      }, {foreground:true})
+      }, { foreground: true, replace: oldNode })
 
       const newNodeId = result.created_nodes?.[0]?.id
       if (!newNodeId) {
         return { success: false, error: '新节点创建失败' }
       }
-
-      // 迁移链接 + 标记旧节点
-      supersedeNodeWithLinks(db, args.nodeId, newNodeId)
-
-      // 记录修改审计
-      logOperation(db, {
-        operation: 'digest',
-        input_summary: `edit: ${args.nodeId} → ${newNodeId}`,
-        context: args.reason,
-        output_node_ids: [newNodeId],
-        tool: 'client',
-      })
 
       const newNode = getNode(db, newNodeId)
       return { success: true, newNodeId, newVersion: newNode?.version }
@@ -74,39 +66,38 @@ export function registerWriteHandlers(db: Database.Database): void {
     if (!parsedId.ok) return parsedId.error
 
     try {
-      await digest(repo, {
+      const result = await digest(repo, {
         content: '',
         target_node: parsedId.data,
         intent: 'archive',
         source: { tool: 'client' },
         async: false,
       }, {foreground:true})
-      return { success: true }
+      return result.status === 'processed'
+        ? { success: true }
+        : { success: false, error: result.reject_reason }
     } catch (err) {
       return { success: false, error: (err as Error).message }
     }
   })
 
-  // deleteLink → 通过 digest correction with target_link
-  ipcMain.handle('write:deleteLink', async (_e, linkId: unknown) => {
+  // 桌面选择的是具体链接。MCP 的 target_link 则表示断开两个节点间的所有关系。
+  ipcMain.handle('write:deleteLink', (_e, linkId: unknown) => {
     const parsedId = parseNodeId(linkId, 'linkId')
     if (!parsedId.ok) return parsedId.error
-
     try {
-      // digest 接口用 from/to 而非 linkId，需要先查端点
-      const link = db.prepare('SELECT from_id, to_id FROM links WHERE id = ? AND deleted = 0').get(parsedId.data) as
-        | { from_id: string; to_id: string }
-        | undefined
-      if (!link) return { success: false, error: 'Link not found' }
-
-      await digest(repo, {
-        content: '',
-        target_link: { from: link.from_id, to: link.to_id },
-        intent: 'correction',
-        source: { tool: 'client' },
-        async: false,
-      }, {foreground:true})
-      return { success: true }
+      return db.transaction(() => {
+        const link = db.prepare('SELECT from_id, to_id FROM links WHERE id = ? AND deleted = 0')
+          .get(parsedId.data) as { from_id: string; to_id: string } | undefined
+        if (!link) return { success: false, error: 'Link not found' }
+        repo.links.deleteLink(parsedId.data)
+        logOperation(db, {
+          operation: 'digest',
+          input_summary: `unlink: ${link.from_id} → ${link.to_id}`,
+          tool: 'client',
+        })
+        return { success: true }
+      }).immediate()
     } catch (err) {
       return { success: false, error: (err as Error).message }
     }

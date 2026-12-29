@@ -6,9 +6,9 @@
 // ============================================================
 
 import type Database from 'better-sqlite3';
-import type { BrainNode, BrainLink, RelationType, LinkRelation } from '../types.js';
-import { getNode } from '../db/nodes.js';
-import { updateLinkStatus, updateLinkRelation, deleteLink } from '../db/links.js';
+import type { BrainNode, RelationType, LinkRelation } from '../types.js';
+import { getNode, isCurrentModelInput } from '../db/nodes.js';
+import { updateLinkStatus, updateLinkRelation, deleteLink, isCurrentModelLink, type LinkSnapshot } from '../db/links.js';
 import { isLlmConfigured } from '../config.js';
 import { callLLM, LLMServiceError } from '../llm/client.js';
 import { getParam, getPrompt, getLLMOptions, renderUserPrompt } from '../strategy/loader.js';
@@ -53,7 +53,6 @@ const FALLBACK_SYSTEM = `你是关系评估器。判断多对记忆之间的关�
 const BATCH_SIZE = 10;
 const CONTENT_PER_LINK = 500;
 
-type LinkRow = BrainLink & { auto: number };
 
 export interface LinkEvaluateResult {
   evaluated: number;
@@ -100,21 +99,25 @@ export async function runLinkEvaluate(
       AND status NOT IN ('confirmed', 'rejected_by_user')
       AND created > ?
       AND deleted = 0
+      AND EXISTS (SELECT 1 FROM nodes WHERE id = links.from_id AND archived = 0 AND is_superseded = 0)
+      AND EXISTS (SELECT 1 FROM nodes WHERE id = links.to_id AND archived = 0 AND is_superseded = 0)
     ORDER BY created DESC
     LIMIT ?
-  `).all(lookbackCutoff, maxLinks) as LinkRow[];
+  `).all(lookbackCutoff, maxLinks) as LinkSnapshot[];
 
   const pendingLinks = db.prepare(`
     SELECT * FROM links
     WHERE status = 'pending'
       AND deleted = 0
+      AND EXISTS (SELECT 1 FROM nodes WHERE id = links.from_id AND archived = 0 AND is_superseded = 0)
+      AND EXISTS (SELECT 1 FROM nodes WHERE id = links.to_id AND archived = 0 AND is_superseded = 0)
     ORDER BY created ASC
     LIMIT ?
-  `).all(maxLinks) as LinkRow[];
+  `).all(maxLinks) as LinkSnapshot[];
 
   // 合并去重（pending 链接可能也在 recent auto 中）
   const seen = new Set<string>();
-  const allLinks: LinkRow[] = [];
+  const allLinks: LinkSnapshot[] = [];
   for (const link of [...recentAutoLinks, ...pendingLinks]) {
     if (!seen.has(link.id)) {
       seen.add(link.id);
@@ -125,7 +128,7 @@ export async function runLinkEvaluate(
   if (allLinks.length === 0) return { evaluated: 0, confirmed: 0, deleted: 0 };
 
   let deleted = 0;
-  const toEvaluate: LinkRow[] = allLinks;
+  const toEvaluate: LinkSnapshot[] = allLinks;
 
   // 预加载节点
   const nodeCache = new Map<string, BrainNode>();
@@ -133,7 +136,7 @@ export async function runLinkEvaluate(
     for (const id of [link.from_id, link.to_id]) {
       if (!nodeCache.has(id)) {
         const n = getNode(db, id);
-        if (n) nodeCache.set(id, n);
+        if (n && !n.archived && !n.is_superseded) nodeCache.set(id, n);
       }
     }
   }
@@ -181,13 +184,10 @@ export async function runLinkEvaluate(
 
 async function evaluateBatch(
   db: Database.Database,
-  links: LinkRow[],
+  links: LinkSnapshot[],
   nodeCache: Map<string, BrainNode>,
   signal?: AbortSignal,
 ): Promise<{ confirmed: number; deleted: number }> {
-  let confirmed = 0;
-  let deleted = 0;
-
   try {
     // 构建 prompt
     const parts: string[] = [];
@@ -214,36 +214,33 @@ async function evaluateBatch(
       signal,
     });
 
-    const results = parseBatchResults(response);
-    const resultByIndex = new Map<number, { valid: boolean; relation?: string; confidence?: number }>();
-    for (const r of results) {
-      if (r.index != null) resultByIndex.set(r.index, r);
-    }
-
-    for (let i = 0; i < links.length; i++) {
-      const link = links[i];
-      const result = resultByIndex.get(i + 1);
-
-      if (!result) continue; // LLM 没返回这对的结果，跳过
-
-      if (!result.valid) {
-        // 关系不成立 → 删除
-        deleteLink(db, link.id);
-        deleted++;
-      } else if (result.relation && VALID_RELATIONS.has(result.relation)) {
-        // 关系成立 → 更新关系类型并确认
-        const confidence = result.confidence ?? 0.7;
-        const newRelation: LinkRelation[] = [{ type: result.relation as RelationType, confidence }];
-        updateLinkRelation(db, link.id, newRelation);
-        if (link.status === 'pending') {
-          updateLinkStatus(db, link.id, 'confirmed');
+    if (signal?.aborted) throw signal.reason ?? new Error('link-evaluate aborted');
+    const results = new Map(parseBatchResults(response).map(item => [item.index, item]));
+    if (!results.size) return { confirmed: 0, deleted: 0 };
+    return db.transaction(() => {
+      let confirmed = 0;
+      let deleted = 0;
+      for (const [index, link] of links.entries()) {
+        const result = results.get(index + 1);
+        if (!result || !isCurrentModelLink(db, link)
+          || !isCurrentModelInput(db, nodeCache.get(link.from_id)!)
+          || !isCurrentModelInput(db, nodeCache.get(link.to_id)!)) continue;
+        if (!result.valid) {
+          deleteLink(db, link.id);
+          deleted++;
+        } else if (result.relation && VALID_RELATIONS.has(result.relation)) {
+          const confidence = result.confidence ?? 0.7;
+          const newRelation: LinkRelation[] = [{ type: result.relation as RelationType, confidence }];
+          updateLinkRelation(db, link.id, newRelation);
+          if (link.status === 'pending') updateLinkStatus(db, link.id, 'confirmed');
+          confirmed++;
         }
-        confirmed++;
       }
-    }
+      return { confirmed, deleted };
+    }).immediate();
   } catch (err) {
     // 与 annotate.ts 同处理:LLMServiceError 必须抛出让 scheduler 熔断生效。
-    if (err instanceof LLMServiceError) throw err;
+    if (signal?.aborted || err instanceof LLMServiceError) throw err;
     // 程序员错误(TypeError / ReferenceError / SyntaxError)也必须向上抛,
     // 否则代码 bug 被静默吞掉,问题不可见。冒到 scheduler 后由 'programmer bug'
     // 分支统一 log.error 标记,daemon 不中断。
@@ -254,7 +251,7 @@ async function evaluateBatch(
     log.warn(`链接评估批次失败: ${(err as Error).message}`);
   }
 
-  return { confirmed, deleted };
+  return { confirmed: 0, deleted: 0 };
 }
 
 function parseBatchResults(response: string): Array<{
@@ -267,11 +264,11 @@ function parseBatchResults(response: string): Array<{
   if (!Array.isArray(parsed)) return [];
 
   return parsed
-    .filter(item => typeof item.index === 'number' && typeof item.valid === 'boolean')
+    .filter(item => item && Number.isInteger(item.index) && typeof item.valid === 'boolean')
     .map(item => ({
       index: item.index as number,
       valid: item.valid as boolean,
       relation: typeof item.relation === 'string' ? item.relation : undefined,
-      confidence: typeof item.confidence === 'number' ? item.confidence : undefined,
+      confidence: typeof item.confidence === 'number' && item.confidence >= 0 && item.confidence <= 1 ? item.confidence : undefined,
     }));
 }

@@ -5,7 +5,7 @@ import { createLogger } from '@server/utils/logger.js';
 import { getCloudBaseUrl, isLoggedIn, refreshTokenIfNeeded } from './auth-client.js';
 import {
   INSTALLATION_ID_HEADER, ensureRegisteredOutcome, getInstallationId, getLastRegistration,
-  getLastRegistrationOutcome, resetDeviceRegistration,
+  getLastRegistrationOutcome, getRegistrationEpoch, resetDeviceRegistration,
   type DeviceRegistration, type RegistrationOutcome,
 } from './device.js';
 import { clearDeferredUploads, releaseParkedUploads } from './upload-deferral.js';
@@ -40,7 +40,7 @@ function syncActive(): boolean {
 }
 
 function commit(db: Database.Database, next: Parameters<typeof writeLocalRole>[1]): void {
-  let changed = false;
+  let changed: boolean;
   try { changed = writeLocalRole(db, next); } catch (error) {
     log.warn(`local role write failed: ${(error as Error).message}`);
     return;
@@ -56,16 +56,19 @@ function commit(db: Database.Database, next: Parameters<typeof writeLocalRole>[1
  * 不联网的求值。登录状态或同步开关发生任何变化时调用。
  * - 未登录或未开同步：本机承担整理。
  * - 已登录且开启同步：沿用云端给过的角色；从未取得过则先不承担，等 syncRoleWithServer。
+ * - 新登录时 reset：主设备 revision 只在同一账号内可比，不能沿用旧账号的角色。
  */
-export function evaluateLocalRole(db: Database.Database): void {
+export function evaluateLocalRole(db: Database.Database, options: { reset?: boolean } = {}): void {
   if (!syncActive()) {
     resetDeviceRegistration();
     commit(db, { organizer: true, revision: null, source: 'local' });
     return;
   }
-  let current = null;
-  try { current = readLocalRoleRecord(db); } catch { /* 视为从未取得 */ }
-  if (current && current.source !== 'local') return;
+  if (!options.reset) {
+    let current = null;
+    try { current = readLocalRoleRecord(db); } catch { /* 视为从未取得 */ }
+    if (current && current.source !== 'local') return;
+  }
   commit(db, { organizer: false, revision: null, source: 'local' });
 }
 
@@ -82,15 +85,22 @@ function applyRegistration(db: Database.Database, registration: DeviceRegistrati
 export function applyPrimaryState(
   db: Database.Database,
   state: { primaryDeviceId: string | null; revision: number },
+  cancelled?: () => boolean,
 ): void {
-  if (!syncActive()) return;
+  if (cancelled?.() || !db.open || !syncActive()) return;
   const deviceId = getLastRegistration()?.id;
   if (!deviceId) {
     // 还不知道本机的设备 ID（注册未完成或失败过）：改为向云端注册并取回当前状态。
-    void syncRoleWithServer(db, { force: true });
+    void syncRoleWithServer(db, { force: true, cancelled });
     return;
   }
   commit(db, { organizer: state.primaryDeviceId === deviceId, revision: state.revision, source: 'server' });
+}
+
+interface RoleRequestOptions {
+  force?: boolean;
+  userInitiated?: boolean;
+  cancelled?: () => boolean;
 }
 
 /**
@@ -99,7 +109,7 @@ export function applyPrimaryState(
  */
 export async function syncRoleWithServer(
   db: Database.Database,
-  options: { force?: boolean; userInitiated?: boolean } = {},
+  options: RoleRequestOptions = {},
 ): Promise<DeviceRegistration | null> {
   const outcome = await syncRoleOutcome(db, options);
   return outcome.status === 'registered' ? outcome.registration : null;
@@ -108,16 +118,19 @@ export async function syncRoleWithServer(
 /** 同 syncRoleWithServer，但返回带状态的注册结果。 */
 export async function syncRoleOutcome(
   db: Database.Database,
-  options: { force?: boolean; userInitiated?: boolean } = {},
+  options: RoleRequestOptions = {},
 ): Promise<RegistrationOutcome> {
   try {
-    if (!syncActive()) return { status: 'not_signed_in' };
+    if (options.cancelled?.() || !syncActive()) return { status: 'not_signed_in' };
+    const epoch = getRegistrationEpoch();
     const before = getLastRegistrationOutcome()?.status;
-    const outcome = await ensureRegisteredOutcome(db, {
-      force: options.force,
-      userInitiated: options.userInitiated,
-      claimsPrimary: legacySwitchOff() ? false : undefined,
-    });
+    const request = { ...options, claimsPrimary: legacySwitchOff() ? false : undefined };
+    let outcome: RegistrationOutcome;
+    do {
+      outcome = await ensureRegisteredOutcome(db, request);
+      if (options.cancelled?.() || getRegistrationEpoch() !== epoch || !db.open || !syncActive()) return { status: 'not_signed_in' };
+      // 已缓存的超限也可能在 await 期间被套餐变化清除，不能据此撤销角色或暂存上传。
+    } while (outcome.status === 'device_limit' && outcome !== getLastRegistrationOutcome());
     if (outcome.status === 'registered') {
       applyRegistration(db, outcome.registration);
       // 设备数超限期间暂存的整理结果在注册成功后放行。不依赖“上一次结果”：
@@ -138,8 +151,10 @@ export async function syncRoleOutcome(
     log.warn(`role sync failed: ${(error as Error).message}`);
     return { status: 'transient', detail: (error as Error).message };
   } finally {
-    initialRoleSettled = true;
-    resolveInitialRole?.();
+    if (!options.cancelled?.()) {
+      initialRoleSettled = true;
+      resolveInitialRole?.();
+    }
   }
 }
 
@@ -159,9 +174,17 @@ export async function waitForInitialRole(timeoutMs: number): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-async function authorizedFetch(db: Database.Database, path: string, init: RequestInit): Promise<Response | null> {
+function requireCurrentSession(db: Database.Database, epoch: number): void {
+  if (epoch !== getRegistrationEpoch() || !db.open) throw new Error('not_logged_in');
+}
+
+async function authorizedFetch(
+  db: Database.Database, path: string, init: RequestInit, epoch = getRegistrationEpoch(),
+): Promise<Response> {
+  requireCurrentSession(db, epoch);
   const token = await refreshTokenIfNeeded();
-  if (!token) return null;
+  requireCurrentSession(db, epoch);
+  if (!token) throw new Error('not_logged_in');
   const res = await fetch(`${getCloudBaseUrl()}${path}`, {
     ...init,
     headers: {
@@ -172,6 +195,7 @@ async function authorizedFetch(db: Database.Database, path: string, init: Reques
     },
     signal: AbortSignal.timeout(15_000),
   });
+  requireCurrentSession(db, epoch);
   noteUnauthorized(res.status);
   return res;
 }
@@ -210,19 +234,26 @@ export interface DeviceListResult {
   deviceLimit: number | null;
 }
 
-export async function fetchDeviceList(db: Database.Database): Promise<DeviceListResult> {
-  // 打开账号页或点“重试”是用户主动操作：设备数超限时也重新注册一次（至多每 30 秒）。
-  const outcome = await syncRoleOutcome(db, { userInitiated: getLastRegistrationOutcome()?.status === 'device_limit' });
+export async function fetchDeviceList(db: Database.Database, options: { automatic?: boolean; cancelled?: () => boolean } = {}): Promise<DeviceListResult> {
+  // 首次打开和手动重试可使用 30 秒窗口；列表自动刷新仅按既有后台周期复核设备上限。
+  const epoch = getRegistrationEpoch();
+  const limited = getLastRegistrationOutcome()?.status === 'device_limit';
+  const outcome = await syncRoleOutcome(db, {
+    userInitiated: limited && !options.automatic,
+    force: limited && options.automatic,
+    cancelled: options.cancelled,
+  });
+  if (options.cancelled?.()) throw new Error('cancelled');
   const registration = outcome.status === 'registered' ? outcome.registration : null;
-  const res = await authorizedFetch(db, '/api/v1/sync/devices', { method: 'GET' });
-  if (!res) throw new Error('not_logged_in');
+  const res = await authorizedFetch(db, '/api/v1/sync/devices', { method: 'GET' }, epoch);
   if (!res.ok) throw new Error(`devices ${res.status}`);
   const data = await res.json() as {
     devices?: Array<Record<string, unknown>>; primary_device_id?: unknown; primary_device_revision?: unknown;
   };
+  requireCurrentSession(db, epoch);
   const upgraded = typeof data.primary_device_revision === 'number';
   const primaryDeviceId = typeof data.primary_device_id === 'string' ? data.primary_device_id : null;
-  if (upgraded) applyPrimaryState(db, { primaryDeviceId, revision: data.primary_device_revision as number });
+  if (upgraded) applyPrimaryState(db, { primaryDeviceId, revision: data.primary_device_revision as number }, options.cancelled);
   return {
     devices: (data.devices ?? []).map(d => ({
       id: String(d.id),
@@ -243,13 +274,14 @@ export async function fetchDeviceList(db: Database.Database): Promise<DeviceList
 
 export async function setPrimaryDevice(db: Database.Database, deviceId: string): Promise<void> {
   // 确保本机设备 ID 已知，才能判断切换后本机是不是主设备。
+  const epoch = getRegistrationEpoch();
   await syncRoleWithServer(db);
   const res = await authorizedFetch(db, '/api/v1/sync/primary-device', {
     method: 'PUT', body: JSON.stringify({ device_id: deviceId }),
-  });
-  if (!res) throw new Error('not_logged_in');
+  }, epoch);
   if (!res.ok) throw new Error(`primary-device ${res.status}`);
   const data = await res.json() as { primary_device_id?: unknown; primary_device_revision?: unknown };
+  requireCurrentSession(db, epoch);
   if (typeof data.primary_device_revision !== 'number') throw new Error('cloud_not_upgraded');
   applyPrimaryState(db, {
     primaryDeviceId: typeof data.primary_device_id === 'string' ? data.primary_device_id : null,

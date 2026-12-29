@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Cloud, Mail, LogOut, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { useCloudStatus } from '../../hooks/useCloudStatus'
@@ -10,15 +10,15 @@ import { brand, btnText } from '../../lib/tokens'
 
 /** 产品决策 #10(2026-05-20):本月 LLM 用量常驻卡片(简洁版,Power user 可点
  *  Settings → Model Usage 看完整明细;这里只一个数字 + 一句话总结)。 */
-function LlmCostThisMonthSection() {
+function LlmCostThisMonthSection({ resume }: { resume: number }) {
   const { t } = useTranslation()
-  const [cost, setCost] = useState<number | null>(null)
-  const [callCount, setCallCount] = useState<number>(0)
+  const [usage, setUsage] = useState<{ cost: number; calls: number; unpriced: number } | null>(null)
   // F15: 订阅 cloud/operations 变更,让 LLM 调用发生后这块自动刷新。
   // 复用 'cloud' scope —— sync-client emit 此 scope 时也 implies LLM 用量有更新。
   const rev = useDataRevision(['cloud'])
 
   useEffect(() => {
+    if (document.visibilityState !== 'visible') return
     let cancelled = false
     // 本月起点用本地日期拼接,不能走 toISOString()——后者是 UTC,UTC+8 用户
     // 本地 6/1 00:00 会被截成 '2026-05-31',把 5 月底的调用误计入本月,
@@ -26,21 +26,24 @@ function LlmCostThisMonthSection() {
     const now = new Date()
     const after = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`
     window.api.stats.tokenUsageFiltered({ after, limit: 1, offset: 0 })
-      .then((data: { operationStats?: Array<{ estimated_cost: number; cnt: number }> } | null) => {
+      .then((data: { operationStats?: Array<{ estimated_cost: number; cnt: number; unpriced_call_count?: number }> } | null) => {
         if (cancelled || !data?.operationStats) return
         const total = data.operationStats.reduce((s, op) => s + (op.estimated_cost ?? 0), 0)
         const calls = data.operationStats.reduce((s, op) => s + (op.cnt ?? 0), 0)
-        setCost(total)
-        setCallCount(calls)
+        const unpriced = data.operationStats.reduce((s, op) => s + (op.unpriced_call_count ?? 0), 0)
+        setUsage({ cost: total, calls, unpriced })
       }).catch(() => {})
     return () => { cancelled = true }
-  }, [rev])
+  }, [rev, resume])
 
-  if (cost === null) return null
+  if (!usage) return null
+  const { cost, calls: callCount, unpriced } = usage
 
   // 简洁版:不画图表,只一行数字 + 月份范围(用户想看明细自己点 Model Usage tab)
   const monthLabel = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long' })
-  const formattedCost = cost >= 1 ? `$${cost.toFixed(2)}` : cost > 0 ? `$${cost.toFixed(3)}` : '$0'
+  const formattedCost = unpriced > 0 && unpriced === callCount
+    ? t('settings:usage.unavailableEstimate')
+    : cost >= 1 ? `$${cost.toFixed(2)}` : cost > 0 ? `$${cost.toFixed(3)}` : '$0'
 
   return (
     <Section title={t('settings:account.llmCostThisMonth', 'LLM Usage This Month')}>
@@ -53,6 +56,9 @@ function LlmCostThisMonthSection() {
         </div>
         <span className="text-[11px] text-gray-500">{monthLabel}</span>
       </div>
+      {unpriced > 0 && unpriced < callCount && (
+        <p className="text-[11px] text-amber-400">{t('settings:usage.partialEstimate', { count: unpriced })}</p>
+      )}
       <p className="text-[11px] text-gray-500 leading-relaxed mt-1.5">
         {t(
           'settings:account.llmCostHint',
@@ -64,20 +70,24 @@ function LlmCostThisMonthSection() {
 }
 
 /** 产品决策 #7(2026-05-20):用量进度条 — 显示 active 节点用量 / 计划上限 */
-function MemoryUsageSection() {
+function MemoryUsageSection({ resume }: { resume: number }) {
   const { t } = useTranslation()
   const [usage, setUsage] = useState<{ used: number; limit: number; plan: 'free' | 'pro' | 'pro_plus' } | null>(null)
   // F15: nodes scope 变更(写入 / metabolism)会改变 active 节点数,要重拉。
   // cloud scope 涵盖了订阅 plan / quota 变更。
   const rev = useDataRevision(['nodes', 'cloud'])
+  const previousResume = useRef(resume)
 
   useEffect(() => {
+    if (document.visibilityState !== 'visible') return
     let cancelled = false
-    window.api.cloud.memoryUsage().then((u) => {
+    const resumed = previousResume.current !== resume
+    previousResume.current = resume
+    window.api.cloud.memoryUsage(resumed ? 'resume' : undefined).then((u) => {
       if (!cancelled) setUsage(u)
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [rev])
+  }, [rev, resume])
 
   if (!usage) return null
   const pct = usage.limit > 0 ? Math.min(100, Math.round((usage.used / usage.limit) * 100)) : 0
@@ -135,14 +145,15 @@ function ComingSoonTag() {
 }
 
 export function AccountSettings() {
-  const { t } = useTranslation()
   const cloud = useCloudStatus()
 
   if (!cloud.loggedIn) {
     return <LoggedOutView />
   }
 
-  return <LoggedInView cloud={cloud} />
+  // Account changes can arrive without an intervening logged-out render.
+  // Drop the previous account's device list and outstanding confirmations.
+  return <LoggedInView key={cloud.email} cloud={cloud} />
 }
 
 // ============================================================
@@ -215,6 +226,29 @@ function LoggedInView({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }) {
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
 
+  // 窗口隐藏时不随空同步读账号。恢复可见时立即补读。外部支付页可能只让
+  // 桌面失焦，返回时即使没有发生 visibilitychange 也要重新检查订阅。
+  const [resume, setResume] = useState(0)
+  const awaitingBilling = useRef(false)
+  useEffect(() => {
+    const onReturn = (event: Event) => {
+      if (document.visibilityState !== 'visible') return
+      if (event.type === 'focus' && !awaitingBilling.current) return
+      awaitingBilling.current = false
+      setResume(n => n + 1)
+    }
+    document.addEventListener('visibilitychange', onReturn)
+    window.addEventListener('focus', onReturn)
+    return () => {
+      document.removeEventListener('visibilitychange', onReturn)
+      window.removeEventListener('focus', onReturn)
+    }
+  }, [])
+  const openBilling = (url: string) => {
+    awaitingBilling.current = true
+    void window.api.app.openExternal(url)
+  }
+
   const handleLogout = async () => {
     try {
       await window.api.cloud.logout()
@@ -230,7 +264,7 @@ function LoggedInView({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }) {
   }
 
   const handleOpenPricing = () => {
-    window.api.app.openExternal('https://tidemind.ai/pricing')
+    openBilling('https://tidemind.ai/pricing')
   }
 
   // app 内升级走带 token 的 checkout(主进程拿回已绑 user_id 的 Creem URL,tier-1 强绑定)。
@@ -238,9 +272,9 @@ function LoggedInView({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }) {
   const handleUpgrade = async (interval: 'yearly' | 'monthly') => {
     try {
       const url = await window.api.cloud.billingCheckoutUrl('pro', interval)
-      window.api.app.openExternal(url)
+      openBilling(url)
     } catch {
-      window.api.app.openExternal('https://tidemind.ai/pricing')
+      openBilling('https://tidemind.ai/pricing')
     }
   }
 
@@ -250,9 +284,9 @@ function LoggedInView({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }) {
     // 页)。IPC 内部对未登录/失败已降级到公开定价页;这里再兜一层 catch。
     try {
       const url = await window.api.cloud.billingPortalUrl()
-      window.api.app.openExternal(url)
+      openBilling(url)
     } catch {
-      window.api.app.openExternal('https://tidemind.ai/pricing')
+      openBilling('https://tidemind.ai/pricing')
     }
   }
 
@@ -286,7 +320,7 @@ function LoggedInView({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }) {
         </div>
       </Section>
 
-      <DeviceList syncEnabled={cloud.syncEnabled} />
+      <DeviceList key={String(cloud.syncEnabled)} syncEnabled={cloud.syncEnabled} resume={resume} />
 
       {/* Subscription */}
       <Section
@@ -354,10 +388,10 @@ function LoggedInView({ cloud }: { cloud: ReturnType<typeof useCloudStatus> }) {
       </Section>
 
       {/* Memory Usage(产品决策 #7,2026-05-20)— free plan 触顶前提示用户 */}
-      <MemoryUsageSection />
+      <MemoryUsageSection resume={resume} />
 
       {/* LLM 本月用量(产品决策 #10,2026-05-20)— 设置页常驻,详细见 Model Usage tab */}
-      <LlmCostThisMonthSection />
+      <LlmCostThisMonthSection resume={resume} />
 
       {/* Billing — placeholder */}
       <Section

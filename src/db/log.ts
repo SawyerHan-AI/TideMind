@@ -142,14 +142,15 @@ export function getParamFeedback(
   signalType?: string,
   days: number = 30,
 ): ParamFeedbackRow[] {
-  if (signalType) {
-    return db.prepare(
-      `SELECT * FROM param_feedback WHERE strategy_name = ? AND signal_type = ? AND created > datetime('now', '-' || ? || ' days') ORDER BY created DESC`
-    ).all(strategyName, signalType, days) as ParamFeedbackRow[];
-  }
-  return db.prepare(
-    `SELECT * FROM param_feedback WHERE strategy_name = ? AND created > datetime('now', '-' || ? || ' days') ORDER BY created DESC`
-  ).all(strategyName, days) as ParamFeedbackRow[];
+  // created 有 ISO、带偏移量及 SQLite 空格分隔格式。先用索引按日期粗筛，
+  // 预留跨时区的一天，再按真实 UTC 时间精确比较，保留毫秒和返回的原值。
+  return db.prepare(`
+    SELECT * FROM param_feedback
+    WHERE strategy_name = @strategyName AND (@signalType IS NULL OR signal_type = @signalType)
+      AND created >= date('now', @offset, '-1 day')
+      AND julianday(created) > julianday('now', @offset)
+    ORDER BY julianday(created) DESC, id DESC
+  `).all({ strategyName, signalType: signalType || null, offset: `-${days} days` }) as ParamFeedbackRow[];
 }
 
 export function getParamFeedbackByRange(
@@ -159,14 +160,13 @@ export function getParamFeedbackByRange(
   startDate: string,
   endDate: string,
 ): ParamFeedbackRow[] {
-  if (signalType) {
-    return db.prepare(
-      `SELECT * FROM param_feedback WHERE strategy_name = ? AND signal_type = ? AND created BETWEEN ? AND ? ORDER BY created DESC`
-    ).all(strategyName, signalType, startDate, endDate) as ParamFeedbackRow[];
-  }
-  return db.prepare(
-    `SELECT * FROM param_feedback WHERE strategy_name = ? AND created BETWEEN ? AND ? ORDER BY created DESC`
-  ).all(strategyName, startDate, endDate) as ParamFeedbackRow[];
+  return db.prepare(`
+    SELECT * FROM param_feedback
+    WHERE strategy_name = @strategyName AND (@signalType IS NULL OR signal_type = @signalType)
+      AND created >= date(@startDate, '-1 day') AND created < date(@endDate, '+2 days')
+      AND julianday(created) BETWEEN julianday(@startDate) AND julianday(@endDate)
+    ORDER BY julianday(created) DESC, id DESC
+  `).all({ strategyName, signalType: signalType || null, startDate, endDate }) as ParamFeedbackRow[];
 }
 
 export function getStrategyFeedback(

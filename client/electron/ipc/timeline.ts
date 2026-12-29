@@ -24,7 +24,7 @@ export function registerTimelineHandlers(db: Database.Database): void {
     offset?: unknown
     after?: unknown
     before?: unknown
-  }) => {
+  } = {}) => {
     const parsedLimit = parseSearchLimit(filter.limit)
     const limit = parsedLimit.ok ? parsedLimit.data : 50
     const rawOffset = typeof filter.offset === 'number' && Number.isFinite(filter.offset) ? Math.max(0, Math.floor(filter.offset)) : 0
@@ -100,20 +100,16 @@ export function registerTimelineHandlers(db: Database.Database): void {
       FROM node_versions nv`,
     ]
 
-    const baseQuery = unionParts.join(' UNION ALL ')
-
     const conditions: string[] = []
     const params: unknown[] = []
 
     if (sanitizedTypes.length > 0) {
-      const placeholders = sanitizedTypes.map(() => '?').join(', ')
-      conditions.push(`type IN (${placeholders})`)
-      params.push(...sanitizedTypes)
+      conditions.push('type IN (SELECT value FROM json_each(?))')
+      params.push(JSON.stringify(sanitizedTypes))
     }
     if (sanitizedActors.length > 0) {
-      const placeholders = sanitizedActors.map(() => '?').join(', ')
-      conditions.push(`actor IN (${placeholders})`)
-      params.push(...sanitizedActors)
+      conditions.push('actor IN (SELECT value FROM json_each(?))')
+      params.push(JSON.stringify(sanitizedActors))
     }
     if (after) {
       conditions.push('created > ?')
@@ -126,13 +122,30 @@ export function registerTimelineHandlers(db: Database.Database): void {
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
 
-    const countSql = `SELECT COUNT(*) as cnt FROM (${baseQuery}) AS combined ${where}`
-    const total = (db.prepare(countSql).get(...params) as { cnt: number }).cnt
-
-    const dataSql = `SELECT * FROM (${baseQuery}) AS combined ${where} ORDER BY created DESC LIMIT ? OFFSET ?`
-    const events = db.prepare(dataSql).all(...params, limit, offset)
-
-    return { events, total }
+    // 分表计数让 SQLite 跳过正文和 JSON 投影。对整个 UNION 计数会先为每条
+    // 历史版本生成含完整正文的 JSON，即使界面只显示第一页。
+    return db.transaction(() => {
+      let total = 0
+      for (const part of unionParts) {
+        const countSql = `SELECT COUNT(*) FROM (${part}) AS source_items ${where}`
+        total += db.prepare(countSql).pluck().get(...params) as number
+      }
+      // 先合并轻量的时间和主键，跳过 offset 后才读取正文。否则翻页时每个
+      // 来源都要为前面的所有版本构造 JSON。相同时间按来源、来源内按 id 排列。
+      const pages = unionParts.map((part, index) => `
+        SELECT id, created, ${index} AS origin FROM (${part}) AS source_items ${where}`)
+      const rows = unionParts.map((part, index) => `
+        SELECT item.* FROM page CROSS JOIN (${part}) AS item
+        WHERE page.origin = ${index} AND item.id = page.id`)
+      const dataSql = `
+        WITH page AS MATERIALIZED (
+          ${pages.join(' UNION ALL ')} ORDER BY created DESC, origin, id LIMIT ? OFFSET ?
+        )
+        ${rows.join(' UNION ALL ')} ORDER BY created DESC`
+      const pageParams = unionParts.flatMap(() => params)
+      const events = db.prepare(dataSql).all(...pageParams, limit, offset)
+      return { events, total }
+    })()
   })
 
   ipcMain.handle('timeline:resolve-nodes', (_e, nodeIds: unknown) => {
@@ -148,11 +161,13 @@ export function registerTimelineHandlers(db: Database.Database): void {
     if (safeIds.length === 0) return {}
     const placeholders = safeIds.map(() => '?').join(', ')
     const rows = db.prepare(
-      `SELECT id, title, content, type FROM nodes WHERE id IN (${placeholders})`,
-    ).all(...safeIds) as Array<{ id: string; title: string | null; content: string; type: string }>
+      `SELECT id, title, type,
+         CASE WHEN title IS NULL OR title = '' THEN substr(content, 1, 60) ELSE '' END AS preview
+       FROM nodes WHERE id IN (${placeholders})`,
+    ).all(...safeIds) as Array<{ id: string; title: string | null; preview: string; type: string }>
     const result: Record<string, { title: string; type: string }> = {}
     for (const row of rows) {
-      const displayTitle = row.title || row.content.split('\n')[0].slice(0, 60)
+      const displayTitle = row.title || row.preview.split('\n', 1)[0].slice(0, 60)
       result[row.id] = { title: displayTitle, type: row.type }
     }
     return result
@@ -171,25 +186,21 @@ export function registerTimelineHandlers(db: Database.Database): void {
     }
 
     if (source === 'operation') {
-      const op = db.prepare('SELECT * FROM operation_log WHERE id = ?').get(id) as any
+      const op = db.prepare<[number], { output_node_ids: string | null }>('SELECT * FROM operation_log WHERE id = ?').get(id)
       if (!op) return null
 
-      let nodes: any[] = []
-      if (op.output_node_ids) {
-        try {
-          const nodeIds = JSON.parse(op.output_node_ids) as string[]
-          if (nodeIds.length > 0) {
-            const placeholders = nodeIds.map(() => '?').join(', ')
-            nodes = db.prepare(`SELECT * FROM nodes WHERE id IN (${placeholders})`).all(...nodeIds)
-          }
-        } catch {}
-      }
-
+      // 兼容非数组和损坏的历史输出。绑定一份 JSON，避免大批量记录超出 SQL 变量上限。
+      const nodes = op.output_node_ids ? db.prepare(`
+        SELECT * FROM nodes WHERE id IN (
+          SELECT value FROM json_each(CASE WHEN json_valid(@ids) THEN @ids ELSE '[]' END)
+          WHERE type='text' AND typeof(key)='integer'
+        )
+      `).all({ ids: op.output_node_ids }) : []
       return { ...op, nodes }
     }
 
     if (source === 'version') {
-      const version = db.prepare('SELECT * FROM node_versions WHERE id = ?').get(id) as any
+      const version = db.prepare<[number], { node_id: string }>('SELECT * FROM node_versions WHERE id = ?').get(id)
       if (!version) return null
 
       const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(version.node_id)

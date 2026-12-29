@@ -68,22 +68,37 @@ export function routesUsingConnection(
     .map(([tier, , modelId]) => ({ tier, modelId }));
 }
 
-export function buildConnectionModelsView(
-  db: Database.Database,
-  connection: { id: string; provider_type: string; status: string | null },
-  config: RouteConfigLike,
-  now = Date.now(),
-): ConnectionModelsView {
-  const binding = getAuthBinding(db, connection.id);
-  const catalog = getCatalogSnapshot(db, connection.id);
-  const all = listModelObservations(db, connection.id);
-  const current = binding
-    ? all.filter((o) => o.scopeKey === binding.scopeKey && o.authEpoch === binding.authEpoch)
-    : [];
-  const history = all.filter((o) => !current.includes(o));
+type ConnectionSummary = { id: string; provider_type: string; status: string | null };
+
+/** 连接列表只用目录状态，不加载模型调用历史。旧账号或旧 CLI 的目录只作历史展示。 */
+export function getConnectionCatalogState(db: Database.Database, id: string, now = Date.now()) {
+  const binding = getAuthBinding(db, id);
+  const catalog = getCatalogSnapshot(db, id);
   const fetched = catalog ? Date.parse(catalog.fetchedAt) : NaN;
   const age = Number.isFinite(fetched) ? now - fetched : null;
-  const inUse = routesUsingConnection(config, connection.id).map(({ tier, modelId }) => {
+  const obsolete = catalog !== null && (catalog.authEpoch !== binding?.authEpoch
+    || catalog.scopeKey !== binding.scopeKey || catalog.cliGeneration !== binding.cliGeneration);
+  return {
+    binding,
+    catalog,
+    catalogAgeMs: age !== null && age >= 0 ? age : null,
+    catalogStale: obsolete || age === null || age < 0 || age > CATALOG_FRESHNESS.staleAfterMs,
+    catalogOutdated: obsolete || (age !== null && age > CATALOG_FRESHNESS.warnAfterMs),
+  };
+}
+
+/** 健康快照只需查询在用的档位。按完整主键取观察，不受历史页条数限制。 */
+export function buildInUseRoutes(
+  db: Database.Database,
+  connection: ConnectionSummary,
+  config: RouteConfigLike,
+  now = Date.now(),
+  loadedBinding?: AuthBinding | null,
+): InUseRoute[] {
+  const routes = routesUsingConnection(config, connection.id);
+  if (!routes.length) return [];
+  const binding = loadedBinding === undefined ? getAuthBinding(db, connection.id) : loadedBinding;
+  return routes.map(({ tier, modelId }) => {
     const observation = binding
       ? getModelObservation(db, connection.id, binding.scopeKey, binding.authEpoch, modelId)
       : null;
@@ -103,6 +118,24 @@ export function buildConnectionModelsView(
       }),
     };
   });
+}
+
+export function buildConnectionModelsView(
+  db: Database.Database,
+  connection: ConnectionSummary,
+  config: RouteConfigLike,
+  now = Date.now(),
+): ConnectionModelsView {
+  const { binding, ...catalog } = getConnectionCatalogState(db, connection.id, now);
+  const current: ModelObservation[] = [];
+  const history: ModelObservation[] = [];
+  for (const observation of listModelObservations(db, connection.id)) {
+    if (binding && observation.scopeKey === binding.scopeKey && observation.authEpoch === binding.authEpoch) {
+      current.push(observation);
+    } else if (history.length < 100) {
+      history.push(observation);
+    }
+  }
   return {
     connectionId: connection.id,
     providerType: connection.provider_type,
@@ -115,12 +148,9 @@ export function buildConnectionModelsView(
           epochReason: binding.epochReason,
         }
       : null,
-    catalog,
-    catalogAgeMs: age !== null && age >= 0 ? age : null,
-    catalogStale: age === null || age < 0 || age > CATALOG_FRESHNESS.staleAfterMs,
-    catalogOutdated: age !== null && age > CATALOG_FRESHNESS.warnAfterMs,
+    ...catalog,
     observations: current,
-    history: history.slice(0, 100),
-    inUse,
+    history,
+    inUse: buildInUseRoutes(db, connection, config, now, binding),
   };
 }

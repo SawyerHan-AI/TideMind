@@ -53,6 +53,7 @@ vi.mock('../../src/db/connection.js', async (importOriginal) => {
 
 vi.mock('../../src/llm/client.js', () => ({
   callLLM: vi.fn().mockResolvedValue('{}'),
+  LLMServiceError: class extends Error {},
 }));
 
 import type Database from 'better-sqlite3';
@@ -60,6 +61,7 @@ import { setupTestDb, seedNode } from '../helpers/test-db.js';
 import { runTemporalCrystal } from '../../src/metabolism/temporal-crystal.js';
 import { isLlmConfigured } from '../../src/config.js';
 import { callLLM } from '../../src/llm/client.js';
+import { updateNode } from '../../src/db/nodes.js';
 
 let db: Database.Database;
 
@@ -68,7 +70,82 @@ beforeEach(() => {
   db = setupTestDb();
   vi.clearAllMocks();
   paramOverrides = {};
+  vi.mocked(callLLM).mockResolvedValue('{}');
   vi.mocked(isLlmConfigured).mockReturnValue(false);
+});
+
+describe('时间结晶写回', () => {
+  function seedTopic(resonance = false) {
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    paramOverrides = { gate_min_nodes: 0, min_nodes_per_topic: resonance ? 100 : 5 };
+    const topics = resonance ? ['甲', '乙'] : ['甲'];
+    for (const topic of topics) {
+      const tag = seedNode(db, { content: topic });
+      db.prepare('UPDATE nodes SET is_tag = 1 WHERE id = ?').run(tag.id);
+    }
+    vi.mocked(callLLM).mockResolvedValue(JSON.stringify({
+      pattern_type: resonance ? 'resonance' : 'evolution', insight: '新洞察', confidence: 0.8,
+    }));
+    return Array.from({ length: 5 }, (_, i) =>
+      seedNode(db, { content: '事实' + i, tags: [topics[i % topics.length]] }));
+  }
+
+  it.each([{}, { confidence: 0.8 }, { insight: '缺少置信度' }, { insight: ' ', confidence: 0.8 }])(
+    '无有效洞察或置信度时不创建结晶 %j', async result => {
+      seedTopic();
+      vi.mocked(callLLM).mockResolvedValueOnce(JSON.stringify(result));
+      expect((await runTemporalCrystal(db)).crystals_created).toBe(0);
+      expect(db.prepare('SELECT * FROM nodes WHERE is_crystal = 1').all()).toEqual([]);
+    });
+
+  it.each([true, false])('模型等待时证据已撤回，不创建结晶或链接，共振=%s', async resonance => {
+    const nodes = seedTopic(resonance);
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      expect(db.inTransaction).toBe(false);
+      updateNode(db, nodes[0].id, { archived: 1 });
+      return JSON.stringify({ pattern_type: resonance ? 'resonance' : 'evolution', insight: '旧洞察', confidence: 0.8 });
+    });
+    expect((await runTemporalCrystal(db)).crystals_created).toBe(0);
+    expect(callLLM).toHaveBeenCalledOnce();
+    expect(db.prepare('SELECT * FROM links').all()).toEqual([]);
+  });
+
+  it.each([true, false])('等待期间核心标签被撤销，不再按该标签生成结晶，共振=%s', async resonance => {
+    seedTopic(resonance);
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      db.prepare("UPDATE nodes SET is_tag=0 WHERE is_tag=1 AND content='甲'").run();
+      return JSON.stringify({ pattern_type: resonance ? 'resonance' : 'evolution', insight: '旧洞察', confidence: 0.8 });
+    });
+    expect((await runTemporalCrystal(db)).crystals_created).toBe(0);
+    expect(callLLM).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('并发运行只写一份结晶并重算两端连接度，共振=%s', async resonance => {
+    const nodes = seedTopic(resonance);
+    const results = await Promise.all([runTemporalCrystal(db), runTemporalCrystal(db)]);
+    expect(results.reduce((sum, r) => sum + r.crystals_created, 0)).toBe(1);
+    expect(db.prepare('SELECT id FROM nodes WHERE is_crystal = 1').all()).toHaveLength(1);
+    expect(db.prepare('SELECT id FROM links').all()).toHaveLength(nodes.length);
+    expect(db.prepare('SELECT id FROM nodes WHERE connectivity > 0').all()).toHaveLength(nodes.length + 1);
+  });
+
+  it('建立证据关系失败时不应留下阻止下轮重试的孤立结晶', async () => {
+    seedTopic();
+    db.exec("CREATE TRIGGER fail_link BEFORE INSERT ON links BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+    expect((await runTemporalCrystal(db)).crystals_created).toBe(0);
+    expect(db.prepare('SELECT * FROM nodes WHERE is_crystal = 1').all()).toEqual([]);
+    db.exec('DROP TRIGGER fail_link');
+    expect((await runTemporalCrystal(db)).crystals_created).toBe(1);
+  });
+
+  it('损坏的历史 tags 不应阻断正常主题的生成和去重', async () => {
+    seedTopic();
+    const bad = seedNode(db);
+    const old = seedNode(db, { type: 'crystal' });
+    db.prepare("UPDATE nodes SET tags = 'not-json' WHERE id IN (?, ?)").run(bad.id, old.id);
+    expect((await runTemporalCrystal(db)).crystals_created).toBe(1);
+    expect((await runTemporalCrystal(db)).crystals_created).toBe(0);
+  });
 });
 
 describe('runTemporalCrystal', () => {

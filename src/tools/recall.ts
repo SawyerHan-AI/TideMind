@@ -1,10 +1,12 @@
-import { provenanceNodeIds } from '../db/node-provenance.js';
 import { vectorSpace } from '../embedding/vector-space.js';
+import { EMBEDDING_RECALL_TIMEOUT_MS } from '../llm/embedding.js';
 import type Database from 'better-sqlite3';
 import type { RecallInput, RecallOutput, RecallNode, RecallNodeLink, RecallIndexItem, BrainNode, NodeType, Intent, RecallDiagnostics } from '../types.js';
+import { withRecallHeat } from '../db/sync-guard.js';
 import type { IRepository } from '../db/repository.js';
 import { getParam } from '../strategy/loader.js';
 import { parseTags } from '../db/nodes.js';
+import { parseRelations } from '../db/links.js';
 import { searchHybrid } from '../search/hybrid.js';
 import { perceptualReadOnRecall } from '../metabolism/reconsolidate.js';
 import { enqueueRecallFollowup } from '../db/recall-followups.js';
@@ -14,7 +16,6 @@ import { l2DistanceToSimilarity } from '../utils/similarity.js';
 import { computeFreshness } from '../utils/freshness.js';
 import { createLogger } from '../utils/logger.js';
 import { pickDisplayTitle } from '../utils/display-title.js';
-import { getDb } from '../db/connection.js';
 import { isLlmConfigured } from '../config.js';
 
 const log = createLogger('recall');
@@ -40,14 +41,26 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
   const relatedNodeIds = new Set<string>();
   const fallbackSteps: string[] = [];
 
-  const mode = input.node_id ? 'node_id' : input.source_file ? 'source_file' : input.index_ref ? 'index_ref' : input.from_node ? 'from_node' : input.query ? 'query' : 'browse';
+  const vaultFile = input.vault_file || input.source_file;
+  const wantTags = input.tags?.length ? input.tags : input.scope ? [input.scope.replace(/^(project|tag):/, '')] : undefined;
+  const mode = input.node_id ? 'node_id' : input.from_node ? 'from_node' : vaultFile ? 'source_file' : input.index_ref ? 'index_ref' : input.query ? 'query' : 'browse';
   log.info(`mode=${mode}${input.query ? ` query="${input.query.slice(0, 60)}"` : ''}${input.node_id ? ` id=${input.node_id}` : ''} limit=${limit}`);
 
   // 是否需要排除 meta 节点（用户显式查 meta 时不排除）
   const excludeMeta = input.type !== 'meta';
 
-  // Legacy db handle for modules not yet refactored
-  const db = getDb();
+  // 浏览和热度兜底共用范围，必须在截取前排除元节点，否则会挤掉正常结果。
+  const scope = {
+    archived: false,
+    is_meta: excludeMeta ? false : undefined,
+    type: input.type as NodeType | undefined,
+    tags: wantTags,
+    fromAgents: input.from_agents,
+    createdBefore: input.created_before,
+  };
+
+  // 所有查询、加热和后续任务都必须落在同一个库，不能隐式打开另一个用户库。
+  const db = repo.rawDb;
 
   // --- 按 ID 直接获取 ---
   if (input.node_id) {
@@ -61,18 +74,35 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
       nodes = [node];
     }
   }
+  // --- 图遍历（支持 query 组合 rerank） ---
+  else if (input.from_node) {
+    const from = input.from_node;
+    // 指定关系仅匹配起点的直接邻居。关系和 meta 过滤都要在截断之前执行。
+    const readNeighbors = () => expandFromNode(db, from, {
+      depth: input.relation ? 1 : (input.depth ?? 1),
+      maxNodes: limit,
+      minStrength: 0.3,
+      relation: input.relation,
+      excludeMeta,
+      intent: input.intent as Intent | undefined,
+    });
+    nodes = readNeighbors();
+    if (input.query && nodes.length > 1) {
+      log.debug(`rerank ${nodes.length} nodes by query`);
+      nodes = await rerankByQuery(repo, readNeighbors, input.query);
+    }
+  }
   // --- 按来源文件查询（vault_file / 兼容 source_file）---
   // 语义:"来自 vault 内这个文件的记忆"。关键约束:节点的 source_stream 列存的是
   // stream 锚点(`stream/<file>#<anchor>`)而非 vault 路径,所以不能用
   // `source_stream = vault_path` 匹配——那样对任何笔记节点恒返回 0 行(历史 HIGH bug)。
   // vault 路径 → node_ids 的映射存在笔记源同步表(logseq_sync / obsidian_sync)的
   // file_path 列里(相对路径、正斜杠),从那里反查节点。
-  else if (input.source_file) {
-    const nodeIds = lookupNodeIdsByVaultPath(db, input.source_file);
+  else if (vaultFile) {
+    const nodeIds = lookupNodeIdsByVaultPath(db, vaultFile);
     if (nodeIds.length > 0) {
-      const placeholders = nodeIds.map(() => '?').join(',');
-      const conditions = [`id IN (${placeholders})`, "heat > 0.01", "is_superseded = 0", "archived = 0"];
-      const params: unknown[] = [...nodeIds];
+      const conditions = ['id IN (SELECT value FROM json_each(?))', 'heat > 0.01', 'is_superseded = 0', 'archived = 0'];
+      const params: unknown[] = [JSON.stringify(nodeIds)];
       if (excludeMeta) { conditions.push("is_meta = 0"); }
       if (input.created_after) { conditions.push("created >= ?"); params.push(input.created_after); }
       if (input.created_before) { conditions.push("created <= ?"); params.push(input.created_before); }
@@ -90,60 +120,29 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
     if (!refValue) {
       // 无效的 index_ref 格式，返回空结果
     } else if (refType === 'tag' || refType === 'project') {
-      // 基于标签过滤：查找 tags JSON 数组中包含该标签的节点
-      const escapedRef = refValue.replace(/%/g, '\\%').replace(/_/g, '\\_');
-      const conditions = [`tags LIKE ? ESCAPE '\\'`, `heat > 0.01`, `is_superseded = 0`, `archived = 0`];
-      const params: unknown[] = [`%"${escapedRef}"%`];
-      if (excludeMeta) conditions.push('is_meta = 0');
-      if (input.created_after) { conditions.push('created >= ?'); params.push(input.created_after); }
-      if (input.created_before) { conditions.push('created <= ?'); params.push(input.created_before); }
-      nodes = db.prepare(
-        `SELECT * FROM nodes WHERE ${conditions.join(' AND ')} ORDER BY heat DESC LIMIT ?`,
-      ).all(...params, limit) as BrainNode[];
+      // 旧调用方也走相同的 JSON 标签匹配，按热度降序时地板节点只会出现在末尾。
+      nodes = repo.nodes.listNodes({
+        ...scope,
+        tags: [refValue],
+        createdAfter: input.created_after,
+        orderBy: 'heat DESC',
+        limit,
+      }).filter(n => n.heat > 0.01);
     } else if (refType === 'node') {
       const node = repo.nodes.getNode(refValue)
       // 同 node_id 直取分支:显式滤 archived + is_superseded,防退休节点经 bumpHeat 被顶回去。
       if (node && node.heat > 0.01 && !node.archived && !node.is_superseded) nodes = [node]
     }
   }
-  // --- 图遍历（支持 query 组合 rerank） ---
-  else if (input.from_node) {
-    nodes = expandFromNode(db, input.from_node, {
-      depth: input.depth ?? 1,
-      maxNodes: limit,
-      minStrength: 0.3,
-      intent: input.intent as Intent | undefined,   // PR-3: input.intent 现为 unknown (deprecated)；PR-4 砍掉透传
-    });
-    // 按关系类型过滤
-    if (input.relation) {
-      const startLinks = repo.links.getLinksForNode(input.from_node);
-      const validTargets = new Set(
-        startLinks
-          .filter(l => Array.isArray(l.relation) && l.relation.some(r => r.type === input.relation))
-          .map(l => l.from_id === input.from_node ? l.to_id : l.from_id)
-      );
-      nodes = nodes.filter(n => validTargets.has(n.id));
-    }
-    // P2-1: 如果同时有 query，用向量相似度 rerank
-    if (input.query && nodes.length > 1) {
-      log.debug(`rerank ${nodes.length} nodes by query`);
-      nodes = await rerankByQuery(repo, nodes, input.query);
-    }
-    if (excludeMeta) nodes = nodes.filter(n => !n.is_meta);
-  }
   // --- 语义搜索（混合：BM25 + 向量） ---
   else if (input.query) {
     usedHybridSearch = true;
-    // scope 过滤在 hybrid 后做 → 命中率低时实际结果远小于 limit (用户传 limit=8 但只剩 1-2 条)。
-    // 修复:有 scope 时 over-fetch limit*5(上限 100)再 filter 到 limit,保证用户拿到的数量符合预期。
-    const hasPostFilter = !!input.scope
-      || (input.tags != null && input.tags.length > 0)
-      || (input.from_agents != null && input.from_agents.length > 0)
-      || input.sort === 'recent';
-    const fetchLimit = hasPostFilter ? Math.min(limit * 5, 100) : limit;
     const results = await searchHybrid(repo, input.query, {
-      limit: fetchLimit,
+      limit,
       type: input.type,
+      tags: wantTags,
+      fromAgents: input.from_agents,
+      sort: input.sort,
       intent: input.intent as Intent | undefined,   // PR-3: input.intent 现为 unknown (deprecated)；PR-4 砍掉透传
       context: input.context,
       createdAfter: input.created_after,
@@ -154,59 +153,17 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
     });
     nodes = results.map(r => r.node);
     searchScores = new Map(results.map(r => [r.node.id, r.score]));
-
-    // tags 多值 AND 过滤：节点必须同时含所有请求的 tag。
-    // 兼容 scope(单 tag 老字段)：未显式传 tags 时用 scope 推导单 tag。
-    // 旧实现只认 scope(单 tag),多 tag (tags.length>=2) 的 AND 语义被静默丢弃。
-    const wantTags = (input.tags != null && input.tags.length > 0)
-      ? input.tags
-      : (input.scope ? [input.scope.replace(/^(project|tag):/, '')] : []);
-    if (wantTags.length > 0) {
-      nodes = nodes.filter(n => {
-        const tags = parseTags(n.tags);
-        return wantTags.every(want => tags.includes(want));
-      });
-    }
-    // from_agents 多值 OR 过滤：source_tool 命中其一。
-    if (input.from_agents != null && input.from_agents.length > 0) {
-      const wantAgents = new Set(input.from_agents);
-      const attributed = provenanceNodeIds(repo.rawDb, input.from_agents);
-      nodes = nodes.filter(n => (n.source_tool != null && wantAgents.has(n.source_tool)) || attributed.has(n.id));
-    }
-    // sort='recent' + query：hybrid 返回的是 relevance 序，用户显式要 recent 时按 created 重排。
-    // 因上面已 over-fetch，这里得到的是"匹配集中最近的 limit 条"，而非仅把 relevance-top-N 重排。
-    // 旧实现完全忽略 sort='recent'，有 query 时永远按相关度返回。
-    if (input.sort === 'recent') {
-      nodes = [...nodes].sort((a, b) => (a.created < b.created ? 1 : a.created > b.created ? -1 : 0));
-    }
-    // 过滤/重排后裁到用户期望的 limit。over-fetch 不再返回多余结果给上层。
-    if (hasPostFilter && nodes.length > limit) nodes = nodes.slice(0, limit);
   }
   // --- 默认:返回最近的活跃节点 ---
   else {
-    // archived: false 必须显式传 — listNodes 默认不过滤 archived/is_superseded,
-    // 浏览路径会混入已归档、已被取代的脏节点(用户反复看到"删除后又出现
-    // 的幽灵节点"一种来源)。listNodes 在 archived===false 时同时过滤
-    // is_superseded=0,所以一个 flag 解决两种脏状态。
-    //
-    // 排序：设计 §5.5 — 无 query 时 sort 默认 'recent' → ORDER BY created DESC;
-    // 用户显式传 sort='relevance' 时退化为 heat DESC（无 query 可比，热度最接近）。
-    // v0.2.81 之前这里硬编码 heat DESC,导致 "列出最近" 实际按热度返回。
+    // 无 query 默认按创建时间展示，显式 relevance 沿用热度排序。
     const browseOrderBy = input.sort === 'relevance' ? 'heat DESC' : 'created DESC';
-    // 过滤维度 type / tags / from_agents 必须在 browse(无 query)路径生效。
-    // 之前只传 archived/created,导致 brain_recall({tags:[...]}) / ({type:...}) / ({from_agents:[...]})
-    // 静默忽略过滤、返回未过滤的近期节点(silent wrong-result data-integrity bug)。
     nodes = repo.nodes.listNodes({
+      ...scope,
       limit,
       orderBy: browseOrderBy,
-      archived: false,
-      type: input.type as NodeType | undefined,
-      tags: input.tags,
-      fromAgents: input.from_agents,
       createdAfter: input.created_after,
-      createdBefore: input.created_before,
     });
-    if (excludeMeta) nodes = nodes.filter(n => !n.is_meta);
   }
 
   // ── Fallback chain (设计 doc §6) ──
@@ -225,28 +182,20 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
     if (needMore > 0) {
       // 计算 fallback 时间窗：agent 给了就用，没给就 recent_month
       let fallbackAfter = input.created_after;
-      if (!fallbackAfter && (!input.time || (!input.time.after && !input.time.preset))) {
+      if (!fallbackAfter && !input.created_before && !input.time?.preset) {
         const oneMonthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
         fallbackAfter = oneMonthAgo.toISOString();
       }
       const existingIds = new Set(nodes.map(n => n.id));
       const heatCandidates = repo.nodes.listNodes({
-        limit: needMore * 3,  // over-fetch 防止过滤后不够
+        ...scope,
+        limit: STOP_THRESHOLD, // 包含最多 exactCount 个待去重的已有命中
         orderBy: 'heat DESC',
-        archived: false,
-        // 兜底候选也必须尊重过滤维度，否则有 tags/type/from_agents 时
-        // related 段会混入不符合过滤条件的无关节点。
-        type: input.type as NodeType | undefined,
-        tags: input.tags,
-        fromAgents: input.from_agents,
         createdAfter: fallbackAfter,
-        createdBefore: input.created_before,
       });
       let added = 0;
       for (const cand of heatCandidates) {
         if (existingIds.has(cand.id)) continue;
-        if (excludeMeta && cand.is_meta) continue;
-        if (input.type && cand.type !== input.type) continue;
         nodes.push(cand);
         relatedNodeIds.add(cand.id);
         added++;
@@ -259,15 +208,17 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
     }
   }
 
-  // 图扩展（如果门控允许、有搜索结果、且首个结果质量足够高）
-  // 跳过混合搜索路径：hybrid search 内部已做邻居扩展（见 hybrid.ts 91-128 行）
-  const gates = getGateStatus(db);
-  const topNodeQuality = nodes.length > 0 ? nodes[0].maturity_score : 0;
-  if (!usedHybridSearch && gates.features.graph_expansion && nodes.length > 0 && nodes.length < limit && topNodeQuality > 0.1) {
+  // 自动扩展仅用于直接取节点和无过滤浏览。文件、范围及指定起点的遍历结果
+  // 已经限定了可返回的集合，再从首条展开会越界并给无关记忆加热。
+  const autoExpand = mode === 'node_id' || (mode === 'browse' && !input.type && !wantTags &&
+    !input.from_agents?.length && !input.created_after && !input.created_before);
+  if (autoExpand && nodes.length > 0 && nodes.length < limit && nodes[0].maturity_score > 0.1
+      && getGateStatus(db).features.graph_expansion) {
     const preExpandCount = nodes.length;
     const expanded = expandFromNode(db, nodes[0].id, {
       depth: input.depth ?? 1,
       maxNodes: limit - nodes.length,
+      excludeMeta,
       intent: input.intent as Intent | undefined,   // PR-3: input.intent 现为 unknown (deprecated)；PR-4 砍掉透传
     });
     const existingIds = new Set(nodes.map(n => n.id));
@@ -289,7 +240,7 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
   const exactNodes = nodes.filter(n => !relatedNodeIds.has(n.id));
   const exactCount = exactNodes.length;
   let awakenedCount = 0;
-  repo.transaction(() => {
+  withRecallHeat(db, preserveUpdated => {
     let exactIdx = 0;
     for (let i = 0; i < nodes.length; i++) {
       if (nodes[i].heat < 0.1) awakenedCount++;
@@ -305,7 +256,7 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
         delta = 0.1;
         exactIdx++;
       }
-      repo.nodes.bumpHeat(nodes[i].id, delta);
+      repo.nodes.bumpHeat(nodes[i].id, delta, preserveUpdated);
     }
   });
   if (awakenedCount > 0) {
@@ -360,7 +311,7 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
     // Pick the hottest non-result neighbor as a "surprise"
     if (candidateIds.size > 0) {
       const candidateMap = repo.nodes.getNodesByIds([...candidateIds].slice(0, 5));
-      const candidates = [...candidateMap.values()].filter(n => n.heat > 0.01 && !n.archived);
+      const candidates = [...candidateMap.values()].filter(n => n.heat > 0.01 && !n.archived && !n.is_superseded);
       candidates.sort((a, b) => b.heat - a.heat)
       if (candidates.length > 0) {
         surprises = [{
@@ -375,7 +326,7 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
 
   // 构建返回结果（区分 index / detail 模式）
   const recallMode = input.mode ?? 'detail';
-  const maxLinksPerNode = getParam('recall-search', 'detail_max_links_per_node', 5);
+  const maxLinksPerNode = Math.max(0, Math.trunc(getParam('recall-search', 'detail_max_links_per_node', 5)));
   const snippetLength = getParam('recall-search', 'index_snippet_length', 80);
 
   let resultNodes: RecallNode[] | RecallIndexItem[];
@@ -395,23 +346,28 @@ export async function recall(repo: IRepository, input: RecallInput): Promise<Rec
       } satisfies RecallIndexItem;
     });
   } else {
-    // 详情模式：完整内容 + 链接（不含 content_preview）
+    // 详情只读取可展示的前几条关联，避免先解析全部链接再逐条读目标。
+    // 与 getLinksForNode 一样保留 pending，排除用户拒绝和软删除的链接。
+    const readLinks = db.prepare<{ id: string; cap: number }, {
+      id: string; type: NodeType; title: string | null; content: string;
+      relation: string; strength: number; note: string | null;
+    }>(`
+      SELECT n.id, n.type, n.title, n.content, l.relation, l.strength, l.note
+      FROM links l CROSS JOIN nodes n
+        ON n.id = CASE WHEN l.from_id = @id THEN l.to_id ELSE l.from_id END
+      WHERE (l.from_id = @id OR l.to_id = @id) AND l.deleted = 0 AND l.status != 'rejected_by_user'
+        AND n.archived = 0 AND n.is_superseded = 0 AND n.heat > 0.01
+      LIMIT @cap
+    `);
     resultNodes = nodes.map(node => {
-      const links = repo.links.getLinksForNode(node.id);
-      const recallLinks: RecallNodeLink[] = [];
-      for (const link of links.slice(0, maxLinksPerNode)) {
-        const targetId = link.from_id === node.id ? link.to_id : link.from_id;
-        const target = repo.nodes.getNode(targetId);
-        if (!target) continue; // 跳过指向已删除节点的悬空链接
-        recallLinks.push({
-          to_id: targetId,
-          to_title: pickDisplayTitle(target.title, target.content),
-          to_type: target.type,
-          relation: link.relation,
-          strength: link.strength,
-          note: link.note ?? undefined,
-        });
-      }
+      const recallLinks: RecallNodeLink[] = readLinks.all({ id: node.id, cap: maxLinksPerNode }).map(row => ({
+        to_id: row.id,
+        to_title: pickDisplayTitle(row.title, row.content),
+        to_type: row.type,
+        relation: parseRelations(row.relation),
+        strength: row.strength,
+        note: row.note ?? undefined,
+      }));
 
       const parsedTags = parseTags(node.tags);
       const tags = parsedTags.length > 0 ? parsedTags : undefined;
@@ -585,17 +541,18 @@ function generateRecallSummary(nodes: RecallNode[]): string {
  * 用 query 的向量相似度对候选节点 rerank
  * 用于 from_node + query 组合路径
  */
-async function rerankByQuery(repo: IRepository, nodes: BrainNode[], query: string): Promise<BrainNode[]> {
+async function rerankByQuery(repo: IRepository, readNeighbors: () => BrainNode[], query: string): Promise<BrainNode[]> {
   // 之前 getEmbedding 抛错会直接冒到 recall() 的外层 catch（没有）或者把整个
   // MCP tool call 打回 isError。embedding 故障是尽力而为的 rerank 的前提，
   // 失败时回退到原序而不是让整个 recall 废掉。
-  let queryEmbedding: Float32Array | null;
+  let queryEmbedding: Float32Array | null = null;
   try {
-    queryEmbedding = await repo.vectors.embedQuery(query);
+    queryEmbedding = await repo.vectors.embedQuery(query, { timeoutMs: EMBEDDING_RECALL_TIMEOUT_MS });
   } catch (err) {
     log.warn(`rerankByQuery getEmbedding 失败，回退到原序: ${err instanceof Error ? err.message : String(err)}`);
-    return nodes;
   }
+  // 即使重排降级，等待期间归档、退休或删除的节点也不能返回或加热。
+  const nodes = readNeighbors();
   if (!queryEmbedding || !repo.vectors.isQueryCurrent(queryEmbedding)) return nodes; // embedding 不可用，保持原序
 
   const scored: Array<{ node: BrainNode; similarity: number }> = [];

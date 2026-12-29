@@ -6,7 +6,7 @@
  *
  * 改造:
  * - daemon 后台 5 分钟跑一次,结果存 structure_holes_cache 单行表
- * - IPC handler 直接读缓存(毫秒级);冷启首次访问回源现算一次,之后都靠缓存
+ * - IPC 直接读缓存。冷启首次访问异步触发 Worker，完成后通知界面刷新。
  * - 缓存超过 STALE_AFTER_MS 后仍可读(显示 "computed N min ago"),
  *   但下次 daemon tick 会重算
  */
@@ -34,66 +34,127 @@ export interface StructureHolesCache {
   computedAt: string; // ISO 8601
 }
 
+interface Pair {
+  a: number;
+  b: number;
+  shared: number;
+}
+
+// id 的序号来自 SQLite BINARY 排序，保留旧 GROUP BY 在同分和 LIMIT 处的顺序。
+function comparePairs(x: Pair, y: Pair): number {
+  return y.shared - x.shared || x.a - y.a || x.b - y.b;
+}
+
 /**
- * 现算结构洞(同步 SQL,慢)。
- *
- * 慢点:
- * 1. CTE 双向 neighbors + 自连接找共享邻居,O(E^2/V) 级别
- * 2. 对每个候选对查两次单节点拿 preview(N+1)
+ * 每次只统计一个起点的两跳路径。每条边都保留两个方向和重数，和原 UNION ALL
+ * 自连接相同。无需把热门标签下数百万个中间节点对写入 SQLite 排序表。
  */
-export function computeStructureHoles(db: Database.Database, limit: number = PRECOMPUTE_LIMIT): StructureHole[] {
-  const holes = db.prepare(`
-    WITH active_links AS (
-      -- 归档不删 links(archive 路径只置 archived=1/heat=0.02),必须 join nodes
-      -- 过滤两端,否则已归档节点会作为候选对/共享邻居进入推荐结果
-      -- M10: deleted=0 排除软删链接
-      SELECT l.from_id, l.to_id
-      FROM links l
-      JOIN nodes nf ON nf.id = l.from_id AND nf.archived = 0 AND nf.is_superseded = 0
-      JOIN nodes nt ON nt.id = l.to_id AND nt.archived = 0 AND nt.is_superseded = 0
-      WHERE l.status != 'rejected_by_user' AND l.deleted = 0
-    ),
-    neighbors AS (
-      SELECT from_id AS node, to_id AS neighbor FROM active_links
-      UNION ALL
-      SELECT to_id AS node, from_id AS neighbor FROM active_links
-    ),
-    shared AS (
-      SELECT a.node AS node_a, b.node AS node_b, COUNT(*) AS shared
-      FROM neighbors a
-      JOIN neighbors b ON a.neighbor = b.neighbor AND a.node < b.node
-      GROUP BY a.node, b.node
-      HAVING shared >= 2
-    )
-    SELECT s.node_a, s.node_b, s.shared
-    FROM shared s
-    LEFT JOIN links d1 ON d1.from_id = s.node_a AND d1.to_id = s.node_b AND d1.status != 'rejected_by_user' AND d1.deleted = 0
-    LEFT JOIN links d2 ON d2.from_id = s.node_b AND d2.to_id = s.node_a AND d2.status != 'rejected_by_user' AND d2.deleted = 0
-    WHERE d1.id IS NULL AND d2.id IS NULL
-    ORDER BY s.shared DESC
-    LIMIT ?
-  `).all(limit) as Array<{ node_a: string; node_b: string; shared: number }>;
-
-  // 批量取所有候选对涉及的节点 preview,避免 N+1
-  const idSet = new Set<string>();
-  for (const h of holes) { idSet.add(h.node_a); idSet.add(h.node_b); }
-  const ids = Array.from(idSet);
-
-  const previewMap = new Map<string, string>();
-  if (ids.length > 0) {
-    // 注意 SQLITE_MAX_VARIABLE_NUMBER 默认 999,这里 limit 50 → 最多 100 个 id,安全
-    const placeholders = ids.map(() => '?').join(',');
-    const rows = db.prepare(`SELECT id, content FROM nodes WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: string; content: string | null }>;
-    for (const r of rows) previewMap.set(r.id, (r.content ?? '').slice(0, 80));
+function topPairs(neighbors: number[][], limit: number): Pair[] {
+  const counts = new Float64Array(neighbors.length);
+  const norms = new Float64Array(neighbors.length);
+  const order: number[] = [];
+  for (let i = 0; i < neighbors.length; i++) {
+    const adjacent = neighbors[i];
+    if (!adjacent.length) continue;
+    // 邻接矩阵的行向量平方范数。重边从 n 次变成 n+1 次时平方增加 2n+1。
+    for (const j of adjacent) {
+      // 只有一个端点的邻居不能被两个不同起点共享，不计入点积上界。
+      if (neighbors[j].length > 1) norms[i] += 2 * counts[j]++ + 1;
+    }
+    for (const j of adjacent) counts[j] = 0;
+    order.push(i);
   }
+  order.sort((a, b) => norms[b] - norms[a] || a - b);
 
-  return holes.map(h => ({
-    nodeA: h.node_a,
-    nodeB: h.node_b,
-    sharedCount: h.shared,
-    nodeAPreview: previewMap.get(h.node_a) ?? '',
-    nodeBPreview: previewMap.get(h.node_b) ?? '',
-  }));
+  const done = new Uint8Array(neighbors.length);
+  const direct = new Uint32Array(neighbors.length);
+  const touched: number[] = [];
+  const best: Pair[] = [];
+  let threshold = 2;
+  let cutoff: Pair | undefined;
+  for (const a of order) {
+    // shared 是两行的点积。余下行范数都不大于本行，故点积 <= norms[a]。
+    // 上界等于门槛时，只有两个等范数的行能追平。等范数按 id 升序处理，
+    // 因此余下能追平的节点对的较小 id 均 >= a。只有严格落后才可结束。
+    if (norms[a] < threshold || (norms[a] === threshold && cutoff && a > cutoff.a)) break;
+    done[a] = 1;
+    for (const v of neighbors[a]) direct[v] = a + 1;
+    for (const v of neighbors[a]) {
+      for (const b of neighbors[v]) {
+        if (done[b] || direct[b] === a + 1) continue;
+        if (counts[b]++ === 0) touched.push(b);
+      }
+    }
+    for (const b of touched) {
+      const shared = counts[b];
+      counts[b] = 0;
+      if (shared < threshold) continue;
+      const first = Math.min(a, b);
+      const second = Math.max(a, b);
+      if (shared === threshold && cutoff
+        && (first > cutoff.a || (first === cutoff.a && second >= cutoff.b))) continue;
+      best.push({ a: first, b: second, shared });
+      if (best.length >= 2 * limit) {
+        best.sort(comparePairs);
+        best.length = limit;
+        cutoff = best[limit - 1];
+        threshold = cutoff.shared;
+      }
+    }
+    touched.length = 0;
+  }
+  return best.sort(comparePairs).slice(0, limit);
+}
+
+export function computeStructureHoles(db: Database.Database, limit: number = PRECOMPUTE_LIMIT): StructureHole[] {
+  if (!Number.isInteger(limit)) throw new RangeError('structure holes limit must be an integer');
+  if (limit === 0) return [];
+  // 节点状态、边和预览必须来自同一个只读快照。
+  return db.transaction(() => {
+    // 按主键原序读节点，免去先按热度回表再重排。全图统计需要遍历全部
+    // 有效边，按入边索引逐条回表会让同一数据页被反复读取。
+    const ids = db.prepare(
+      'SELECT id FROM nodes WHERE +archived = 0 AND +is_superseded = 0 ORDER BY id',
+    ).pluck().all() as string[];
+    const index = new Map(ids.map((id, i) => [id, i]));
+    const neighbors: number[][] = ids.map(() => []);
+    // 分批从 SQLite 读取，减少逐条 iterate 的跨语言开销，避免一次性保留全表的原始行。
+    // -Infinity 包含负 rowid，后续用 bigint 保留完整 64 位游标。
+    const batchSize = 1024;
+    const readEdges = db.prepare(`
+      SELECT from_id, to_id, rowid FROM links NOT INDEXED
+      WHERE rowid > ? AND status != 'rejected_by_user' AND deleted = 0
+      ORDER BY rowid LIMIT ?
+    `).raw().safeIntegers();
+    let cursor: number | bigint = -Infinity;
+    for (;;) {
+      const edges = readEdges.all(cursor, batchSize) as Array<[string, string, bigint]>;
+      for (const [from, to] of edges) {
+        const a = index.get(from);
+        const b = index.get(to);
+        if (a === undefined || b === undefined) continue;
+        neighbors[a].push(b);
+        neighbors[b].push(a);
+      }
+      if (edges.length < batchSize) break;
+      cursor = edges[edges.length - 1][2];
+    }
+
+    const pairs = topPairs(neighbors, limit < 0 ? Infinity : limit);
+    if (!pairs.length) return [];
+    const previewIds = [...new Set(pairs.flatMap(({ a, b }) => [ids[a], ids[b]]))];
+    const rows = db.prepare(
+      'SELECT id, content FROM nodes WHERE id IN (SELECT value FROM json_each(?))',
+    ).all(JSON.stringify(previewIds)) as Array<{ id: string; content: string | null }>;
+    const preview = new Map(rows.map(r => [r.id, (r.content ?? '').slice(0, 80)]));
+    return pairs.map(({ a, b, shared }) => ({
+      nodeA: ids[a],
+      nodeB: ids[b],
+      sharedCount: shared,
+      nodeAPreview: preview.get(ids[a]) ?? '',
+      nodeBPreview: preview.get(ids[b]) ?? '',
+    }));
+  })();
 }
 
 /**
@@ -103,7 +164,10 @@ export function readStructureHolesCache(db: Database.Database): StructureHolesCa
   const row = db.prepare('SELECT payload, computed_at FROM structure_holes_cache WHERE id = 1').get() as { payload: string; computed_at: string } | undefined;
   if (!row) return null;
   try {
-    const holes = JSON.parse(row.payload) as StructureHole[];
+    const holes: unknown = JSON.parse(row.payload);
+    if (!Array.isArray(holes) || !holes.every(h => h && typeof h.nodeA === 'string'
+      && typeof h.nodeB === 'string' && Number.isSafeInteger(h.sharedCount)
+      && typeof h.nodeAPreview === 'string' && typeof h.nodeBPreview === 'string')) return null;
     return { holes, computedAt: row.computed_at };
   } catch {
     return null;
@@ -124,7 +188,7 @@ export function writeStructureHolesCache(db: Database.Database, holes: Structure
 /**
  * 可注入的"计算 runner"(2026-05-21 v0.2.74 CRITICAL #1)。
  *
- * computeStructureHoles 的 O(E²/V) CTE 自连接在万节点 vault 跑 50-200s。better-sqlite3
+ * 旧版 CTE 自连接在万节点 vault 跑 50-200s。better-sqlite3
  * 是同步 API,在 Electron 主线程跑会把 UI 完全冻死(实测 107s)。Electron daemon 启动时
  * 注入一个把计算搬到 worker_threads 的 runner(见 client/electron/workers/),主线程只做
  * 轻量的单行 UPSERT 写缓存。CLI daemon 不注入(无 UI,内联同步可接受),保持零行为变化。

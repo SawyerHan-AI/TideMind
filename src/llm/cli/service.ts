@@ -251,6 +251,7 @@ export async function runCliLLM(
     }
     throw error;
   });
+  if (request.signal?.aborted) throw new CliLLMError('aborted', 'CLI 调用已取消，本次未提交');
   if (options.environment && row?.cli_path != null && row.cli_path !== environment.resolved.path) {
     throw new CliLLMError('aborted', 'CLI 环境与当前连接路径不匹配，本次未提交');
   }
@@ -342,6 +343,14 @@ export async function runCliLLM(
     // Only record evidence while the binding still carries the scope/epoch the call was
     // admitted under; otherwise the result's account attribution is unconfirmed.
     if (!authBindingMatches(db, request.connectionId, binding.scopeKey, binding.authEpoch)) return;
+    // A failed retest is ledger evidence for that attempt, but cannot replace a
+    // durable model block with a temporary cooldown. Only a proven equivalent
+    // actual model can clear a pinned mismatch (design §5.4).
+    const previous = getModelObservation(db, request.connectionId, binding.scopeKey, binding.authEpoch, modelId);
+    if (previous?.lastOutcome === 'mismatch' && outcome !== 'mismatch'
+      && !(purpose === 'connection_test' && outcome === 'success' && extra.actualModel
+        && pinnedModelMatches(invocationModel, extra.actualModel))) return;
+    if (previous?.lastOutcome === 'model_rejected' && outcome !== 'success' && outcome !== 'mismatch') return;
     recordModelObservation(db, {
       connectionId: request.connectionId,
       scopeKey: binding.scopeKey,
@@ -464,8 +473,8 @@ export async function runCliLLM(
             db.transaction(() => {
               assertCurrentRoute();
               markCliPromptCommitted(db, invocation.id, lease);
-              promptCommitted = true;
             }).immediate();
+            promptCommitted = true;
             // Committed but not yet settled: a quiescing runtime waits for this
             // count. Released in the outermost finally, never inside a transaction.
             releaseSettlement ??= registry.beginSettlement();
@@ -543,21 +552,7 @@ export async function runCliLLM(
               actualModel: result.actualModel,
             });
           } else {
-            const previous = getModelObservation(
-              db,
-              request.connectionId,
-              binding.scopeKey,
-              binding.authEpoch,
-              modelId,
-            );
-            // An explicit test clears a pinned mismatch only when the actual model is
-            // known and matches; unknown actual keeps the mismatch (design §5.4).
-            const keepsMismatch = previous?.lastOutcome === 'mismatch'
-              && selectionMode === 'pinned_id'
-              && result.actualModel === null;
-            if (!keepsMismatch) {
-              recordObservation('success', { actualModel: result.actualModel });
-            }
+            recordObservation('success', { actualModel: result.actualModel });
           }
         }).immediate();
         if (mismatch && purpose === 'background') {
@@ -573,10 +568,17 @@ export async function runCliLLM(
       },
     );
     if (purpose === 'background' && liveStatus === 'untested') {
-      db.prepare(`
-        UPDATE model_connections SET status = 'online', status_reason = NULL
-        WHERE id = ? AND archived = 0 AND status = 'untested'
-      `).run(request.connectionId);
+      // The fenced success and its model observation are already durable. A
+      // stale or failed UI status update cannot make that result ambiguous.
+      try {
+        db.prepare(`
+          UPDATE model_connections SET status = 'online', status_reason = NULL
+          WHERE id = ? AND archived = 0 AND status = 'untested'
+            AND auth_fingerprint = ? AND validation_fingerprint = ?
+        `).run(request.connectionId, environment.authFingerprint, environment.cliGeneration);
+      } catch (error) {
+        log.warn('CLI connection status update failed after success', JSON.stringify(cliErrorChain(error)));
+      }
     }
     return result;
   } catch (error) {

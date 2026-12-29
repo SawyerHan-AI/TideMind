@@ -8,7 +8,7 @@
 
 [![Website](https://img.shields.io/badge/Website-tidemind.ai-6C5CE7?style=for-the-badge&logo=safari&logoColor=white)](https://tidemind.ai)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6C5CE7?style=for-the-badge&logoColor=white)](LICENSE)
-[![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D18-4B3F8F?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js 24.x](https://img.shields.io/badge/Node.js-24.x-4B3F8F?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-8B7FD4?style=for-the-badge&logoColor=white)](https://modelcontextprotocol.io/)
 [![Docs](https://img.shields.io/badge/Docs-Read%20the%20Docs-5B4FCF?style=for-the-badge&logo=readthedocs&logoColor=white)](docs/)
 [![GitHub Discussions](https://img.shields.io/badge/Community-Discussions-7C6DD8?style=for-the-badge&logo=github&logoColor=white)](https://github.com/SawyerHan-AI/TideMind/discussions)
@@ -71,9 +71,10 @@ For developers who prefer building from source.
 
 #### Prerequisites
 
-- Node.js >= 18
+- We recommend the latest Node.js 24.x release with npm.
+- For the macOS desktop app, install Xcode Command Line Tools and Python 3 to build native modules.
 
-That's the only hard requirement. TideMind runs out of the box with text search (BM25) and basic storage.
+TideMind runs out of the box with text search (BM25) and basic storage.
 
 **Optional, for the full experience:**
 
@@ -92,13 +93,16 @@ npm run build
 
 #### Launch and Connect
 
+To run the desktop app on macOS, continue from the repository root.
+
 ```bash
-npm start
+npm --prefix client install
+npm --prefix client run dev
 ```
 
-Open the desktop client, then head to **Settings** to connect your AI tools and note systems with one click — no manual config file editing required.
+In the app, open **Settings** to connect your AI tools and note systems.
 
-> Also supports manual MCP configuration — see the [Integration Guide](docs/integrations.md).
+If you only need the MCP server, skip the desktop commands. Configure your MCP host to launch the compiled `dist/index.js` as described in the [Integration Guide](docs/integrations.md#manual-mcp-configuration).
 
 That's it. Next time you open a conversation, your AI will remember you.
 
@@ -214,7 +218,7 @@ Any tool that supports the [MCP protocol](https://modelcontextprotocol.io/) work
 
 **Q: How do I install it? Do I need a technical background?**
 
-Two options: **Desktop App** (download, install, done — no terminal needed) or **From Source** (for developers: `git clone` → `npm install` → `npm start`). The desktop app handles all configuration through a visual settings panel.
+Download the macOS app and open **Settings** to connect your tools. No terminal is required. Developers can follow the [source setup instructions](#option-2-from-source) to build the desktop app or connect the local MCP server.
 
 **Q: "Memories naturally fade" — does that mean my data gets deleted?**
 

@@ -81,6 +81,9 @@ export async function recheckIdentityWithRetry(
         if (isIdentityUnobservedError(error)) continue;
         throw error;
       }
+      // A probe can finish its cleanup and return a snapshot after cancellation.
+      if (options.signal?.aborted) throw cancelled();
+      if (deadline.signal.aborted) return { status: 'unobserved' };
       if (isIdentityUnobserved(db, connectionId, {
         identityProbe: environment.identityProbe,
         authMethod: environment.auth.method,

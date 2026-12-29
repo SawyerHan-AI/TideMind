@@ -36,8 +36,9 @@ function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // As in startup reconciliation, EPERM means a process exists.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 

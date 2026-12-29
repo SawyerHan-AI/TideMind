@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import { useIPC } from '../../hooks/useIPC'
 import { useDataRevision } from '../../contexts/DataChangeContext'
+import { useMountedRef } from '../../hooks/useMountedRef'
 import { useMutation } from '../../hooks/useMutation'
 import { TypeBadge } from '../TypeBadge'
 import { MaturityRadar } from '../MaturityRadar'
@@ -15,9 +16,8 @@ import { HeatIndicator } from '../HeatIndicator'
 import { InfoTip } from '../InfoTip'
 import { Skeleton } from '../Skeleton'
 import { MarkdownContent } from '../MarkdownContent'
-import { truncate } from '../../lib/format'
 import { useFormatters } from '../../hooks/useFormatters'
-import { MATURITY_TIPS, NODE_ATTR_TIPS, LINK_TIPS, NODE_TYPE_TIPS } from '../../lib/tooltips'
+import { MATURITY_TIPS, NODE_ATTR_TIPS, LINK_TIPS } from '../../lib/tooltips'
 import { RELATION_COLORS, RELATION_LABELS } from '../../lib/constants'
 import type { LinkData, VersionData } from '../../lib/api'
 
@@ -42,88 +42,77 @@ export function DetailPanel({ nodeId, onNavigate }: {
   const [showAllVersions, setShowAllVersions] = useState(false)
   // F14: 开始编辑时记录看到的版本号,save 时比对当前版本号 — 若用户编辑期间
   // 后端自动更新过(metabolism / reconsolidation),提示用户避免静默覆盖。
-  const openedVersionRef = useRef<number | null>(null)
-  // 标签解除 toast（5s 后自动消失，支持撤销）
-  const [rejectToast, setRejectToast] = useState<{ linkId: string; tagName: string } | null>(null)
+  const openedVersionRef = useRef<{ version: number; editSeq?: number } | null>(null)
+  const mounted = useMountedRef()
+  const [tagNotice, setTagNotice] = useState<{ linkId?: string; tagName?: string; failed?: boolean } | null>(null)
+  const tagMutation = useMutation(async (id: string, undo: boolean) => {
+    if (undo) return { ...await window.api.links.undoRejectTag(id), tagName: undefined }
+    return window.api.links.rejectTag(id)
+  })
 
-
-  // 解除标签：调 IPC、用后端返回的权威 tagName 显示 toast、触发 refetch
   const handleRejectTag = async (link: LinkData) => {
-    const fallbackName = (link.target_title?.trim() || link.target_content_preview || '').trim()
-    const res = await window.api.links.rejectTag(link.id)
-    if (!res.success) return
-    setRejectToast({ linkId: link.id, tagName: res.tagName || fallbackName })
+    if (tagMutation.loading) return
+    const result = await tagMutation.mutate(link.id, false)
+    if (!mounted.current) return
+    if (!result?.success) {
+      setTagNotice({ failed: true })
+      return
+    }
+    setTagNotice({ linkId: link.id, tagName: result.tagName || link.target_title?.trim() || link.target_content_preview || '' })
     refetch()
   }
 
   const handleUndoReject = async () => {
-    if (!rejectToast) return
-    await window.api.links.undoRejectTag(rejectToast.linkId)
-    setRejectToast(null)
-    refetch()
+    if (!tagNotice?.linkId || tagMutation.loading) return
+    const result = await tagMutation.mutate(tagNotice.linkId, true)
+    if (!mounted.current) return
+    setTagNotice(result?.success ? null : { ...tagNotice, failed: true })
+    if (result?.success) refetch()
   }
 
-  // Toast 自动消失
   useEffect(() => {
-    if (!rejectToast) return
-    const timer = setTimeout(() => setRejectToast(null), 5000)
+    if (!tagNotice || tagMutation.loading) return
+    const timer = setTimeout(() => setTagNotice(null), 5000)
     return () => clearTimeout(timer)
-  }, [rejectToast])
+  }, [tagNotice, tagMutation.loading])
 
-  // Reset edit state when node changes
-  useEffect(() => {
-    setEditing(false)
-    setEditContent('')
-    setEditTitle('')
-    setEditReason('')
-    setExpandedVersion(null)
-    setShowAllVersions(false)
-  }, [nodeId])
+  const editMutation = useMutation((...args: Parameters<typeof window.api.write.editNode>) =>
+    window.api.write.editNode(...args))
 
-  const editMutation = useMutation(
-    (args: { id: string; content: string; title: string | null; reason: string }) =>
-      window.api.write.editNode(args.id, args.content, args.title, args.reason)
-  )
-
-  // Reset edit state when node changes
   const handleStartEdit = () => {
-    if (!data?.node) return
+    if (!data?.node || data.node.id !== nodeId) return
+    editMutation.reset()
     setEditContent(data.node.content)
     setEditTitle(data.node.title ?? '')
     setEditReason('')
-    // F14: 抓拍编辑起始版本
-    openedVersionRef.current = data.node.version ?? null
+    openedVersionRef.current = { version: data.node.version, editSeq: data.node.edit_seq }
     setEditing(true)
   }
 
   const handleSave = async () => {
-    if (!nodeId || !editContent.trim() || !editTitle.trim()) return
-    // F14: 并发编辑检查。openedVersion 是用户开始编辑时看到的版本;
-    // currentVersion 是当前后端最新版本(useIPC 在 nodes scope 变化时已刷新)。
-    // 不一致 → 期间被自动更新过,需用户显式确认是否覆盖。
-    const currentVersion = data?.node?.version ?? null
-    if (
-      openedVersionRef.current !== null
-      && currentVersion !== null
-      && openedVersionRef.current !== currentVersion
-    ) {
-      const msg = t('explorer:detail.concurrentEditWarning', {
-        defaultValue: '内容在你编辑期间被自动更新过,继续保存会覆盖最新版本。继续?',
-      })
-      if (!window.confirm(msg)) return
-    }
-    const result = await editMutation.mutate({
-      id: nodeId,
-      content: editContent,
-      title: editTitle.trim(),
-      reason: editReason || t('explorer:detail.manualEdit'),
-    })
+    const node = data?.node
+    const opened = openedVersionRef.current
+    if (editMutation.loading || !node || node.id !== nodeId || !opened || !editContent.trim() || !editTitle.trim()) return
+    if ((opened.version !== node.version || opened.editSeq !== node.edit_seq)
+        && !window.confirm(t('explorer:detail.concurrentEditWarning'))) return
+    editMutation.reset()
+    const result = await editMutation.mutate(
+      node.id, editContent, editTitle.trim(), editReason || t('explorer:detail.manualEdit'),
+      node.version, node.edit_seq,
+    )
+    // The panel is keyed by selection. A previous save must never navigate a new panel.
+    if (!mounted.current) return
     if (result?.success) {
       setEditing(false)
       openedVersionRef.current = null
+      if (result.newNodeId) onNavigate(result.newNodeId)
+      else refetch()
+    } else if (result?.error === 'edit_conflict') {
       refetch()
     }
   }
+
+  const saveFailed = editMutation.error || editMutation.data?.success === false
 
   const handleCancel = () => {
     setEditing(false)
@@ -199,20 +188,25 @@ export function DetailPanel({ nodeId, onNavigate }: {
     <div className="h-full overflow-auto relative">
       {/* Reject toast（标签解除成功 + 5s 撤销） */}
       <AnimatePresence>
-        {rejectToast && (
+        {tagNotice && (
           <motion.div
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
             className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-3 py-2 rounded-lg bg-black/80 text-xs text-gray-200 border border-white/10 shadow-lg"
           >
-            <span>{t('explorer:detail.rejectTagSuccess', { tag: rejectToast.tagName })}</span>
-            <button
-              onClick={handleUndoReject}
-              className="text-amber-400 hover:text-amber-300 font-medium"
-            >
-              {t('explorer:detail.undo')}
-            </button>
+            {tagNotice.failed
+              ? <span role="alert">{t('common:errors.unexpectedError')}</span>
+              : <span>{t('explorer:detail.rejectTagSuccess', { tag: tagNotice.tagName })}</span>}
+            {tagNotice.linkId && (
+              <button
+                onClick={handleUndoReject}
+                disabled={tagMutation.loading}
+                className="text-amber-400 hover:text-amber-300 font-medium disabled:opacity-50"
+              >
+                {t('explorer:detail.undo')}
+              </button>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -254,18 +248,21 @@ export function DetailPanel({ nodeId, onNavigate }: {
               <input
                 type="text"
                 value={editTitle}
+                disabled={editMutation.loading}
                 onChange={e => setEditTitle(e.target.value)}
                 placeholder={t('explorer:detail.titlePlaceholder')}
                 className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-base font-semibold text-gray-100 placeholder-gray-500 focus:outline-none focus:border-indigo-400/50 focus:ring-1 focus:ring-indigo-400/20"
               />
               <textarea
                 value={editContent}
+                disabled={editMutation.loading}
                 onChange={e => setEditContent(e.target.value)}
                 className="w-full min-h-[120px] p-3 bg-white/5 border border-white/10 rounded-lg text-sm text-gray-200 placeholder-gray-500 focus:outline-none focus:border-indigo-400/50 focus:ring-1 focus:ring-indigo-400/20 resize-y"
               />
               <input
                 type="text"
                 value={editReason}
+                disabled={editMutation.loading}
                 onChange={e => setEditReason(e.target.value)}
                 placeholder={t('explorer:detail.editReasonPlaceholder')}
                 className="w-full px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-xs text-gray-300 placeholder-gray-500 focus:outline-none focus:border-indigo-400/50"
@@ -282,14 +279,19 @@ export function DetailPanel({ nodeId, onNavigate }: {
                 </button>
                 <button
                   onClick={handleCancel}
+                  disabled={editMutation.loading}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-gray-400 hover:text-gray-200 rounded-lg text-xs transition-colors"
                 >
                   <X size={12} />
                   {t('explorer:detail.cancel')}
                 </button>
               </div>
-              {editMutation.error && (
-                <p className="text-xs text-red-400">{editMutation.error}</p>
+              {saveFailed && (
+                <p role="alert" className="text-xs text-red-400">
+                  {editMutation.data?.error === 'edit_conflict'
+                    ? t('explorer:detail.editConflict')
+                    : t('common:errors.unexpectedError')}
+                </p>
               )}
             </div>
           ) : (
@@ -374,7 +376,7 @@ export function DetailPanel({ nodeId, onNavigate }: {
               <InfoTip content={t('explorer:detail.versionTip')} size={10} />
             </h4>
             <div className="space-y-1.5">
-              {versionsToShow.map((v: VersionData, idx: number) => {
+              {versionsToShow.map((v: VersionData) => {
                 const isDeepRecon = v.change_reason?.toLowerCase().includes('reconsolidat')
                 const isExpanded = expandedVersion === v.version
                 // Find previous version for simple diff

@@ -69,6 +69,33 @@ beforeEach(() => {
 // ===== runLinkEvaluate =====
 
 describe('runLinkEvaluate', () => {
+  it.each(['reject', 'delete', 'edit', 'archive', 'reroute'])('drops stale model output after %s', async action => {
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    const a = seedNode(db), b = seedNode(db), c = seedNode(db);
+    const link = seedLink(db, a.id, b.id, { status: 'pending' })!;
+    let expected: unknown;
+    const read = () => db.prepare('SELECT * FROM links WHERE id=?').get(link.id);
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      expect(db.inTransaction).toBe(false);
+      if (action === 'reject') db.prepare("UPDATE links SET status='rejected_by_user' WHERE id=?").run(link.id);
+      if (action === 'delete') db.prepare('UPDATE links SET deleted=1 WHERE id=?').run(link.id);
+      if (action === 'edit') db.prepare("UPDATE nodes SET content='edited' WHERE id=?").run(a.id);
+      if (action === 'archive') db.prepare('UPDATE nodes SET archived=1 WHERE id=?').run(b.id);
+      if (action === 'reroute') db.prepare('UPDATE links SET to_id=? WHERE id=?').run(c.id, link.id);
+      expected = read();
+      return JSON.stringify([{ index: 1, valid: true, relation: 'contradicts' }]);
+    });
+    expect(await runLinkEvaluate(db)).toMatchObject({ evaluated: 1, confirmed: 0, deleted: 0 });
+    expect(read()).toEqual(expected);
+  });
+
+  it('rejects invalid batch entries without dropping the remaining valid items', async () => {
+    vi.mocked(isLlmConfigured).mockReturnValue(true);
+    seedLink(db, seedNode(db).id, seedNode(db).id, { status: 'pending' });
+    vi.mocked(callLLM).mockResolvedValueOnce('[null,{"index":1,"valid":true,"relation":"supports"}]');
+    expect(await runLinkEvaluate(db)).toMatchObject({ confirmed: 1, deleted: 0 });
+  });
+
   it('LLM 未配置时返回空结果', async () => {
     const result = await runLinkEvaluate(db);
     expect(result).toEqual({ evaluated: 0, confirmed: 0, deleted: 0 });

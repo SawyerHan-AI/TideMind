@@ -101,21 +101,10 @@ function emitChange(event: LLMCallEvent | null): void {
   }
 }
 
-function rowToState(row: HealthRow): ConnectionHealthState {
+function rowToState(row: HealthRow, nowMs: number): ConnectionHealthState {
   let state = row.circuit_state as ConnectionCircuitState;
-  if (
-    state === 'open'
-    && !row.needs_user_action
-    && row.retry_at !== null
-    && row.retry_at <= Date.now()
-  ) {
-    state = 'half-open';
-  } else if (
-    state === 'open'
-    && !row.needs_user_action
-    && row.opened_at !== null
-    && Date.now() - row.opened_at >= row.cooldown_ms
-  ) {
+  const retryAt = row.retry_at ?? (row.opened_at === null ? null : row.opened_at + row.cooldown_ms);
+  if (state === 'open' && !row.needs_user_action && retryAt !== null && retryAt <= nowMs) {
     state = 'half-open';
   }
   return {
@@ -139,10 +128,18 @@ export function getConnectionHealth(
   db: Database.Database,
   scopeId: string,
 ): ConnectionHealthState | null {
+  return getConnectionHealthAt(db, scopeId, Date.now());
+}
+
+function getConnectionHealthAt(
+  db: Database.Database,
+  scopeId: string,
+  nowMs: number,
+): ConnectionHealthState | null {
   const row = db.prepare(
     'SELECT * FROM llm_connection_health WHERE scope_id = ?',
   ).get(scopeId) as HealthRow | undefined;
-  return row ? rowToState(row) : null;
+  return row ? rowToState(row, nowMs) : null;
 }
 
 export function listConnectionHealth(
@@ -151,7 +148,8 @@ export function listConnectionHealth(
   const rows = db.prepare(
     'SELECT * FROM llm_connection_health ORDER BY last_error_at DESC, updated_at DESC',
   ).all() as HealthRow[];
-  return rows.map(rowToState);
+  const nowMs = Date.now();
+  return rows.map(row => rowToState(row, nowMs));
 }
 
 export function assertConnectionHealthCallable(
@@ -162,7 +160,7 @@ export function assertConnectionHealthCallable(
 ): string | null {
   const probeToken = randomUUID();
   return db.transaction(() => {
-    const state = getConnectionHealth(db, scopeId);
+    const state = getConnectionHealthAt(db, scopeId, nowMs);
     if (!state || state.circuitState === 'closed') return null;
     if (state.circuitState === 'half-open') {
       const result = db.prepare(`
@@ -315,9 +313,12 @@ export function recordConnectionFailure(
     const current = getConnectionHealth(db, event.scopeId);
     const failureCount = (current?.failureCount ?? 0) + 1;
     const needsUserAction = error.needsUserAction ?? isPermanent(error.kind);
-    const open = isImmediateOpen(error.kind) || failureCount >= FAILURE_THRESHOLD;
+    // A failed recovery probe reopens the circuit even when a single rate-limit
+    // response originally opened it below the normal failure threshold.
+    const wasOpen = current?.circuitState === 'open' || current?.circuitState === 'half-open';
+    const open = wasOpen || isImmediateOpen(error.kind) || failureCount >= FAILURE_THRESHOLD;
     const priorCooldown = current?.cooldownMs ?? INITIAL_COOLDOWN_MS;
-    const cooldown = open && (current?.circuitState === 'open' || current?.circuitState === 'half-open')
+    const cooldown = wasOpen
       ? Math.min(priorCooldown * 2, MAX_COOLDOWN_MS)
       : priorCooldown;
     const retryAt = error.retryAt ?? (

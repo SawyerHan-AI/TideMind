@@ -56,7 +56,7 @@ import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js';
 import { prepare } from '../../src/tools/prepare.js';
 import { callLLM } from '../../src/llm/client.js';
 import { maybeRunMaintenance } from '../../src/metabolism/scheduler.js';
-import { invalidateGateCache } from '../../src/db/stats.js';
+import * as stats from '../../src/db/stats.js';
 import { SqliteRepository } from '../../src/db/sqlite-repository.js';
 
 let db: Database.Database;
@@ -65,7 +65,7 @@ let repo: InstanceType<typeof SqliteRepository>;
 beforeEach(() => {
   db = setupTestDb();
   repo = new SqliteRepository(db);
-  invalidateGateCache();
+  stats.invalidateGateCache();
   vi.clearAllMocks();
 });
 
@@ -268,7 +268,7 @@ describe('prepare - crystals', () => {
     expect(result.crystals.highlighted.length).toBe(8);
     expect(result.crystals.others.length).toBe(2);
     // Others should only have id and title, no snippet
-    expect((result.crystals.others[0] as any).snippet).toBeUndefined();
+    expect(result.crystals.others[0]).not.toHaveProperty('snippet');
   });
 
   it('should truncate highlighted snippet to snippet length', async () => {
@@ -370,6 +370,48 @@ describe('prepare - recent', () => {
     expect(result.recent.length).toBeGreaterThan(0);
   });
 
+  it('不会将无法按 ID 读取的地板热度节点放入最近索引', async () => {
+    seedNode(db, { heat: 0.01 });
+    const visible = seedNode(db, { heat: 0.02 });
+    const result = await prepare(repo, { tool: 'cursor' });
+    expect(result.recent.map(r => r.id)).toEqual([visible.id]);
+  });
+
+  it('同一时刻创建或重新巩固的节点，截断时保留热度降序及同热度的插入顺序', async () => {
+    const now = new Date().toISOString();
+    const old = new Date(Date.now() - 72 * 3600_000).toISOString();
+    const insert = db.prepare(`
+      INSERT INTO nodes (id, type, content, created, last_reconsolidated, heat)
+      VALUES (?, 'fact', 'note', ?, ?, ?)
+    `);
+    const ids = Array.from({ length: 16 }, (_, i) => `new-${i}`);
+    for (const id of ids) insert.run(id, now, old, 0.4);
+    insert.run('renewed', old, now, 0.8);
+
+    const recentIds = async () => (await prepare(repo, { tool: 'cursor' }, { readOnly: true }))
+      .recent.map(r => r.id);
+    const expected = ['renewed', ...ids.slice(0, 14)];
+    expect(await recentIds()).toEqual(expected);
+    // 大量节点衰减到底后，同一批活跃记录仍应选中相同的 15 条。
+    for (const id of ids) insert.run(`cold-${id}`, now, null, 0.01);
+    expect(await recentIds()).toEqual(expected);
+  });
+
+  it.each(['analyzed', 'legacy'])('keeps existing time-tie order with %s query plans', async mode => {
+    const time = new Date().toISOString();
+    const insert = db.prepare("INSERT INTO nodes (id,type,content,created,heat) VALUES (?,'fact','fixture',?,?)");
+    for (let i = 0; i < 32; i++) insert.run('tie-' + i, time, 0.1 + i % 4 / 10);
+    if (mode === 'analyzed') db.exec('ANALYZE');
+    else db.exec('DROP INDEX idx_nodes_recent_activity; DROP INDEX idx_nodes_active_heat');
+    const cutoff = new Date(Date.now() - 48 * 3600_000).toISOString();
+    const expected = db.prepare(`
+      SELECT id FROM nodes WHERE is_superseded=0 AND archived=0 AND is_meta=0 AND heat>0.01
+        AND (created>? OR last_reconsolidated>?)
+      ORDER BY CASE WHEN last_reconsolidated>created THEN last_reconsolidated ELSE created END DESC LIMIT 15
+    `).pluck().all(cutoff, cutoff);
+    expect((await prepare(repo, { tool: 'cursor' }, { readOnly: true })).recent.map(n => n.id)).toEqual(expected);
+  });
+
   it('should exclude meta nodes from recent', async () => {
     db.prepare(`
       INSERT INTO nodes (id, type, content, title, heat, refinement, connectivity, independence, maturity_score, is_meta, created)
@@ -424,6 +466,20 @@ describe('prepare - guidance', () => {
     expect(result.guidance).toContain('brain_recall');
   });
 
+  it('向量搜索是否已激活服从实际门控配置', async () => {
+    seedNode(db);
+    const gates = stats.getGateStatus(db);
+    const gate = vi.spyOn(stats, 'getGateStatus').mockReturnValueOnce({
+      ...gates, features: { ...gates.features, vector_search: true },
+    });
+    try {
+      const result = await prepare(repo, { tool: 'cursor' });
+      expect(result.guidance).not.toContain('向量搜索尚未激活');
+    } finally {
+      gate.mockRestore();
+    }
+  });
+
   it('should note low memory count', async () => {
     seedNode(db, { content: 'single node' });
 
@@ -446,6 +502,13 @@ describe('prepare - guidance', () => {
 // ===== maintenance trigger =====
 
 describe('prepare - maintenance', () => {
+  it('一次性 Hook 可以跳过维护，同时保留操作记录和策略反馈', async () => {
+    await prepare(repo, { tool: 'short-lived-hook' }, { scheduleMaintenance: false });
+    expect(maybeRunMaintenance).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT count(*) FROM operation_log WHERE operation='prepare'").pluck().get()).toBe(1);
+    expect(db.prepare("SELECT count(*) FROM strategy_feedback WHERE strategy_name='prepare-assemble'").pluck().get()).toBe(1);
+  });
+
   it('should trigger maybeRunMaintenance (fire-and-forget)', async () => {
     await prepare(repo, { tool: 'cursor' });
 

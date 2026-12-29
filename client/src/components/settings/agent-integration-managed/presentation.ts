@@ -363,7 +363,11 @@ export function primaryInstallation(
   family: ManagedProductFamilyDto,
   snapshot: ManagedSnapshotDto,
 ): ManagedInstallationDto {
-  return installationsForFamily(family, snapshot).sort((left, right) =>
+  return primaryMember(installationsForFamily(family, snapshot))
+}
+
+export function primaryMember(members: readonly ManagedInstallationDto[]): ManagedInstallationDto {
+  return [...members].sort((left, right) =>
     STATUS_SORT_PRIORITY[left.statusGroup] - STATUS_SORT_PRIORITY[right.statusGroup]
       || (left.profileLabel ?? '').localeCompare(right.profileLabel ?? ''),
   )[0]

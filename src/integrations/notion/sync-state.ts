@@ -53,6 +53,13 @@ export function updatePageState(
   );
 }
 
+/** 首轮轮询只需恢复每页的编辑时间，不解析全部节点列表。 */
+export function getPageEdits(db: Database.Database, sourceId: string): Map<string, string> {
+  const rows = db.prepare('SELECT page_id, last_edited_time FROM notion_sync WHERE source_id = ?')
+    .raw().all(sourceId) as [string, string][];
+  return new Map(rows);
+}
+
 export function getAllPageStates(
   db: Database.Database,
   sourceId: string,
@@ -156,6 +163,16 @@ export function hasCompletedFullScan(db: Database.Database, sourceId: string): b
 export function markFullScanCompleted(db: Database.Database, sourceId: string): void {
   const key = `notion_full_scan_completed_${sourceId}`;
   db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(key, 'true');
+}
+
+export const CLOCK_SKEW_SAFETY_MS = 60_000;
+
+/** 完成标记与水位必须一起成功，否则下次仍应重试未完成的全量扫描。 */
+export function recordScanCompleted(db: Database.Database, sourceId: string, startedAt: string, full: boolean): void {
+  db.transaction(() => {
+    if (full) markFullScanCompleted(db, sourceId);
+    db.prepare('UPDATE note_sources SET last_synced = ? WHERE id = ?').run(startedAt, sourceId);
+  }).immediate();
 }
 
 // ── Pending Retry (B-2) ───────────────────────────────────────

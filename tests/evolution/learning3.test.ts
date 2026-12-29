@@ -13,7 +13,7 @@ vi.mock('../../src/strategy/loader.js', () => ({
 
 vi.mock('../../src/config.js', () => ({
   getConfig: () => ({
-    general: { data_dir: '/tmp/test-eb' },
+    general: { data_dir: `${process.env.TMPDIR ?? process.cwd()}/learning3-fixture` },
     anthropic: { api_key: '' },
     vertex: { project_id: '', region: '' },
     ollama: { url: '' },
@@ -92,6 +92,17 @@ describe('canRunLearning3', () => {
 // ===== computeSignals =====
 
 describe('computeSignals', () => {
+  it('按会话比较实际时间，早于召回和同一时刻的写入都不计入使用率', () => {
+    const add = db.prepare('INSERT INTO operation_log(operation, session, created) VALUES (?, ?, ?)');
+    for (let i = 0; i < 25; i++) add.run('recall', 'session-' + i, '2026-03-05T08:00:00Z');
+    for (let i = 0; i < 5; i++) add.run('digest', 'session-' + i, '2026-03-05 09:00:00');
+    add.run('digest', 'session-0', '2026-03-05 09:10:00');
+    add.run('digest', 'session-5', '2026-03-05T08:00:00Z');
+    add.run('digest', 'session-6', '2026-03-05T07:59:59Z');
+    const signal = computeSignals(db).find(s => s.name.includes('recall'));
+    expect(signal?.value).toBeCloseTo((0.3 - 5 / 25) / 0.3);
+  });
+
   it('返回至少 3 个信号（部分信号可能因 safePush 被跳过）', () => {
     seedNode(db);
     const signals = computeSignals(db);
@@ -136,7 +147,7 @@ describe('computeSignals', () => {
 
   it('correction 数据存在时不会崩溃，信号正常计算', () => {
     // 创建节点
-    const node = seedNode(db, { type: 'fact', project: 'proj-a' });
+    const node = seedNode(db, { type: 'fact', title: 'proj-a' });
 
     // 模拟集中的 correction 操作
     for (let i = 0; i < 10; i++) {
@@ -146,7 +157,9 @@ describe('computeSignals', () => {
       `).run(JSON.stringify([node.id]));
     }
 
+    db.prepare("INSERT INTO operation_log(operation,input_summary,output_node_ids,created) VALUES ('digest','correction','bad-json',datetime('now'))").run();
     const signals = computeSignals(db);
+    expect(signals.find(s => s.name.includes('用户纠正'))?.value).toBe(1);
     // 至少有 diminishing returns + recall-usage + correction/graph 等信号
     expect(signals.length).toBeGreaterThanOrEqual(3);
     // 所有信号值合法
@@ -154,5 +167,14 @@ describe('computeSignals', () => {
       expect(sig.value).toBeGreaterThanOrEqual(0);
       expect(sig.value).toBeLessThanOrEqual(1);
     }
+  });
+
+  it('旧节点连通度为零而新节点更高时，不误报新信息难以融入', () => {
+    const old = seedNode(db);
+    db.prepare("UPDATE nodes SET created = datetime('now','-60 days') WHERE id = ?").run(old.id);
+    for (let i = 0; i < 11; i++) seedNode(db);
+    db.prepare('UPDATE nodes SET connectivity = 0.5 WHERE id != ?').run(old.id);
+    const graph = computeSignals(db).find(s => s.name.includes('容纳'));
+    expect(graph?.value).toBe(0);
   });
 });

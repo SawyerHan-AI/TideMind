@@ -1,10 +1,11 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3'
+import { machArchitectures } from './tidemind-candidate-app-identity.mjs'
 import { getConfig } from '../dist/config.js'
 import {
   createWorkerDataScopeFingerprint,
@@ -34,16 +35,15 @@ const candidateAppDirectories = fs.existsSync(releaseRoot)
     .map((entry) => path.join(releaseRoot, entry, 'Tide Mind.app'))
     .filter((candidate) => fs.existsSync(candidate))
   : []
-const discoveredApp = candidateAppDirectories.find((candidate) => {
-  const candidateExecutable = path.join(candidate, 'Contents/MacOS/Tide Mind')
-  if (!fs.existsSync(candidateExecutable)) return false
-  const description = execFileSync('/usr/bin/file', [candidateExecutable], { encoding: 'utf8' })
-  return description.includes(expectedArch === 'x64' ? 'x86_64' : 'arm64')
+const expectedMachArch = expectedArch === 'x64' ? 'x86_64' : 'arm64'
+const selected = explicitApp ?? candidateAppDirectories.find(candidate => {
+  const executable = path.join(candidate, 'Contents/MacOS/Tide Mind')
+  return fs.existsSync(executable) && machArchitectures(executable).includes(expectedMachArch)
 })
-const app = path.resolve(explicitApp ?? discoveredApp ?? '')
-if (!explicitApp && !discoveredApp) {
+if (!selected) {
   throw new Error(`cannot find packaged ${expectedArch} Tide Mind.app under ${releaseRoot}`)
 }
+const app = path.resolve(selected)
 const executable = path.join(app, 'Contents/MacOS/Tide Mind')
 const unpacked = path.join(app, 'Contents/Resources/app.asar.unpacked')
 const workerBundle = path.join(unpacked, 'out/bin/metabolism-worker.cjs')
@@ -54,10 +54,11 @@ const vecModule = path.join(unpacked, `node_modules/sqlite-vec-darwin-${vecPacka
 for (const required of [executable, workerBundle, nativeModule, vecModule]) {
   if (!fs.statSync(required).isFile()) throw new Error(`packaged metabolism smoke missing ${required}`)
 }
-for (const modulePath of [nativeModule, vecModule]) {
-  const nativeDescription = execFileSync('/usr/bin/file', [modulePath], { encoding: 'utf8' })
-  const expectedFileArch = expectedArch === 'x64' ? 'x86_64' : 'arm64'
-  if (!nativeDescription.includes(expectedFileArch)) throw new Error(`native architecture mismatch: ${nativeDescription.trim()}`)
+for (const binary of [executable, nativeModule, vecModule]) {
+  const architectures = machArchitectures(binary)
+  if (!architectures.includes(expectedMachArch)) {
+    throw new Error(`native architecture mismatch for ${binary}: ${architectures.join(', ')}`)
+  }
 }
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'tide-packaged-metabolism-'))

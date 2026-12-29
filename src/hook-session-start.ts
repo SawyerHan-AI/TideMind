@@ -18,8 +18,7 @@
  */
 
 import { handleDiagnosticHook, isDiagnosticRequested } from './agent-diagnostic-runtime.js';
-import { loadConfig, ensureDataDirs } from './config.js';
-import { getDb, closeDb } from './db/connection.js';
+import { closeDb } from './db/connection.js';
 import { SqliteRepository } from './db/sqlite-repository.js';
 import { recordHookActivityEvidence } from './db/agent-host-activity.js';
 import { shouldRecordSessionStartActivity } from './hook-session-start-policy.js';
@@ -32,7 +31,7 @@ import { writeHookOutput as outputHook, writeHookOutputBeforeEvidence } from './
 import { hasSessionMarker, createSessionMarker } from './hook-once-session.js';
 import { getTideMindVersion } from './utils/app-version.js';
 import { matchesExpectedInstructionSha256 } from './agent-integration-recognition.js';
-import { hookBridgeRejection } from './hook-bridge-guard.js';
+import { getHookDb, hookBridgeRejection } from './hook-bridge-guard.js';
 
 /**
  * 异步读取 stdin JSON payload（Codex 0.120+ 会传 `session_start_reason` 等字段）。
@@ -233,7 +232,7 @@ async function main(): Promise<void> {
 
   // Generation-bound entry of a removed/stopped/rejected Installation: inject
   // nothing (no Skill, no memory) and record no evidence.
-  if (hookBridgeRejection({ scope: 'hook-session-start', agentId, activityGenerationToken })) {
+  if (hookBridgeRejection({ scope: 'hook-session-start', agentId, activityGenerationToken, keepDatabaseOpen: true })) {
     stdoutStarted = tool === 'codex' || tool === 'antigravity';
     await outputHook(tool === 'openclaw'
       ? JSON.stringify({ protocol: 'tidemind-openclaw-context-v1', content: '', evidenceEligible: false })
@@ -293,16 +292,14 @@ async function main(): Promise<void> {
   } else {
     // 正常启动 / resume：拉取 prepare 结果
     try {
-      loadConfig();
-      ensureDataDirs();
-      const db = getDb();
+      const db = getHookDb();
       const repo = new SqliteRepository(db);
 
       const result = await prepare(repo, {
         tool,
         agent_id: agentId,
         detail_level: 'standard',
-      }, { readOnly: tool === 'codex' || tool === 'zcode' || tool === 'antigravity' });
+      }, { readOnly: tool === 'codex' || tool === 'zcode' || tool === 'antigravity', scheduleMaintenance: false });
 
       profileSection = formatProfileSection(result);
       restSection = formatRestSections(result);
@@ -318,8 +315,6 @@ async function main(): Promise<void> {
         process.stderr.write(err.stack.split('\n').slice(0, 3).join('\n') + '\n');
       }
       restSection = '（用户上下文加载失败，请手动调用 brain_prepare 工具）';
-    } finally {
-      try { closeDb(); } catch { /* ignore */ }
     }
   }
 
@@ -328,10 +323,10 @@ async function main(): Promise<void> {
 
   // A successful stdout write is the strongest observable boundary available
   // to the hook: recording before it would let a failed injection prove that
-  // the host loaded the managed instruction.  Write first, then reopen the
-  // local DB and bind activity to the exact managed generation.
+  // the host loaded the managed instruction. Bind activity to the exact
+  // managed generation only after delivery, using the admitted connection.
   const hostOutput = tool === 'openclaw'
-    ? JSON.stringify({ protocol: 'tidemind-openclaw-context-v1', content, evidenceEligible: exactSkillGenerationLoaded })
+    ? JSON.stringify({ protocol: 'tidemind-openclaw-context-v1', content, evidenceEligible: exactSkillGenerationLoaded && savedContextPrepared })
     : content;
   stdoutStarted = tool === 'codex' || tool === 'antigravity';
   await writeHookOutputBeforeEvidence(hostOutput, tool, 'SessionStart', () => {
@@ -346,9 +341,7 @@ async function main(): Promise<void> {
       contextPrepared: savedContextPrepared,
     })) return;
     try {
-      loadConfig();
-      ensureDataDirs();
-      const activity = recordHookActivityEvidence(getDb(), {
+      const activity = recordHookActivityEvidence(getHookDb(), {
         agentId,
         tool,
         signalName: 'session_start',
@@ -360,8 +353,6 @@ async function main(): Promise<void> {
       }
     } catch (error) {
       process.stderr.write(`[eb:hook-session-start] activity evidence unavailable — ${error instanceof Error ? error.message : String(error)}\n`);
-    } finally {
-      try { closeDb(); } catch { /* ignore */ }
     }
   });
 
@@ -408,4 +399,6 @@ main().catch(async (err: unknown) => {
     process.stderr.write(`[eb:hook-session-start] fallback output failed — ${outputError instanceof Error ? outputError.message : String(outputError)}\n`);
     process.exitCode = 1;
   }
+}).finally(() => {
+  try { closeDb(); } catch { /* best effort */ }
 });

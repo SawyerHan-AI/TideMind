@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
 import { fstatSync, readFileSync } from 'node:fs';
-import { loadConfig, ensureDataDirs } from './config.js';
-import { getDb, closeDb } from './db/connection.js';
+import { closeDb } from './db/connection.js';
 import { recordHookActivityEvidence } from './db/agent-host-activity.js';
 import { SqliteRepository } from './db/sqlite-repository.js';
 import {
@@ -16,7 +15,7 @@ import { getTideMindVersion } from './utils/app-version.js';
 import { createLogger } from './utils/logger.js';
 import { migrateDataDirIfNeeded } from './utils/migrate-data-dir.js';
 import { matchesExpectedInstructionSha256 } from './agent-integration-recognition.js';
-import { hookBridgeRejection } from './hook-bridge-guard.js';
+import { getHookDb, hookBridgeRejection } from './hook-bridge-guard.js';
 import { writeSerializedHookOutput, writeSerializedHookOutputBeforeEvidence } from './hook-output.js';
 
 const STDIN_TIMEOUT_MS = 2_000;
@@ -130,9 +129,7 @@ async function buildSessionStartContext(agentId: string, skillPath: string, expe
     process.stderr.write(`[eb:hook-cursor-lifecycle] skill unavailable — ${message(error)}\n`);
     skillContent = '（Skill 文件读取失败，请通过记忆工具 brain_prepare/recall/digest 与 Tide Mind 交互）';
   }
-  loadConfig();
-  ensureDataDirs();
-  const repository = new SqliteRepository(getDb());
+  const repository = new SqliteRepository(getHookDb());
   const result = await prepare(repository, {
     tool: 'cursor',
     agent_id: agentId,
@@ -156,9 +153,7 @@ function signalFor(event: CursorLifecycleHookEvent): 'session_start' | 'pre_comp
 
 function recordActivity(args: CursorHookArgs): boolean {
   try {
-    loadConfig();
-    ensureDataDirs();
-    const result = recordHookActivityEvidence(getDb(), {
+    const result = recordHookActivityEvidence(getHookDb(), {
       agentId: args.agentId,
       tool: 'cursor',
       signalName: signalFor(args.event),
@@ -173,8 +168,6 @@ function recordActivity(args: CursorHookArgs): boolean {
   } catch (error) {
     process.stderr.write(`[eb:hook-cursor-lifecycle] activity evidence unavailable — ${message(error)}\n`);
     return false;
-  } finally {
-    try { closeDb(); } catch { /* best effort */ }
   }
 }
 

@@ -8,8 +8,9 @@
 // ============================================================
 
 import type Database from 'better-sqlite3';
-import { createNode, parseTags } from '../db/nodes.js';
-import { createLink, linkExists } from '../db/links.js';
+import type { BrainNode } from '../types.js';
+import { createNode, isCurrentModelInput, parseTags } from '../db/nodes.js';
+import { createLink } from '../db/links.js';
 import { isLlmConfigured } from '../config.js';
 import { callLLM, LLMServiceError } from '../llm/client.js';
 import { getParam, getPrompt, getLLMOptions, renderUserPrompt } from '../strategy/loader.js';
@@ -90,6 +91,61 @@ export async function runTemporalCrystal(db: Database.Database): Promise<Tempora
   return { analyzed, crystals_created };
 }
 
+interface TemporalInsight {
+  pattern_type?: string;
+  title?: string;
+  insight: string;
+  key_node_ids?: string[];
+  confidence: number;
+}
+
+function parseInsight(response: string, minimum: number): TemporalInsight | null {
+  const result = parseLLMJson<TemporalInsight>(response);
+  if (!result || typeof result.insight !== 'string' || !result.insight.trim()
+    || !Number.isFinite(result.confidence) || result.confidence < minimum || result.confidence > 1) return null;
+  return result;
+}
+
+/** 标签提升后名称在 title 中，旧标签仍可能存放在 content 中。 */
+function activeCoreTags(db: Database.Database): Set<string> {
+  return new Set(db.prepare(`
+    SELECT COALESCE(title, content) FROM nodes
+    WHERE is_tag = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0
+  `).pluck().all() as string[]);
+}
+
+/** 仅在模型返回后加写锁，复核去重条件与输入。结晶和证据边必须一起提交。 */
+function saveTemporalCrystal(db: Database.Database, data: {
+  result: TemporalInsight; content: string; fallbackTitle: string; tags: string[];
+  topics: string[]; inputs: BrainNode[]; linkIds: string[]; alreadyExists: () => boolean;
+}): boolean {
+  const { result, content, fallbackTitle, tags, inputs, linkIds, alreadyExists } = data;
+  return db.transaction(() => {
+    if (alreadyExists() || !inputs.every(n => isCurrentModelInput(db, n))) return false;
+    const currentTags = activeCoreTags(db);
+    if (!data.topics.every(t => currentTags.has(t))) return false;
+    const crystal = createNode(db, {
+      type: 'fact', content,
+      title: typeof result.title === 'string' && result.title.trim() ? result.title : fallbackTitle,
+      heat: 1.0, refinement: 0.8, independence: 0.8,
+      specificity: 0.2, subjectivity: 0.5, actuality: 0.8,
+      is_crystal: 1, tags,
+      source_tool: 'temporal-crystal',
+    });
+    for (const id of new Set(linkIds)) {
+      const link = createLink(db, {
+        from_id: crystal.id, to_id: id,
+        relation: [{ type: 'summarizes', confidence: result.confidence }],
+        strength: result.confidence, auto: true,
+      });
+      if (!link) throw new Error('时间结晶证据关联写入失败');
+      updateConnectivity(db, id);
+    }
+    updateConnectivity(db, crystal.id);
+    return true;
+  }).immediate();
+}
+
 /**
  * 模式 1: 同主题时间链
  *
@@ -115,10 +171,11 @@ async function findTopicEvolution(db: Database.Database): Promise<{ analyzed: nu
   const coreTags = db.prepare(`
     WITH node_tags AS (
       SELECT n.id AS node_id, je.value AS tag
-      FROM nodes n, json_each(n.tags) je
+      FROM nodes n, json_each(CASE WHEN json_valid(n.tags) THEN n.tags ELSE '[]' END) je
       WHERE n.heat > 0.01
         AND n.is_meta = 0
-        AND n.is_tag = 0
+        AND n.is_tag = 0 AND n.is_crystal = 0
+        AND typeof(je.key) = 'integer' AND je.type = 'text'
         AND n.is_superseded = 0
         AND n.archived = 0
         AND n.tags IS NOT NULL
@@ -144,13 +201,13 @@ async function findTopicEvolution(db: Database.Database): Promise<{ analyzed: nu
   for (const topic of coreTags) {
     // 获取该标签下的时间线
     const nodes = db.prepare(`
-      SELECT id, content, created, heat
+      SELECT *
       FROM nodes
-      WHERE EXISTS (SELECT 1 FROM json_each(tags) je WHERE je.value = ?)
-        AND heat > 0.01 AND is_meta = 0 AND is_crystal = 0 AND is_superseded = 0 AND archived = 0
+      WHERE EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) je WHERE je.value = ?)
+        AND heat > 0.01 AND is_meta = 0 AND is_tag = 0 AND is_crystal = 0 AND is_superseded = 0 AND archived = 0
       ORDER BY created ASC
       LIMIT 20
-    `).all(topic.tag) as Array<{ id: string; content: string; created: string; heat: number }>;
+    `).all(topic.tag) as BrainNode[];
 
     if (nodes.length < minNodesPerTopic) continue;
     analyzed++;
@@ -172,12 +229,12 @@ async function findTopicEvolution(db: Database.Database): Promise<{ analyzed: nu
         AND (source_tool = 'temporal-crystal' OR source_tool IS NULL)
         AND is_superseded = 0
         AND archived = 0
-        AND EXISTS (SELECT 1 FROM json_each(tags) je WHERE je.value = '时间结晶')
-        AND EXISTS (SELECT 1 FROM json_each(tags) je WHERE je.value = ?)
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) je WHERE je.value = '时间结晶')
+        AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) je WHERE je.value = ?)
       LIMIT 1
-    `).get(topic.tag);
-
-    if (existingCrystal) continue;
+    `);
+    const alreadyExists = () => !!existingCrystal.get(topic.tag);
+    if (alreadyExists()) continue;
 
     try {
       const timelinePrompt = nodes.map((n, i) =>
@@ -196,53 +253,17 @@ async function findTopicEvolution(db: Database.Database): Promise<{ analyzed: nu
         operationName: 'temporal-crystal',
       });
 
-      const result = parseLLMJson<{
-        pattern_type?: string;
-        title?: string;
-        insight: string;
-        key_node_ids?: string[];
-        confidence: number;
-      }>(response);
-      if (!result || result.confidence < 0.5) continue;
+      const result = parseInsight(response, 0.5);
+      if (!result) continue;
 
-      // 创建结晶节点 — 统一走 createNode,避免手工 INSERT 漏列 / maturity 不准
-      const crystalContent = `[时间演变] ${topic.tag}: ${result.insight}`;
-      const crystalTitle = result.title || `[时间结晶] ${topic.tag}`;
-
-      const crystalNode = createNode(db, {
-        type: 'fact',
-        content: crystalContent,
-        title: crystalTitle,
-        heat: 1.0,
-        refinement: 0.8,
-        independence: 0.8,
-        specificity: 0.2,
-        subjectivity: 0.5,
-        actuality: 0.8,
-        is_crystal: 1,
-        tags: ['时间结晶', topic.tag],
-        source_tool: 'temporal-crystal',
-      });
-      const crystalId = crystalNode.id;
-
-      // 链接到关键节点
-      const keyNodes = result.key_node_ids?.filter(id => nodes.some(n => n.id === id)) ?? [];
-      const nodesToLink = keyNodes.length > 0 ? keyNodes : nodes.slice(0, 5).map(n => n.id);
-
-      for (const nodeId of nodesToLink) {
-        if (!linkExists(db, crystalId, nodeId)) {
-          createLink(db, {
-            from_id: crystalId,
-            to_id: nodeId,
-            relation: [{ type: 'summarizes', confidence: result.confidence }],
-            strength: result.confidence,
-            auto: true,
-          });
-          updateConnectivity(db, nodeId);
-        }
-      }
-      updateConnectivity(db, crystalId);
-      created++;
+      const keys = Array.isArray(result.key_node_ids)
+        ? result.key_node_ids.filter(id => nodes.some(n => n.id === id))
+        : [];
+      if (saveTemporalCrystal(db, {
+        result, content: `[时间演变] ${topic.tag}: ${result.insight}`,
+        fallbackTitle: `[时间结晶] ${topic.tag}`, tags: ['时间结晶', topic.tag],
+        topics: [topic.tag], inputs: nodes, linkIds: keys.length ? keys : nodes.slice(0, 5).map(n => n.id), alreadyExists,
+      })) created++;
     } catch (err) {
       // LLMServiceError 必须抛出让 scheduler 熔断生效(否则 LLM 全挂时持续撞墙)。
       if (err instanceof LLMServiceError) throw err;
@@ -261,14 +282,7 @@ async function findTopicEvolution(db: Database.Database): Promise<{ analyzed: nu
 async function findCrossTopicResonance(db: Database.Database): Promise<{ analyzed: number; created: number }> {
   const maxWeeks = getParam('temporal-crystal', 'max_resonance_weeks', 3);
 
-  // 获取核心标签列表
-  // title 优先(COALESCE):tag-promote 产出的 tag 节点 title=标签名、content=
-  // LLM 定义句,只取 content 会让 coreTagSet 装满定义句,与节点 tags 里的标签名
-  // 永不相交 → resonance 路径整体 no-op。legacy 节点(title IS NULL)仍用 content。
-  const coreTagRows = db.prepare(
-    "SELECT COALESCE(title, content) AS tag FROM nodes WHERE is_tag = 1 AND heat > 0.01 AND is_superseded = 0 AND archived = 0"
-  ).all() as Array<{ tag: string }>;
-  const coreTagSet = new Set(coreTagRows.map(r => r.tag));
+  const coreTagSet = activeCoreTags(db);
 
   if (coreTagSet.size < 2) return { analyzed: 0, created: 0 };
 
@@ -284,7 +298,7 @@ async function findCrossTopicResonance(db: Database.Database): Promise<{ analyze
   const weeks = db.prepare(`
     SELECT date(created, 'weekday 0', '-6 days') as week, COUNT(*) as node_count
     FROM nodes
-    WHERE tags IS NOT NULL AND heat > 0.01 AND is_meta = 0 AND is_crystal = 0 AND is_superseded = 0 AND archived = 0
+    WHERE tags IS NOT NULL AND heat > 0.01 AND is_meta = 0 AND is_tag = 0 AND is_crystal = 0 AND is_superseded = 0 AND archived = 0
     GROUP BY week
     HAVING node_count >= 3
     ORDER BY week DESC
@@ -307,23 +321,23 @@ async function findCrossTopicResonance(db: Database.Database): Promise<{ analyze
         AND is_superseded = 0
         AND archived = 0
         AND (
-          (EXISTS (SELECT 1 FROM json_each(tags) je WHERE je.value = '跨主题')
-           AND EXISTS (SELECT 1 FROM json_each(tags) je WHERE je.value = ?))
+          (EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) je WHERE je.value = '跨主题')
+           AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(tags) THEN tags ELSE '[]' END) je WHERE je.value = ?))
           OR content LIKE '[跨主题共振] ' || ? || ':%'
         )
       LIMIT 1
-    `).get(`week-${week.week}`, week.week);
-
-    if (existingResonance) continue;
+    `);
+    const alreadyExists = () => !!existingResonance.get(`week-${week.week}`, week.week);
+    if (alreadyExists()) continue;
 
     // 获取该周的节点(is_crystal = 0 见上面 weeks 查询的注释)
     const nodes = db.prepare(`
-      SELECT id, content, tags, created
+      SELECT *
       FROM nodes
-      WHERE date(created, 'weekday 0', '-6 days') = ? AND tags IS NOT NULL AND heat > 0.01 AND is_meta = 0 AND is_crystal = 0 AND is_superseded = 0 AND archived = 0
+      WHERE date(created, 'weekday 0', '-6 days') = ? AND tags IS NOT NULL AND heat > 0.01 AND is_meta = 0 AND is_tag = 0 AND is_crystal = 0 AND is_superseded = 0 AND archived = 0
       ORDER BY heat DESC
       LIMIT 15
-    `).all(week.week) as Array<{ id: string; content: string; tags: string; created: string }>;
+    `).all(week.week) as BrainNode[];
 
     if (nodes.length < 3) continue;
 
@@ -337,7 +351,7 @@ async function findCrossTopicResonance(db: Database.Database): Promise<{ analyze
       if (tags.length === 0 && n.tags) {
         log.warn(`解析节点 tags 失败 id=${n.id}`);
       }
-      for (const tag of tags) {
+      for (const tag of new Set(tags)) {
         if (!coreTagSet.has(tag)) continue;
         if (!byTag.has(tag)) byTag.set(tag, []);
         byTag.get(tag)!.push(n);
@@ -367,56 +381,17 @@ async function findCrossTopicResonance(db: Database.Database): Promise<{ analyze
         operationName: 'temporal-crystal',
       });
 
-      const result = parseLLMJson<{
-        pattern_type?: string;
-        title?: string;
-        insight: string;
-        key_node_ids?: string[];
-        confidence: number;
-      }>(response);
-      if (!result || result.confidence < 0.6) continue;
-      if (result.pattern_type !== 'resonance') continue;
+      const result = parseInsight(response, 0.6);
+      if (result?.pattern_type !== 'resonance') continue;
 
-      // 创建结晶 — 统一走 createNode
-      const crystalContent = `[跨主题共振] ${week.week}: ${result.insight}`;
-      const crystalTitle = result.title || `[跨主题共振] ${week.week}`;
-
-      const crystalNode = createNode(db, {
-        type: 'fact',
-        content: crystalContent,
-        title: crystalTitle,
-        heat: 1.0,
-        refinement: 0.8,
-        independence: 0.8,
-        specificity: 0.2,
-        subjectivity: 0.5,
-        actuality: 0.8,
-        is_crystal: 1,
-        // week 标识 tag 是上面结构化 dedup 的主键,不能去掉
-        tags: ['时间结晶', '跨主题', `week-${week.week}`],
-        source_tool: 'temporal-crystal',
-      });
-      const crystalId = crystalNode.id;
-
-      // 链接到涉及的节点
-      // 必须用 byTag 里累积过的节点(它们才真正属于 core tag 桶),不能用原始
-      // nodes 数组 —— 后者包含没有任何 core tag 的"路过"节点,会被 link 到
-      // "cross-topic" crystal,污染跨主题共振的语义。
-      const taggedNodes = [...byTag.values()].flat();
-      const allNodes = [...new Map(taggedNodes.map(n => [n.id, n])).values()];
-      for (const n of allNodes.slice(0, 6)) {
-        if (!linkExists(db, crystalId, n.id)) {
-          createLink(db, {
-            from_id: crystalId,
-            to_id: n.id,
-            relation: [{ type: 'summarizes', confidence: result.confidence }],
-            strength: result.confidence,
-            auto: true,
-          });
-        }
-      }
-      updateConnectivity(db, crystalId);
-      created++;
+      // 证据只取真正送入模型的每组前三条。多标签节点仅关联一次。
+      const shown = [...byTag.values()].flatMap(group => group.slice(0, 3));
+      const inputs = [...new Map(shown.map(n => [n.id, n])).values()];
+      if (saveTemporalCrystal(db, {
+        result, content: `[跨主题共振] ${week.week}: ${result.insight}`,
+        fallbackTitle: `[跨主题共振] ${week.week}`, tags: ['时间结晶', '跨主题', `week-${week.week}`],
+        topics: [...byTag.keys()], inputs, linkIds: inputs.slice(0, 6).map(n => n.id), alreadyExists,
+      })) created++;
     } catch (err) {
       if (err instanceof LLMServiceError) throw err;
       log.warn(`跨主题共振分析失败 week=${week.week}: ${(err as Error).message}`);

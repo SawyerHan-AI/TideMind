@@ -3,7 +3,8 @@ import { normalizeExternalSourceTool } from '../metabolism/derived-sources.js';
 import type { IRepository } from '../db/repository.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { inferDimensions } from '../utils/dimensions.js';
-import { parseTags } from '../db/nodes.js';
+import { isCurrentModelInput, parseTags } from '../db/nodes.js';
+import { supersedeNodeWithLinks } from '../db/node-lifecycle.js';
 import { recordNodeProvenance } from '../db/node-provenance.js';
 import { appendToStream } from '../stream/writer.js';
 import { generateId } from '../utils/id.js';
@@ -37,6 +38,10 @@ const log = createLogger('digest');
 export interface DigestContext {
   server?: McpServer;
   foreground?: boolean;
+  /** Only the synchronous desktop editor supplies the record it intends to replace. */
+  replace?: BrainNode;
+  /** Tag names are identities and can legitimately be shorter than a memory. */
+  isTag?: boolean;
 }
 
 /**
@@ -270,7 +275,7 @@ export async function digest(repo: IRepository, input: DigestInput, context?: Di
   // stripOutlinerPrefix(no-op)保留为 `-`,`-\n\n-\n\n-` 等去掉 -/空白/•/* 后零信息却 >5 字,旧门槛
   // 漏进库成永久 active 垃圾节点(实测库里 296 个)。有 title 的(标签节点)豁免,允许 content 为空。
   const structStripped = trimmed.replace(/[-\s•*]/g, '');
-  if ((trimmed.length < 5 || structStripped.length === 0) && !input.title) {
+  if (((trimmed.length < 5 && !context?.isTag) || structStripped.length === 0) && !input.title) {
     log.info(`内容被拒绝: 长度=${trimmed.length} 结构剥离后=${structStripped.length}`);
     return {
       status: 'rejected',
@@ -292,102 +297,48 @@ export async function digest(repo: IRepository, input: DigestInput, context?: Di
     files: input.source?.files,
   });
 
-  // 异步模式（默认）：stream 已写入，后台处理其余部分
-  if (input.async !== false) {
-    // 先写入 pending_digests 条目（同步），确保即使进程崩溃也能重试。
-    // 以 status='processing' 写入：这条 digest 已经在本进程 detached 处理中，
-    // worker 不应在 1min backoff 后把它当成 'pending' 抢走重复 createNode；
-    // 只有真正 >10min 卡死/崩溃才由 claimNextPendingDigest 的 stale recovery 接管。
-    let pendingDigestId: string | null = null;
+  // accepted 必须有持久化凭据。队列不可写时走下面的同步路径，不能让
+  // 客户端误以为一条仅存在于进程内的后台任务可以在崩溃后恢复。
+  if (input.async !== false && !context?.replace && !context?.isTag) {
+    let pendingId: string | undefined;
     try {
-      // 把首次写入的真实 stream 锚点随 input 持久化,retry 复用它而非 `retry:<traceId>`
-      // 占位,避免重试成功的节点 source_stream 丢失真实锚点。
-      pendingDigestId = enqueueInFlightDigest(
-        db,
-        traceId,
-        JSON.stringify({ ...input, _retryStreamRef: streamRef }),
-      );
-    } catch (enqueueErr) {
-      log.error('Failed to pre-enqueue digest:', (enqueueErr as Error).message);
+      pendingId = enqueueInFlightDigest(db, traceId, JSON.stringify({ ...input, _retryStreamRef: streamRef }));
+    } catch (error) {
+      log.warn('Failed to pre-enqueue digest, storing synchronously:', (error as Error).message);
     }
-    // 这段 detached 异步块历史上漏过异常：外层 Promise.resolve().then(...) 如果在
-     // 进入内部 try 之前同步抛错（例如顶层 `await import(...)` 模块解析失败），会
-     // 变成 unhandledRejection 静默丢失。末尾 .catch 兜底确保至少 log 出来。
-     // 另外清理 pending 条目的 try/catch 之前是 `catch {}` 吞一切，换成 warn log
-     // 让 DB 故障（比如磁盘满、锁冲突）可观测。
-    const detachedWork = Promise.resolve().then(async () => {
-      try {
-        const run = () => processDigestContent(repo, input, streamRef, traceId, qualityHeat, foreground);
-        if (pendingDigestId) {
+    if (pendingId) {
+      const id = pendingId;
+      const work = Promise.resolve().then(async () => {
+        try {
           await runWithLLMInvocationContext({
-            taskId: 'digest-async',
-            claimKey: `pending_digest_${pendingDigestId}`,
-            workItemId: pendingDigestId,
-          }, run);
-        } else {
-          await run();
-        }
-        // 处理成功，删除 pending 条目(M25:不再 dynamic import,直接用顶部 static import)
-        // 占位行以 status='processing' 写入(enqueueInFlightDigest),所以这里按
-        // 'processing' 过滤;若已被 stale recovery 重置回 'pending' 再被 worker 认领,
-        // 这条 SELECT 会 no-op,正确地把收尾让给 worker。
-        try {
-          const pending = db.prepare(
-            "SELECT id FROM pending_digests WHERE trace_id = ? AND status = 'processing'"
-          ).get(traceId) as { id: string } | undefined;
-          if (pending) {
-            completePendingDigest(db, pending.id);
+            taskId: 'digest-async', claimKey: `pending_digest_${id}`, workItemId: id,
+          }, () => processDigestContent(repo, input, streamRef, { qualityHeat, foreground }));
+        } catch (error) {
+          const err = error as { kind?: string; code?: string; invocationId?: string; message?: string };
+          const message = err?.message ?? String(error);
+          if ((err?.kind === 'ambiguous_outcome' || err?.code === 'ambiguous_outcome') && err.invocationId) {
+            markPendingDigestAmbiguous(db, id, err.invocationId, message, 0);
+          } else {
+            failPendingDigest(db, id, message, 0);
           }
-        } catch (cleanupErr) {
-          log.warn(`digest-cleanup-failed trace=${traceId}: ${(cleanupErr as Error).message}`);
+          log.error('异步 digest 处理失败:', message);
+          repo.log.logOperation({
+            operation: 'digest', input_summary: `[FAILED] ${input.content.slice(0, 80)}`,
+            context: `Error: ${message}`, tool: input.source?.tool, session: input.source?.session, agent_id: input.agent_id,
+          });
+          return;
         }
-      } catch (err) {
-        log.error('异步 digest 处理失败:', (err as Error).message);
-        repo.log.logOperation({
-          operation: 'digest',
-          input_summary: `[FAILED] ${input.content.slice(0, 80)}`,
-          context: `Error: ${(err as Error).message}`,
-          tool: input.source?.tool,
-          session: input.source?.session,
-          agent_id: input.agent_id,
-        });
-        // pending 条目已存在，更新错误信息以供重试(M25:static import)
-        // 加 status 过滤:并发 retry-worker 可能在我们 catch 之前已经把这条行处理掉
-        // (变成 'failed' 终态)、或者删除(success 走 DELETE)。SELECT 不过滤 status
-        // 会捞到 terminal 'failed' 行 → failPendingDigest 把它重置回 'pending',造成
-        // 一条已永久失败的 digest 被无意义复活。同 traceId 还可能历史遗留多行,
-        // 只挑还在活跃状态(pending/processing)的那条。
-        try {
-          const pending = db.prepare(
-            "SELECT id FROM pending_digests WHERE trace_id = ? AND status IN ('pending', 'processing')"
-          ).get(traceId) as { id: string } | undefined;
-          if (pending) {
-            const ambiguous = err as { kind?: string; code?: string; invocationId?: string };
-            if (
-              (ambiguous.kind === 'ambiguous_outcome' || ambiguous.code === 'ambiguous_outcome')
-              && ambiguous.invocationId
-            ) {
-              markPendingDigestAmbiguous(
-                db,
-                pending.id,
-                ambiguous.invocationId,
-                (err as Error).message,
-              );
-            } else {
-              failPendingDigest(db, pending.id, (err as Error).message);
-            }
-          }
-        } catch (updateErr) {
-          log.error('Failed to update pending digest status:', (updateErr as Error).message);
-        }
-      }
-    }).catch(err => log.error(`digest-detached-failed trace=${traceId}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`));
-    void trackBackgroundWork(detachedWork);
-    return { status: 'accepted', trace_id: traceId };
+        completePendingDigest(db, id, 0);
+      }).catch(error => log.error(`digest-detached-failed trace=${traceId}`, error));
+      void trackBackgroundWork(work);
+      return { status: 'accepted', trace_id: traceId };
+    }
   }
 
-  // 同步模式（async === false）：完整处理后返回
-  const result = await processDigestContent(repo, input, streamRef, traceId, qualityHeat, foreground);
+  // 同步写入成功后返回创建结果。
+  const result = await processDigestContent(repo, input, streamRef, {
+    qualityHeat, foreground, replace: context?.replace, isTag: context?.isTag,
+  });
 
   return {
     status: 'processed',
@@ -470,29 +421,81 @@ async function processDigestContent(
   repo: IRepository,
   input: DigestInput,
   streamRef: string,
-  traceId: string,
-  qualityHeat: number = 1.0,
-  foreground = false,
+  { qualityHeat, foreground = false, replace, isTag, retry = false }: {
+    qualityHeat: number; foreground?: boolean; replace?: BrainNode; isTag?: boolean; retry?: boolean;
+  },
 ): Promise<{
   nodes: Array<{ id: string; content: string; type: NodeType }>;
   links: Array<{ from_id: string; to_id: string; relation: string }>;
 }> {
   const dims = inferDimensions(input.content);
-  const node = repo.nodes.createNode({
-    content: input.content.trim(),
-    title: input.title,
-    specificity: dims.specificity,
-    subjectivity: dims.subjectivity,
-    actuality: dims.actuality,
-    source_tool: normalizeExternalSourceTool(input.source?.tool),
-    source_session: input.source?.session,
-    source_stream: streamRef,
-    source_timestamp: now(),
-    tags: input.tags,
-    heat: input.initialHeat ?? qualityHeat,
-    created: input.created,
-  });
-  recordNodeProvenance(repo.rawDb, node.id, input.agent_id, input.caller);
+  // 对外发送向量请求前即完成版本替换，避免新旧稿同时参与去重。记录与
+  // 来源、版本边和操作日志一起提交，任何一步失败都不会留下半个新版本。
+  const db = repo.rawDb;
+  const node = db.transaction(() => {
+    // A retry reuses the unique stream anchor created before enqueueing.
+    // A later edit, archive or replacement takes precedence over the old job.
+    if (retry) {
+      const saved = db.prepare('SELECT * FROM nodes WHERE source_stream = ? LIMIT 1').get(streamRef) as BrainNode | undefined;
+      if (saved) return saved;
+    }
+    if (replace && !isCurrentModelInput(db, replace)) throw new Error('edit_conflict');
+    const node = repo.nodes.createNode({
+      content: input.content.trim(),
+      title: input.title,
+      is_tag: isTag ? 1 : 0,
+      specificity: dims.specificity,
+      subjectivity: dims.subjectivity,
+      actuality: dims.actuality,
+      source_tool: normalizeExternalSourceTool(input.source?.tool),
+      source_session: input.source?.session,
+      source_stream: streamRef,
+      source_timestamp: now(),
+      tags: input.tags,
+      heat: input.initialHeat ?? qualityHeat,
+      created: input.created,
+    });
+    recordNodeProvenance(repo.rawDb, node.id, input.agent_id, input.caller);
+    if (replace) {
+      // A manual content edit keeps the graph role, including promotions
+      // committed while the editor was waiting for the stream lock.
+      db.prepare(`
+        UPDATE nodes SET (is_tag, is_crystal, is_meta, is_keystone) =
+          (SELECT is_tag, is_crystal, is_meta, is_keystone FROM nodes WHERE id = ?)
+        WHERE id = ?
+      `).run(replace.id, node.id);
+      supersedeNodeWithLinks(db, replace.id, node.id);
+      repo.log.logOperation({
+        operation: 'digest',
+        input_summary: `edit: ${replace.id} → ${node.id}`,
+        context: input.context,
+        output_node_ids: [node.id],
+        tool: 'client',
+      });
+    }
+    const opId = repo.log.logOperation({
+      operation: 'digest',
+      input_summary: input.content.slice(0, 100),
+      context: input.context,
+      output_node_ids: [node.id],
+      tool: input.source?.tool,
+      session: input.source?.session,
+      agent_id: input.agent_id,
+    });
+
+    repo.log.logStrategyFeedback({
+      strategy_name: 'digest-extract',
+      operation_id: opId,
+      node_id: node.id,
+      was_used: true,
+      feedback_signal: 0.5,
+    });
+    return node;
+  }).immediate();
+
+  if (retry && (node.archived || node.is_superseded || node.content !== input.content.trim()
+    || node.title !== (input.title ?? null))) return { nodes: [], links: [] };
+
   const createdNodes = [{ id: node.id, content: node.content, type: node.type }];
   const createdLinks: Array<{ from_id: string; to_id: string; relation: string }> = [];
 
@@ -504,31 +507,20 @@ async function processDigestContent(
     // skipDedupMerge: 调用方持有自己的身份/去重机制（logseq/obsidian/notion
     // /apple-notes 的 file+segment，property-promote 的精确匹配）。
     // 只建 landing 链接，不做向量归并——避免不同段落因相似度被误并。
-    const links = await generateAndStoreEmbedding(
-      repo, node.id, embeddingText, input.skipDedupMerge === true, foreground,
-    );
-    createdLinks.push(...links);
+    try {
+      const links = await generateAndStoreEmbedding(
+        repo, node, embeddingText, !!replace || input.skipDedupMerge === true, foreground,
+      );
+      createdLinks.push(...links);
+    } catch (err) {
+      // A synchronous importer needs the committed ID even when indexing
+      // fails, so it can checkpoint the node or retire it on cancellation.
+      if (!replace && !(input.skipDedupMerge && input.async === false)) throw err;
+      log.warn(`saved node indexing failed id=${node.id}: ${(err as Error).message}`);
+    }
   }
 
   log.info(`创建节点 id=${node.id} type=${node.type} dims=[${dims.specificity.toFixed(1)},${dims.subjectivity.toFixed(1)},${dims.actuality.toFixed(1)}] links=${createdLinks.length}`);
-
-  const opId = repo.log.logOperation({
-    operation: 'digest',
-    input_summary: input.content.slice(0, 100),
-    context: input.context,
-    output_node_ids: createdNodes.map(n => n.id),
-    tool: input.source?.tool,
-    session: input.source?.session,
-    agent_id: input.agent_id,
-  });
-
-  repo.log.logStrategyFeedback({
-    strategy_name: 'digest-extract',
-    operation_id: opId,
-    node_id: createdNodes[0]?.id,
-    was_used: true,
-    feedback_signal: 0.5,
-  });
 
   return { nodes: createdNodes, links: createdLinks };
 }
@@ -596,7 +588,7 @@ async function reembedNodeContent(
  */
 async function generateAndStoreEmbedding(
   repo: IRepository,
-  nodeId: string,
+  source: BrainNode,
   content: string,
   skipDedupMerge: boolean = false,
   foreground = false,
@@ -604,6 +596,7 @@ async function generateAndStoreEmbedding(
   // Legacy db handle for modules not yet refactored
   // 用 repo.rawDb 保持和上层一致，避免绕过测试 mock。
   const db = repo.rawDb;
+  const nodeId = source.id;
 
   // 多段 embedding：长内容自动拆分为多个 segment
   const inserted = await repo.vectors.insertSegmentVectors(nodeId, content, {foreground});
@@ -620,30 +613,17 @@ async function generateAndStoreEmbedding(
   log.debug(`着陆结果 node=${nodeId} action=${landing.action} confirmed=${landing.confirmedLinks.length} pending=${landing.pendingLinks.length}`);
   if (landing.action === 'merge' && landing.mergeTarget) {
     log.info(`去重合并 node=${nodeId} → target=${landing.mergeTarget}`);
-    // 读取刚创建的源节点的 tags，合并到目标节点
-    const sourceNode = repo.nodes.getNode(nodeId);
-    const srcTags = parseTags(sourceNode?.tags ?? null);
-    await reconsolidateNode(db, landing.mergeTarget, content, '去重合并', {
+    const srcTags = parseTags(source.tags);
+    const incorporated = await reconsolidateNode(db, landing.mergeTarget, content, '去重合并', {
+      source,
       newTags: srcTags.length > 0 ? srcTags : undefined,
     });
-    // 合并后目标节点 content 可能已变(LLM 成功合并时)→ 刷新目标的向量,否则
-    // nodes_vec 残留合并前的旧 embedding,后续按合并后语义查会漏召。reconsolidateNode
-    // 在 LLM 未配置/失败时保留旧 content,此时 re-embed 是同内容覆盖,无副作用。
+    if (!incorporated) return [];
+    // 源节点及其向量已在合并事务中一起归档。异步刷新向量不会再触碰来源。
     const mergedTarget = repo.nodes.getNode(landing.mergeTarget);
-    if (mergedTarget) {
+    if (mergedTarget && !mergedTarget.archived && !mergedTarget.is_superseded) {
       await reembedNodeContent(repo, mergedTarget.id, mergedTarget.title ?? undefined, mergedTarget.content, foreground);
     }
-    repo.nodes.archiveNode(nodeId);
-    // 清理被归档节点的向量数据和分段数据,避免残留占用空间和干扰搜索。
-    //
-    // 必须走 repo.vectors.deleteVector() 而非直接 `DELETE FROM nodes_vec
-    // WHERE id = ?` — nodes_vec.id 存的是 `${nodeId}#${segmentIndex}`,
-    // 用裸 nodeId 永远删不到,归档节点的 embedding 会残留,搜索中再次出现
-    // "归档幽灵"。repo.vectors.deleteVector 内部通过 node_segments 找到所有
-    // segmentId 再精确删除。
-    try {
-      repo.vectors.deleteVector(nodeId);
-    } catch { /* nodes_vec 可能未加载 */ }
     repo.log.logTimelineEvent({
       type: 'memory',
       subtype: 'dedup_merge',
@@ -690,6 +670,6 @@ export async function processDigestRetry(
   // retry 不重复写 stream。优先复用 enqueue 时持久化的首次真实锚点;老 pending 行
   // (修复前入队、没存 _retryStreamRef)兜底用 `retry:<traceId>` 占位保持旧行为。
   const streamRef = input._retryStreamRef ?? `retry:${traceId}`;
-  await processDigestContent(repo, input, streamRef, traceId, qualityHeat);
+  await processDigestContent(repo, input, streamRef, { qualityHeat, retry: true });
   log.info(`Digest retry succeeded: trace=${traceId}`);
 }

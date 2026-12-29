@@ -83,6 +83,15 @@ vi.mock('../../../src/utils/logger.js', () => ({
   createLogger: () => ({ debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }),
 }));
 
+import { isLlmConfigured } from '../../../src/config.js';
+import { logTimelineEvent } from '../../../src/db/log.js';
+import { openNoteStoreDb } from '../../../src/integrations/apple-notes/database.js';
+import { hasCompletedFullScan } from '../../../src/integrations/apple-notes/sync-state.js';
+import { processNoteQueue } from '../../../src/integrations/apple-notes/queue.js';
+import { runAnnotation } from '../../../src/metabolism/annotate.js';
+import { runLinkEvaluate } from '../../../src/metabolism/link-evaluate.js';
+import { runKeystoneIdentification, runCrystalEmergence } from '../../../src/metabolism/divergent.js';
+import { runTemporalCrystal } from '../../../src/metabolism/temporal-crystal.js';
 import { runInitialization } from '../../../src/integrations/apple-notes/initialization.js';
 
 let db: Database.Database;
@@ -103,6 +112,8 @@ function makeFakeCtx(sourceId: string): { ctx: InitSessionContext; controller: A
 }
 
 beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(isLlmConfigured).mockReturnValue(false);
   db = setupTestDb();
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eb-apple-init-abort-'));
   noteStorePath = path.join(tmpDir, 'NoteStore.sqlite');
@@ -127,4 +138,68 @@ describe('Apple Notes initialization abort', () => {
     expect(queueControl.shouldStopBeforeAbort).toBe(false);
     expect(queueControl.shouldStopAfterAbort).toBe(true);
   });
+});
+
+it('rejects an aborted session before opening the source', async () => {
+  const { ctx, controller } = makeFakeCtx('src-apple');
+  controller.abort(new Error('cancelled'));
+  await expect(runInitialization(db, ctx, noteStorePath)).rejects.toThrow('cancelled');
+  expect(openNoteStoreDb).not.toHaveBeenCalled();
+});
+
+it('leaves a partially failed import resumable, without running later phases', async () => {
+  const { ctx } = makeFakeCtx('src-apple');
+  vi.mocked(processNoteQueue).mockResolvedValueOnce({
+    nodeIdsCreated: [], linksCreated: 0, notesProcessed: 0, notesSkipped: 0, notesFailed: 1,
+  });
+  await expect(runInitialization(db, ctx, noteStorePath)).rejects.toThrow(/1/);
+  expect(runKeystoneIdentification).not.toHaveBeenCalled();
+  expect(logTimelineEvent).not.toHaveBeenCalled();
+  expect(hasCompletedFullScan(db, ctx.sourceId)).toBe(false);
+});
+
+it.each(['annotation', 'evaluation', 'crystal', 'temporal'])('stops after an abort during the final %s call', async stage => {
+  const { ctx, controller } = makeFakeCtx('src-apple');
+  vi.mocked(isLlmConfigured).mockReturnValue(true);
+  const cancel = (at: string) => {
+    if (stage === at) controller.abort(new Error('cancelled'));
+  };
+  vi.mocked(runAnnotation).mockImplementation(async () => {
+    cancel('annotation');
+    return { annotated: 0, skipped: 0 };
+  });
+  vi.mocked(runLinkEvaluate).mockImplementation(async () => {
+    cancel('evaluation');
+    return { evaluated: 0, confirmed: 0, deleted: 0 };
+  });
+  vi.mocked(runCrystalEmergence).mockImplementation(async () => {
+    cancel('crystal');
+    return [];
+  });
+  vi.mocked(runTemporalCrystal).mockImplementation(async () => {
+    cancel('temporal');
+    return { analyzed: 0, crystals_created: 0 };
+  });
+  await expect(runInitialization(db, ctx, noteStorePath)).rejects.toThrow('cancelled');
+  if (stage === 'annotation') expect(runLinkEvaluate).not.toHaveBeenCalled();
+  if (stage === 'evaluation') expect(runKeystoneIdentification).not.toHaveBeenCalled();
+  if (stage === 'crystal') expect(runTemporalCrystal).not.toHaveBeenCalled();
+  expect(logTimelineEvent).not.toHaveBeenCalled();
+  expect(hasCompletedFullScan(db, ctx.sourceId)).toBe(false);
+});
+
+it('reports queue progress and commits completion together with the timeline', async () => {
+  const { ctx } = makeFakeCtx('src-apple');
+  ctx.advance = vi.fn();
+  vi.mocked(processNoteQueue).mockImplementationOnce(async (_db, _notes, _folders, _tags, _attachments, _id, options) => {
+    options?.onProgress?.(1);
+    return { nodeIdsCreated: ['new-node'], linksCreated: 0, notesProcessed: 1, notesSkipped: 0, notesFailed: 0 };
+  });
+  vi.mocked(logTimelineEvent).mockImplementationOnce(() => { throw new Error('timeline unavailable'); });
+  await expect(runInitialization(db, ctx, noteStorePath)).rejects.toThrow('timeline unavailable');
+  expect(ctx.advance).toHaveBeenCalledWith(1);
+  expect(hasCompletedFullScan(db, ctx.sourceId)).toBe(false);
+
+  await expect(runInitialization(db, ctx, noteStorePath)).resolves.toMatchObject({ totalFiles: 1 });
+  expect(hasCompletedFullScan(db, ctx.sourceId)).toBe(true);
 });

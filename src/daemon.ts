@@ -53,8 +53,11 @@ const TICK_INTERVAL_MS = 60 * 1000; // 每分钟检查一次
 // 队列里的 callback 也是噪声。改成持有句柄 + shutdown 先 clearInterval。
 let tickHandle: NodeJS.Timeout | null = null;
 let activeTickPromise: Promise<unknown> | null = null;
+// Provider shutdown closes admission permanently, even when cleanup must be retried.
+let shutdownRequested = false;
 let shutdownInProgress = false;
 let noteSourcesStartupPromise: Promise<void> | null = null;
+let noteSourcesDrain: Promise<void> | null = null;
 
 /**
  * 优雅退出
@@ -69,6 +72,7 @@ async function shutdown(): Promise<void> {
     void shutdownLLMClient({ graceMs: 0 }).catch(() => undefined);
     return;
   }
+  shutdownRequested = true;
   shutdownInProgress = true;
   log.info('shutdown 开始');
   // F9:第一时间停掉主 tick,避免 shutdown 期间再启动新 tick 触发 LLM/DB
@@ -88,8 +92,11 @@ async function shutdown(): Promise<void> {
 
     let drainTimeout: NodeJS.Timeout | null = null;
     try {
+      // Sources unregister before draining file work. A retry after timeout
+      // must still wait for the original drain, even if the registry is empty.
+      noteSourcesDrain ??= stopAllNoteSourcesAsync().finally(() => { noteSourcesDrain = null; });
       await Promise.race([
-        stopAllNoteSourcesAsync(),
+        noteSourcesDrain,
         new Promise<never>((_, reject) => {
           drainTimeout = setTimeout(
             () => reject(new Error('note source shutdown timed out after 10s')),
@@ -127,14 +134,8 @@ async function main(): Promise<void> {
   ensureDataDirs();
   cleanupStaleCliRuntimeDirectories(getDataDir(), { olderThanMs: 24 * 60 * 60 * 1000 });
 
-  // 本地/云代谢互斥的唯一权威是 scheduler.ts 里的 cloud.metabolism_enabled 闸。
-  // 历史上 daemon 这里另用 cloud.enabled 做第二道闸——但 cloud.enabled 实际是跟
-  // sync_enabled 联动的(client cloud:set-sync-enabled 同时置 cloud.enabled,供
-  // mcp-router 判断是否路由到云端 MCP)。用它来 gate 本地代谢 = 把"开了云同步"错误
-  // 地耦合成"关掉本地代谢",即便用户没开 cloud.metabolism_enabled。移除这道闸,
-  // 让本地代谢只由 cloud.metabolism_enabled 单一权威控制(runSchedulerTick 内部
-  // 在 metabolism_enabled=true 时早返回,不会与云端重复跑)。
-  getDb();
+  // 调度器在认领任务前重读本机整理角色，旧库回退到 background_enabled。
+  // 云同步开关不决定本机能否整理。写入重试和结构洞预计算有各自的条件。
   const reconciliation = reconcileCliRuntimeState(getDb());
   if (reconciliation.definiteFailures.length > 0 || reconciliation.ambiguousInvocations.length > 0) {
     log.warn(
@@ -188,7 +189,7 @@ async function main(): Promise<void> {
     });
   noteSourcesStartupPromise = noteSourceStart;
   await noteSourceStart;
-  if (shutdownInProgress) return;
+  if (shutdownRequested) return;
 
   // 定时调度：每分钟 tick，每个任务独立判断是否到期
   // 防重入：上一轮未完成时跳过，避免长任务（LLM 调用）导致堆叠
@@ -218,6 +219,7 @@ async function main(): Promise<void> {
   let currentTickId = 0;
   const STRATEGY_SYNC_EVERY_N_TICKS = 5; // 每 5 分钟从源码同步一次策略文件
   const runTick = () => {
+    if (shutdownRequested) return;
   // 超时兜底只告警，不放行并发。没有可证明中止成功的 AbortController 前，
   // 把 running 标志复位会让同一批任务重入，造成订阅调用和写库重复。
     if (tickRunning && tickStartedAt > 0) {
@@ -254,7 +256,11 @@ async function main(): Promise<void> {
       try { syncStrategiesFromSource(); reloadStrategies(); } catch (err) { log.warn('策略同步/重载出错', err); }
     }
 
-    const tickPromise: Promise<unknown> = runSchedulerTick(getDb(), ALL_TASKS)
+    const tickPromise: Promise<unknown> = runSchedulerTick(getDb(), ALL_TASKS, {
+      // Let pending signals run at the task boundary before the next claim.
+      yieldAfterAttempt: () => new Promise(resolve => setImmediate(resolve)),
+      continueAfterAttempt: () => !shutdownRequested,
+    })
       .catch(err => log.error('调度 tick 失败:', err instanceof Error ? err.stack : String(err)))
       .finally(() => {
         // 只在自己仍是当前 tick 时才 reset。watchdog 已 ++currentTickId 让

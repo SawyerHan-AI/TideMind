@@ -17,7 +17,7 @@
  *   - BrowserWindow blur(焦点切到别 app)→ 延迟 BLUR_TO_IDLE_MS 才 idle,
  *     避免切个对话框回来就触发恢复路径
  *   - powerMonitor suspend → 立即 idle("系统睡眠")
- *   - powerMonitor resume / unlock-screen → 立即 active
+ *   - powerMonitor resume / unlock-screen → 立即 active，独立保留窗口隐藏状态
  *
  * 输出:
  *   - getState() 同步读
@@ -49,7 +49,11 @@ const BLUR_TO_IDLE_MS = 60_000
 
 export class ActivityStateManager extends EventEmitter {
   private state: ActivityState = 'active'
+  private hidden = false
   private blurTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** 唤醒会恢复后台工作，但不一定把窗口带回前台。 */
+  get windowHidden(): boolean { return this.hidden }
 
   getState(): ActivityState {
     return this.state
@@ -57,23 +61,25 @@ export class ActivityStateManager extends EventEmitter {
 
   /**
    * 订阅状态变化。listener 在每次状态改变时被调用,初始状态不会触发。
+   * 关注可见性的订阅者还能收到唤醒后 active 状态下的窗口切换。
    * 返回 unsubscribe;调用方应在 stop/destroy 时清理。
    */
-  onChange(listener: (state: ActivityState) => void): () => void {
-    this.on('change', listener)
-    return () => { this.off('change', listener) }
+  onChange(listener: (state: ActivityState) => void, options?: { includeWindowVisibility?: boolean }): () => void {
+    const event = options?.includeWindowVisibility ? 'window-change' : 'change'
+    this.on(event, listener)
+    return () => { this.off(event, listener) }
   }
 
   /** 窗口 hide / minimize:明确的"用户离开"信号,立即 idle。 */
   notifyHidden(reason: 'hide' | 'minimize'): void {
     this.clearBlurTimer()
-    this.setState('idle', reason)
+    this.setState('idle', reason, true)
   }
 
   /** 窗口 show / restore / focus:用户回来了,立即 active。 */
   notifyVisible(reason: 'show' | 'restore' | 'focus'): void {
     this.clearBlurTimer()
-    this.setState('active', reason)
+    this.setState('active', reason, false)
   }
 
   /**
@@ -96,9 +102,9 @@ export class ActivityStateManager extends EventEmitter {
   }
 
   /** powerMonitor resume / unlock-screen:立即 active。 */
-  notifyResume(reason: 'resume' | 'unlock-screen'): void {
+  notifyResume(reason: 'resume' | 'unlock-screen', windowHidden = this.hidden): void {
     this.clearBlurTimer()
-    this.setState('active', `power-${reason}`)
+    this.setState('active', `power-${reason}`, windowHidden)
   }
 
   /**
@@ -108,11 +114,17 @@ export class ActivityStateManager extends EventEmitter {
    * 收到的 `next` 参数与 `getState()` 不一致。**约定 listener 内不要再调
    * notifyXxx,要做副作用就 setImmediate / queueMicrotask 推到下一轮事件循环。**
    */
-  private setState(next: ActivityState, reason: string): void {
-    if (this.state === next) return
-    log.info(`${this.state} → ${next} (${reason})`)
-    this.state = next
-    this.emit('change', next)
+  private setState(next: ActivityState, reason: string, hidden = this.hidden): void {
+    const visibilityChanged = hidden !== this.hidden
+    this.hidden = hidden
+    if (this.state !== next) {
+      log.info(`${this.state} → ${next} (${reason})`)
+      this.state = next
+      this.emit('change', next)
+    } else if (!visibilityChanged || next === 'idle') {
+      return
+    }
+    this.emit('window-change', next)
   }
 
   private clearBlurTimer(): void {
@@ -126,7 +138,9 @@ export class ActivityStateManager extends EventEmitter {
   __resetForTests(): void {
     this.clearBlurTimer()
     this.state = 'active'
+    this.hidden = false
     this.removeAllListeners('change')
+    this.removeAllListeners('window-change')
   }
 }
 

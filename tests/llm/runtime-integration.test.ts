@@ -1,6 +1,10 @@
+import Anthropic from '@anthropic-ai/sdk';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { configState, runCliLLMMock } = vi.hoisted(() => ({
+const { configState, runCliLLMMock, fetchMock, vertexCreate } = vi.hoisted(() => ({
   configState: {
     current: {
       general: { data_dir: '/tmp/tidemind-runtime-integration', user_name: 'test' },
@@ -27,6 +31,18 @@ const { configState, runCliLLMMock } = vi.hoisted(() => ({
     },
   },
   runCliLLMMock: vi.fn(),
+  fetchMock: vi.fn(),
+  vertexCreate: vi.fn(),
+}));
+
+vi.mock('google-auth-library', () => ({ GoogleAuth: class {} }));
+vi.mock('@anthropic-ai/vertex-sdk', () => ({
+  default: class { messages = { create: vertexCreate }; },
+}));
+
+vi.mock('undici', async importOriginal => ({
+  ...await importOriginal<typeof import('undici')>(),
+  fetch: fetchMock,
 }));
 
 vi.mock('../../src/config.js', () => ({
@@ -84,6 +100,8 @@ import type { CliAuthIdentity } from '../../src/llm/cli/types.js';
 import { CliLLMError } from '../../src/llm/cli/errors.js';
 import {
   callLLM,
+  clearUsageDb,
+  LLMServiceError,
   recordConnectionSuccessBestEffort,
   setUsageDb,
 } from '../../src/llm/client.js';
@@ -155,7 +173,259 @@ beforeEach(() => {
   configState.current.llm.standard_provider = undefined;
   configState.current.llm.standard_model = 'claude-sonnet-4-6';
 });
-afterEach(() => clearMetabolismWorkerRuntimeContext());
+afterEach(() => {
+  clearUsageDb();
+  clearMetabolismWorkerRuntimeContext();
+});
+
+describe('HTTP provider completion and failure handling', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = freshDb();
+    setUsageDb(db);
+    fetchMock.mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    configState.current.gemini.api_key = '';
+    db.close();
+  });
+
+  function select(provider: 'gemini' | 'openai-compatible' | 'anthropic', key = 'fixture-key') {
+    const { id } = createConnection(db, {
+      name: 'Fixture', provider_type: provider,
+      credentials: { api_key: key, base_url: 'https://fixture.invalid' },
+    });
+    configState.current.llm.standard_connection = id;
+    configState.current.llm.standard_provider = provider;
+    return id;
+  }
+
+  it.each([
+    ['gemini', 401, 'not_authenticated'],
+    ['openai-compatible', 403, 'transient'],
+    ['gemini', 503, 'transient'],
+    ['openai-compatible', 429, 'rate_limit'],
+  ] as const)('preserves %s HTTP %d through the circuit and caller', async (provider, status, kind) => {
+    const connectionId = select(provider);
+    vi.useFakeTimers();
+    fetchMock.mockImplementation(async () => new Response('fixture', { status }));
+    const rejected = callLLM({ prompt: 'fixture' }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(await rejected).toMatchObject({ name: 'LLMServiceError', statusCode: status, connectionId });
+    expect(fetchMock).toHaveBeenCalledTimes(status === 429 || status >= 500 ? 3 : 1);
+    expect(getConnectionHealth(db, connectionId)).toMatchObject({
+      lastErrorKind: kind, needsUserAction: status === 401, failureCount: 1,
+      circuitState: status === 401 || status === 429 ? 'open' : 'closed',
+    });
+  });
+
+  it('does not open a connection circuit for repeated request-specific 400 errors', async () => {
+    const id = select('openai-compatible');
+    fetchMock.mockImplementation(async () => new Response('context too long', { status: 400 }));
+    for (let i = 0; i < 3; i++) {
+      await expect(callLLM({ prompt: 'fixture' })).rejects.not.toBeInstanceOf(LLMServiceError);
+    }
+    expect(getConnectionHealth(db, id)).toBeNull();
+  });
+
+  it.each(['anthropic', 'gemini'] as const)('respects a Headers Retry-After on %s', async provider => {
+    select(provider);
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    fetchMock.mockImplementation(async () => new Response('{}', {
+      status: 429, headers: { 'Retry-After': '30', 'Content-Type': 'application/json' },
+    }));
+    const reason = new Error('stop retry');
+    const cancelled = expect(callLLM({ prompt: 'fixture', signal: controller.signal })).rejects.toBe(reason);
+    await vi.advanceTimersByTimeAsync(2_500);
+    controller.abort(reason);
+    await cancelled;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses a final HTTP-date Retry-After as the earliest recovery probe time', async () => {
+    const id = select('openai-compatible');
+    vi.useFakeTimers();
+    const retryAt = Math.ceil(Date.now() / 1000) * 1000 + 30 * 60_000;
+    fetchMock.mockImplementation(async () => new Response('rate limited', {
+      status: 429, headers: { 'Retry-After': new Date(retryAt).toUTCString() },
+    }));
+    const pending = callLLM({ prompt: 'fixture' }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(1_200_000);
+    expect(await pending).toMatchObject({ statusCode: 429, connectionId: id });
+    expect(getConnectionHealth(db, id)?.retryAt).toBe(retryAt);
+  });
+
+  it('does not spend against the legacy Gemini key if the selected connection has no key', async () => {
+    configState.current.gemini.api_key = 'legacy-fixture';
+    const id = select('gemini', '');
+    fetchMock.mockResolvedValueOnce(Response.json({ candidates: [{ content: { parts: [{ text: 'wrong' }] } }] }));
+    await expect(callLLM({ prompt: 'fixture' })).rejects.toMatchObject({ connectionId: id });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('uses the configured Ollama URL exactly once (named connection: %s)', async named => {
+    const url = 'http://fixture.invalid/v1/';
+    const previous = configState.current.ollama.url;
+    configState.current.llm.standard_provider = 'ollama';
+    if (named) {
+      configState.current.llm.standard_connection = createConnection(db, {
+        name: 'Fixture', provider_type: 'ollama', credentials: { url },
+      }).id;
+    } else configState.current.ollama.url = url;
+    try {
+      fetchMock.mockResolvedValueOnce(Response.json({
+        choices: [{ message: { content: '<think>part</think>answer' } }],
+        usage: { prompt_tokens: 5, completion_tokens: 8 },
+      }));
+      await expect(callLLM({ prompt: 'fixture' })).resolves.toBe('answer');
+      expect(fetchMock.mock.calls[0][0]).toBe('http://fixture.invalid/v1/chat/completions');
+      expect(db.prepare('SELECT output_tokens, thinking_tokens FROM llm_usage_log').get())
+        .toEqual({ output_tokens: 8, thinking_tokens: 1 });
+    } finally { configState.current.ollama.url = previous; }
+  });
+
+  it('joins only Gemini answer parts and counts the full output once', async () => {
+    select('gemini');
+    fetchMock.mockResolvedValueOnce(Response.json({
+      candidates: [{ content: { parts: [
+        { text: 'hidden', thought: true }, { text: '{"answer":' }, { text: 'true}' },
+      ] } }],
+      usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 5, thoughtsTokenCount: 7 },
+    }));
+    await expect(callLLM({ prompt: 'fixture' })).resolves.toBe('{"answer":true}');
+    expect(db.prepare('SELECT output_tokens, thinking_tokens FROM llm_usage_log').get())
+      .toEqual({ output_tokens: 12, thinking_tokens: 7 });
+  });
+
+  it('preserves all Anthropic text blocks and counts cache tokens once at their own rates', async () => {
+    select('anthropic');
+    fetchMock.mockResolvedValueOnce(Response.json({
+      model: 'claude-sonnet-4-6',
+      content: [
+        { type: 'text', text: 'first' }, { type: 'thinking', thinking: 'hidden' }, { type: 'text', text: 'second' },
+      ],
+      usage: { input_tokens: 10, cache_read_input_tokens: 30, cache_creation_input_tokens: 20, output_tokens: 4 },
+    }));
+    await expect(callLLM({ prompt: 'fixture' })).resolves.toBe('firstsecond');
+    expect(db.prepare('SELECT input_tokens, cached_input_tokens, estimated_cost FROM llm_usage_log').get())
+      .toEqual({ input_tokens: 60, cached_input_tokens: 50, estimated_cost: 174 / 1_000_000 });
+  });
+
+  it('keeps invalid saved credentials scoped to the selected connection', async () => {
+    const id = select('gemini');
+    db.prepare('UPDATE model_connections SET credentials = ? WHERE id = ?').run('{', id);
+    await expect(callLLM({ prompt: 'fixture' })).rejects.toMatchObject({
+      name: 'LLMServiceError', connectionId: id,
+    });
+    expect(getConnectionHealth(db, id)?.failureCount).toBe(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not pause newly saved credentials for a late 401 from the old key', async () => {
+    const id = select('gemini');
+    fetchMock.mockImplementation(async () => {
+      db.prepare('UPDATE model_connections SET credentials = ? WHERE id = ?')
+        .run(JSON.stringify({ api_key: 'updated-fixture' }), id);
+      return new Response('expired', { status: 401 });
+    });
+    await expect(callLLM({ prompt: 'fixture' })).rejects.toThrow();
+    expect(getConnectionHealth(db, id)).toBeNull();
+  });
+
+  it('keeps an old Vertex 401 out of health after replacing the key file within the same project', async () => {
+    const { id } = createConnection(db, {
+      name: 'Vertex fixture', provider_type: 'vertex', credentials: { project_id: 'test', region: 'us-central1' },
+    });
+    configState.current.llm.standard_connection = id;
+    configState.current.llm.standard_provider = 'vertex';
+    const previous = configState.current.general.data_dir;
+    const dir = mkdtempSync(join(tmpdir(), 'llm-test-'));
+    try {
+      configState.current.general.data_dir = dir;
+      const credential = join(dir, `vertex-credentials-${id}.json`);
+      writeFileSync(credential, '{"fixture":"old"}');
+      vertexCreate.mockImplementationOnce(async () => {
+        writeFileSync(credential, '{"fixture":"updated"}');
+        throw new Anthropic.APIError(401, {}, 'expired fixture', new Headers());
+      });
+      await expect(callLLM({ prompt: 'fixture' })).rejects.toMatchObject({ statusCode: 401 });
+      expect(getConnectionHealth(db, id)).toBeNull();
+    } finally {
+      configState.current.general.data_dir = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checks the frozen Vertex worker revision and tolerates reordered credential keys', async () => {
+    const { id, name } = createConnection(db, {
+      name: 'Vertex fixture', provider_type: 'vertex', credentials: { region: 'us-central1', project_id: 'test' },
+    });
+    configState.current.llm.standard_connection = id;
+    configState.current.llm.standard_provider = 'vertex';
+    installMetabolismWorkerRuntimeContext({
+      runtimeRevision: 1, config: configState.current, dataDir: configState.current.general.data_dir,
+      connectionSnapshot: { connections: [{
+        id, name, providerType: 'vertex', archived: false, status: 'online', statusReason: null,
+        candidateModels: null, availableModels: null, validationFingerprint: null, authFingerprint: null,
+        modelValidationJson: null, credentials: { project_id: 'test', region: 'us-central1' },
+      }] },
+      strategySnapshot: {}, credentials: { vertexFiles: { [id]: { project_id: 'test' } } },
+    });
+    db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('metabolism_worker_runtime_revision', '1')").run();
+    vertexCreate.mockRejectedValueOnce(new Anthropic.APIError(403, {}, 'policy', new Headers()));
+    await expect(callLLM({ prompt: 'fixture' })).rejects.toMatchObject({ statusCode: 403 });
+    expect(getConnectionHealth(db, id)).toMatchObject({ failureCount: 1, needsUserAction: false });
+    vertexCreate.mockImplementationOnce(async () => {
+      db.prepare("UPDATE metadata SET value = 'invalid' WHERE key = 'metabolism_worker_runtime_revision'").run();
+      throw new Anthropic.APIError(401, {}, 'expired fixture', new Headers());
+    });
+    await expect(callLLM({ prompt: 'fixture' })).rejects.toMatchObject({ statusCode: 401 });
+    expect(getConnectionHealth(db, id)).toMatchObject({ failureCount: 1, needsUserAction: false });
+  });
+
+  it('keeps a legacy 401 recoverable without a named connection reset', async () => {
+    configState.current.gemini.api_key = 'legacy-fixture';
+    configState.current.llm.standard_provider = 'gemini';
+    fetchMock.mockResolvedValueOnce(new Response('fixture', { status: 401 }));
+    await expect(callLLM({ prompt: 'fixture' })).rejects.toMatchObject({ statusCode: 401, connectionId: null });
+    expect(getConnectionHealth(db, 'legacy:gemini')).toMatchObject({
+      needsUserAction: false, retryAt: expect.any(Number),
+    });
+  });
+
+  it('does not attribute late usage and health to a replacement database', async () => {
+    const id = select('openai-compatible');
+    const replacement = freshDb();
+    try {
+      fetchMock.mockImplementation(async () => {
+        setUsageDb(replacement);
+        return Response.json({ choices: [{ message: { content: 'ok' } }] });
+      });
+      await expect(callLLM({ prompt: 'fixture' })).resolves.toBe('ok');
+      expect(replacement.prepare('SELECT * FROM llm_usage_log').all()).toEqual([]);
+      expect(getConnectionHealth(replacement, id)).toBeNull();
+      expect(db.prepare('SELECT connection_id FROM llm_usage_log').get()).toEqual({ connection_id: id });
+      expect(getConnectionHealth(db, id)?.lastSuccessAt).toEqual(expect.any(Number));
+    } finally { replacement.close(); }
+  });
+
+  it('discards a response that completed concurrently with caller cancellation', async () => {
+    const id = select('openai-compatible');
+    const controller = new AbortController();
+    const reason = new Error('cancel fixture');
+    fetchMock.mockImplementation(async () => {
+      controller.abort(reason);
+      return Response.json({ choices: [{ message: { content: 'late' } }] });
+    });
+    await expect(callLLM({ prompt: 'fixture', signal: controller.signal })).rejects.toBe(reason);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getConnectionHealth(db, id)).toBeNull();
+    expect(db.prepare('SELECT * FROM llm_usage_log').all()).toEqual([]);
+  });
+});
 
 describe('显式 connection + model 路由', () => {
   it('连接缺失时失败，不回退到已配置的 legacy Anthropic', () => {
@@ -225,6 +495,31 @@ describe('显式 connection + model 路由', () => {
 });
 
 describe('connection-scoped circuit', () => {
+  it('respects explicit retry time and reopens on a failed half-open probe', () => {
+    const db = freshDb();
+    try {
+      const event = {
+        scopeId: 'mc_probe', connectionId: 'mc_probe', providerType: 'gemini' as const,
+        modelAlias: 'test', outcome: 'definite_failure' as const,
+      };
+      const retryAt = Date.now() + 20 * 60_000;
+      recordConnectionFailure(db, {
+        ...event, error: { kind: 'rate_limit', message: 'fixture', retryAt },
+      });
+      db.prepare('UPDATE llm_connection_health SET opened_at = ?').run(Date.now() - 10 * 60_000);
+      expect(() => assertConnectionHealthCallable(db, event.scopeId)).toThrow();
+      const probeToken = assertConnectionHealthCallable(db, event.scopeId, retryAt + 1);
+      expect(probeToken).not.toBeNull();
+      db.prepare('UPDATE llm_connection_health SET retry_at = ?').run(Date.now() - 1);
+      recordConnectionFailure(db, {
+        ...event, probeToken, error: { kind: 'transient', message: 'fixture' },
+      });
+      expect(getConnectionHealth(db, event.scopeId)).toMatchObject({
+        circuitState: 'open', failureCount: 2, cooldownMs: 10 * 60_000,
+      });
+    } finally { db.close(); }
+  });
+
   it('A 连接打开 circuit 不影响 B 连接', () => {
     const db = freshDb();
     const baseEvent = {
@@ -658,6 +953,23 @@ describe('统一模型准入（route，design §5.4）', () => {
 });
 
 describe('后台 CLI 调用重试边界', () => {
+  it.each(['claude-cli', 'codex-cli'] as const)('counts cached input according to the %s usage shape', async provider => {
+    const db = freshDb();
+    try {
+      configState.current.llm.standard_connection = configureCliConnection(db, provider);
+      configState.current.llm.standard_provider = provider;
+      setUsageDb(db);
+      runCliLLMMock.mockResolvedValue({
+        text: 'ok', actualModel: null, inputTokens: 10, cachedInputTokens: 3, outputTokens: 5, reasoningTokens: 2,
+        providerUsage: provider === 'claude-cli' ? { cache_creation_input_tokens: 2 } : {},
+      });
+      await expect(callLLM({ prompt: 'fixture' })).resolves.toBe('ok');
+      expect(db.prepare('SELECT input_tokens, cached_input_tokens, output_tokens FROM llm_usage_log').get())
+        .toEqual({ input_tokens: provider === 'claude-cli' ? 15 : 10,
+          cached_input_tokens: provider === 'claude-cli' ? 5 : 3, output_tokens: 5 });
+    } finally { db.close(); }
+  });
+
   it('retryable CLI transient failure 也只调用一次模型', async () => {
     const db = freshDb();
     const connectionId = configureCliConnection(db);

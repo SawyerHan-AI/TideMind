@@ -239,3 +239,14 @@ describe('runAnnotation', () => {
     errorSpy.mockRestore();
   });
 });
+
+it('模型等待期间的用户编辑优先，旧标注不修改新内容或标签', async () => {
+  const n = seedNode(db, { content: 'before', tags: ['old'] });
+  vi.mocked(callLLM).mockImplementationOnce(async () => {
+    expect(db.inTransaction).toBe(false);
+    db.prepare("UPDATE nodes SET title='manual', tags='[]', edit_seq=edit_seq+1 WHERE id=?").run(n.id);
+    return JSON.stringify([{ index: 1, title: 'automatic', tags: ['unwanted'], specificity: 0.8 }]);
+  });
+  expect(await runAnnotation(db)).toMatchObject({ annotated: 0, skipped: 1 });
+  expect(getNode(db, n.id)).toMatchObject({ title: 'manual', tags: '[]', refinement: 0 });
+});

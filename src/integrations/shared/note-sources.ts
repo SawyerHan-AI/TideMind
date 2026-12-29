@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { createLogger } from '../../utils/logger.js';
+import { initSessionManager, type ToolType } from './init-session.js';
 
 const log = createLogger('note-sources');
 
@@ -25,6 +26,69 @@ export interface NoteSourceStats {
   nodeCount: number;
   lastSynced: string | null;
 }
+
+// 仅在启动/停止/重扫时加载对应集成，CRUD 和统计不必加载四套导入管线。
+const adapters = {
+  'logseq': {
+    syncTable: 'logseq_sync',
+    progress: async (id: string) => (await import('../logseq/queue.js')).getImportProgress(id),
+    async load() {
+      const mod = await import('../logseq/index.js');
+      return {
+        start: mod.startLogseqSource, stop: mod.stopLogseqSource,
+        rescan: mod.triggerFullRescan, stopAll: mod.stopLogseqIntegration,
+      };
+    },
+  },
+  'obsidian': {
+    syncTable: 'obsidian_sync',
+    progress: async (id: string) => (await import('../obsidian/queue.js')).getImportProgress(id),
+    async load() {
+      const mod = await import('../obsidian/index.js');
+      return {
+        start: mod.startObsidianSource, stop: mod.stopObsidianSource,
+        rescan: mod.triggerFullRescan, stopAll: mod.stopObsidianIntegration,
+      };
+    },
+  },
+  'apple-notes': {
+    syncTable: 'apple_notes_sync',
+    progress: async (id: string) => (await import('../apple-notes/index.js')).getImportProgress(id),
+    async load() {
+      const mod = await import('../apple-notes/index.js');
+      return {
+        start: mod.startAppleNotesSource, stop: mod.stopAppleNotesSource,
+        rescan: mod.triggerFullRescan, stopAll: mod.stopAppleNotesIntegration,
+      };
+    },
+  },
+  'notion': {
+    syncTable: 'notion_sync',
+    progress: async (id: string) => (await import('../notion/queue.js')).getImportProgress(id),
+    async load() {
+      const mod = await import('../notion/index.js');
+      return {
+        start: mod.startNotionSource, stop: mod.stopNotionSource,
+        rescan: mod.triggerFullRescan, stopAll: mod.stopNotionIntegration,
+      };
+    },
+  },
+} satisfies Record<ToolType, unknown>;
+
+// IPC 与冷启动共用来源状态。旧请求即使在下一轮启动后才完成加载，也仍持有已失效的 signal。
+let lifecycle = new AbortController();
+const rollingBack = new Set<string>();
+export const noteSourceRuntime = {
+  get signal() { return lifecycle.signal; },
+  rollingBack,
+  isBusy(id: string) {
+    return rollingBack.has(id) || initSessionManager.getActiveSourceId() === id;
+  },
+  adapter(toolType: string) {
+    if (!Object.hasOwn(adapters, toolType)) throw new Error(`Unsupported note source: ${toolType}`);
+    return adapters[toolType as ToolType];
+  },
+};
 
 function generateId(): string {
   // 64-bit 熵：4 字节 (32-bit) 在 ~65k sources 时碰撞概率达 50%。
@@ -108,38 +172,15 @@ export function getNoteSourceStats(db: Database.Database, id: string): NoteSourc
   const source = getNoteSource(db, id);
   if (!source) return { fileCount: 0, nodeCount: 0, lastSynced: null };
 
-  const syncTable = source.tool_type === 'logseq'
-    ? 'logseq_sync'
-    : source.tool_type === 'obsidian'
-      ? 'obsidian_sync'
-      : source.tool_type === 'notion'
-        ? 'notion_sync'
-        : 'apple_notes_sync';
-
   try {
-    // 文件数
-    const fileRow = db.prepare(
-      `SELECT COUNT(*) as cnt FROM ${syncTable} WHERE source_id = ?`,
-    ).get(id) as { cnt: number };
-
-    // 节点数：从 sync 表的 node_ids 汇总
-    const nodeRows = db.prepare(
-      `SELECT node_ids FROM ${syncTable} WHERE source_id = ? AND node_ids IS NOT NULL`,
-    ).all(id) as Array<{ node_ids: string }>;
-
-    let nodeCount = 0;
-    for (const row of nodeRows) {
-      try {
-        const ids = JSON.parse(row.node_ids);
-        if (Array.isArray(ids)) nodeCount += ids.length;
-      } catch { /* ignore */ }
-    }
-
-    return {
-      fileCount: fileRow.cnt,
-      nodeCount,
-      lastSynced: source.last_synced,
-    };
+    const { syncTable } = noteSourceRuntime.adapter(source.tool_type);
+    // 同一快照完成两种统计，避免在主进程物化并解析每一行 node_ids。
+    const counts = db.prepare(`
+      SELECT COUNT(*) AS fileCount,
+             COALESCE(SUM(CASE WHEN json_valid(node_ids) THEN json_array_length(node_ids) END), 0) AS nodeCount
+      FROM ${syncTable} WHERE source_id = ?
+    `).get(id) as Pick<NoteSourceStats, 'fileCount' | 'nodeCount'>;
+    return { ...counts, lastSynced: source.last_synced };
   } catch {
     // sync 表可能尚不存在
     return { fileCount: 0, nodeCount: 0, lastSynced: source.last_synced };
@@ -150,6 +191,8 @@ export function getNoteSourceStats(db: Database.Database, id: string): NoteSourc
  * 启动所有已初始化且未归档的笔记源
  */
 export async function startAllNoteSources(db: Database.Database): Promise<void> {
+  if (lifecycle.signal.aborted) lifecycle = new AbortController();
+  const { signal } = lifecycle;
   // 确保 note_sources 表存在（可能还没跑 migration）
   try {
     db.prepare('SELECT COUNT(*) FROM note_sources').get();
@@ -169,23 +212,14 @@ export async function startAllNoteSources(db: Database.Database): Promise<void> 
 
   for (const source of sources) {
     try {
-      if (source.tool_type === 'logseq') {
-        const { startLogseqSource } = await import('../logseq/index.js');
-        await startLogseqSource(db, source.id, source.path, source.poll_interval);
-      } else if (source.tool_type === 'obsidian') {
-        const { startObsidianSource } = await import('../obsidian/index.js');
-        // An earlier source's scan may have taken minutes while the user edited this one.
-        const current = getNoteSource(db, source.id);
-        if (!current?.initialized || current.archived) continue;
-        await startObsidianSource(db, current.id, current.path, current.poll_interval);
-      } else if (source.tool_type === 'apple-notes') {
-        const { startAppleNotesSource } = await import('../apple-notes/index.js');
-        await startAppleNotesSource(db, source.id, source.path, source.poll_interval);
-      } else if (source.tool_type === 'notion') {
-        const { startNotionSource } = await import('../notion/index.js');
-        await startNotionSource(db, source.id, source.path, source.poll_interval);
-      }
-      log.info(`笔记源已启动: ${source.name} (${source.tool_type})`);
+      const runtime = await noteSourceRuntime.adapter(source.tool_type).load();
+      if (signal.aborted || !db.open) return;
+      // 前一个来源首扫可能耗时很长。用户在此期间可能更新路径、归档或删除当前来源。
+      const current = getNoteSource(db, source.id);
+      if (!current?.initialized || current.archived || current.tool_type !== source.tool_type
+        || current.created !== source.created || noteSourceRuntime.isBusy(source.id)) continue;
+      await runtime.start(db, current.id, current.path, current.poll_interval);
+      log.info(`笔记源已启动: ${current.name} (${current.tool_type})`);
     } catch (err) {
       log.error(`笔记源启动失败: ${source.name}:`, (err as Error).message);
     }
@@ -196,20 +230,7 @@ export async function startAllNoteSources(db: Database.Database): Promise<void> 
  * 停止所有笔记源（同步版本，用于 process exit）
  */
 export function stopAllNoteSources(): void {
-  // dynamic import 在 daemon 启动时已缓存，这里同步 .then 即可
-  // 但为了绝对安全，用 try-catch 包裹
-  import('../logseq/index.js')
-    .then(mod => mod.stopLogseqIntegration())
-    .catch(() => {});
-  import('../obsidian/index.js')
-    .then(mod => mod.stopObsidianIntegration())
-    .catch(() => {});
-  import('../apple-notes/index.js')
-    .then(mod => mod.stopAppleNotesIntegration())
-    .catch(() => {});
-  import('../notion/index.js')
-    .then(mod => mod.stopNotionIntegration())
-    .catch(() => {});
+  void stopAllNoteSourcesAsync().catch(err => log.error('笔记源停止失败', (err as Error).message));
 }
 
 /**
@@ -221,15 +242,16 @@ export function stopAllNoteSources(): void {
  * 都完成，再把失败汇总抛出，避免一个失败掩盖其他 source 的 drain 结果。
  */
 export async function stopAllNoteSourcesAsync(): Promise<void> {
+  lifecycle.abort();
+  const active = initSessionManager.getActiveSourceId();
   const results = await Promise.allSettled([
-    import('../logseq/index.js').then(mod => mod.stopLogseqIntegration()),
-    import('../obsidian/index.js').then(mod => mod.stopObsidianIntegration()),
-    import('../apple-notes/index.js').then(mod => mod.stopAppleNotesIntegration()),
-    import('../notion/index.js').then(mod => mod.stopNotionIntegration()),
+    active === null ? undefined : initSessionManager.abort(active, 'shutdown'),
+    ...Object.values(adapters).map(async adapter => (await adapter.load()).stopAll()),
   ]);
   const failures = results
     .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     .map(result => result.reason);
+  if (initSessionManager.hasActive()) failures.push(new Error('note source initialization has not settled'));
   if (failures.length > 0) {
     throw new AggregateError(failures, 'one or more note sources failed to stop');
   }

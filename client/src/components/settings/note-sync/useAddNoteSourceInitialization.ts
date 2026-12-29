@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { checkWrite } from '../useSettingsAutosave'
 import type { InitPreview, InitReport } from './types'
 
 interface CreateAndPreviewArgs {
@@ -29,7 +30,10 @@ export function useAddNoteSourceInitialization({
 }: UseAddNoteSourceInitializationArgs) {
   const [createdSourceId, setCreatedSourceId] = useState<string | null>(null)
   const [initPreview, setInitPreview] = useState<InitPreview | null>(null)
-  const [initStarted, setInitStarted] = useState(false)
+  const initStarted = useRef(false)
+  const [previewError, setPreviewError] = useState(false)
+  const [cleanupError, setCleanupError] = useState(false)
+  const [closing, setClosing] = useState(false)
   const [initReport, setInitReport] = useState<InitReport | null>(null)
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState(false)
@@ -44,6 +48,17 @@ export function useAddNoteSourceInitialization({
     }
   }, [])
 
+  const loadPreview = useCallback(async (sourceId: string) => {
+    setPreviewError(false)
+    try {
+      const res = await window.api.noteSources.initPreview(sourceId)
+      if (!res.success || !res.data) throw new Error('Preview failed')
+      if (!cancelledRef.current) setInitPreview(res.data)
+    } catch {
+      if (!cancelledRef.current) setPreviewError(true)
+    }
+  }, [])
+
   const createAndPreview = useCallback(async ({
     name,
     toolType,
@@ -53,18 +68,19 @@ export function useAddNoteSourceInitialization({
     creatingRef.current = true
     cancelledRef.current = false
     setInitPreview(null)
-    setInitStarted(false)
+    initStarted.current = false
     setInitReport(null)
     setCreating(true)
     setCreateError(false)
 
-    let source: { id: string } | null = null
+    let source: { id: string }
     try {
       source = await window.api.noteSources.create({
         name: name.trim(),
         toolType,
         path,
       })
+      if (!source?.id) throw new Error('Missing source ID')
     } catch {
       // create 失败(DB 错误等):透出错误条,留在 step 1,不切步骤。
       if (!cancelledRef.current) setCreateError(true)
@@ -74,58 +90,53 @@ export function useAddNoteSourceInitialization({
     }
     creatingRef.current = false
     setCreating(false)
-    if (cancelledRef.current || !source) return
+    if (cancelledRef.current) return
 
     setCreatedSourceId(source.id)
     onInitStep()
 
-    try {
-      const res = await window.api.noteSources.initPreview(source.id)
-      if (cancelledRef.current) return
-      if (res.success) {
-        setInitPreview(res.data ?? null)
-      }
-    } catch { /* ignore — UI will show "scanning" 然后再次 retry */ }
-  }, [onInitStep])
+    await loadPreview(source.id)
+  }, [loadPreview, onInitStep])
 
-  /**
-   * 标记 init 已启动（由 AddNoteSourceInitStep 在 useInitSession 切到 running 时回调）。
-   * 用于 cleanupBeforeClose 判断是否要保留会话。
-   */
+  // The start request can outlive the wizard, even before the first running event.
   const markInitStarted = useCallback(() => {
-    setInitStarted(true)
+    initStarted.current = true
+    setCleanupError(false)
   }, [])
 
   /**
    * 接住会话终态：若是 done，写入 report 让 step 3 能展示。
    */
   const onSessionTerminal = useCallback((status: 'done' | 'aborted' | 'error', report: Record<string, unknown> | null | undefined) => {
+    initStarted.current = true
     if (status === 'done' && report) {
       setInitReport(report as unknown as InitReport)
     }
   }, [])
 
   const cleanupBeforeClose = useCallback(async (): Promise<boolean> => {
-    cancelledRef.current = true
-
-    // 若 init 已启动 → 留给设置页接管，不弹 confirm 不 abort
-    if (initStarted) {
-      return true
-    }
-
-    // 若笔记源已创建但 init 未启动 → rollback 删空壳
-    if (createdSourceId && !initReport) {
+    if (creatingRef.current || closing) return false
+    if (createdSourceId && !initStarted.current) {
+      setClosing(true)
       try {
-        await window.api.noteSources.rollback(createdSourceId)
-      } catch { /* ignore */ }
+        checkWrite(await window.api.noteSources.rollback(createdSourceId))
+      } catch {
+        setCleanupError(true)
+        setClosing(false)
+        return false
+      }
     }
+    cancelledRef.current = true
     return true
-  }, [createdSourceId, initReport, initStarted])
+  }, [createdSourceId, closing])
 
   return {
     createdSourceId,
     initPreview,
-    initStarted,
+    previewError,
+    retryPreview: () => { if (createdSourceId) void loadPreview(createdSourceId) },
+    cleanupError,
+    closing,
     initReport,
     creating,
     createError,

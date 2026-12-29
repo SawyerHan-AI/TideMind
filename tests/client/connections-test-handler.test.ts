@@ -3,7 +3,10 @@
  * connections:test 失败时不应清空 available_models —— 用户上次成功拿到的型号列表
  * 应保留,UI 模型下拉仍可用。
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { setupTestDb } from '../helpers/test-db.js';
 import type Database from 'better-sqlite3';
 
@@ -12,6 +15,7 @@ type Handler = (e: unknown, ...args: unknown[]) => unknown | Promise<unknown>;
 const {
   handlers,
   probeAnthropicMock,
+  probeVertexMock,
   checkCliEnvironmentMock,
   runCliLLMMock,
   refreshCatalogMock,
@@ -24,11 +28,18 @@ const {
   return {
     handlers,
     probeAnthropicMock: vi.fn(),
+    probeVertexMock: vi.fn(),
     checkCliEnvironmentMock: vi.fn(),
     runCliLLMMock: vi.fn(),
     refreshCatalogMock: vi.fn(),
     healthSendMock: vi.fn(),
-    dbHolder: { db: null as Database.Database | null },
+    dbHolder: {
+      current: null as Database.Database | null,
+      get db(): Database.Database {
+        if (!this.current) throw new Error('Connection test database is not active');
+        return this.current;
+      },
+    },
     // Route config seen by the IPC handlers (in-use models per connection).
     routeConfig: { llm: {} as Record<string, string | undefined> },
     electronMock: {
@@ -49,6 +60,11 @@ const {
 });
 
 vi.mock('electron', () => electronMock);
+vi.mock('../../client/electron/cloud/vector-runtime.js', () => ({ refreshDesktopVectorRuntime: async () => null }));
+vi.mock('../../client/electron/cloud/auth-client.js', () => ({}));
+vi.mock('../../client/electron/daemon.js', () => ({ getMetabolismWorkerDegradedReason: () => null }));
+vi.mock('../../client/electron/i18n.js', () => ({ mainT: (key: string) => key }));
+vi.mock('@server/llm/client.js', () => ({ clearClientCache: vi.fn() }));
 vi.mock('../../client/node_modules/electron/index.js', () => electronMock);
 
 vi.mock('../../client/electron/db.js', () => ({
@@ -57,7 +73,7 @@ vi.mock('../../client/electron/db.js', () => ({
 
 vi.mock('../../client/electron/ipc/health.js', () => ({
   probeAnthropic: probeAnthropicMock,
-  probeVertex: vi.fn(),
+  probeVertex: probeVertexMock,
   probeGemini: vi.fn(),
   probeOllama: vi.fn(),
   probeOpenAICompatible: vi.fn(),
@@ -100,6 +116,16 @@ import {
   saveCatalogSnapshot,
 } from '../../src/db/model-discovery.js';
 import { reconcileCliRuntimeState } from '../../src/llm/cli/invocation-state.js';
+
+beforeEach(() => {
+  handlers.clear();
+  dbHolder.current = setupTestDb();
+});
+
+afterEach(() => {
+  dbHolder.current?.close();
+  dbHolder.current = null;
+});
 
 function seedConnection(db: Database.Database, opts: { available_models?: string | null } = {}): string {
   const id = 'mc_abcdef01';
@@ -245,8 +271,6 @@ function connectionRow(db: Database.Database, id: string) {
 
 describe('F11 — connections:test failure preserves available_models', () => {
   beforeEach(() => {
-    handlers.clear();
-    dbHolder.db = setupTestDb();
     registerConnectionHandlers('/tmp/test-data');
     probeAnthropicMock.mockReset();
   });
@@ -263,8 +287,8 @@ describe('F11 — connections:test failure preserves available_models', () => {
     });
     await testHandler(null, id);
 
-    let row = dbHolder.db.prepare('SELECT * FROM model_connections WHERE id = ?').get(id) as { available_models: string };
-    expect(JSON.parse(row.available_models)).toEqual(['claude-3-7-sonnet', 'claude-3-5-haiku', 'claude-3-opus']);
+    const saved = connectionRow(dbHolder.db, id).available_models;
+    expect(saved && JSON.parse(saved)).toEqual(['claude-3-7-sonnet', 'claude-3-5-haiku', 'claude-3-opus']);
 
     // 第二次:失败,available_models 应保留
     probeAnthropicMock.mockResolvedValueOnce({
@@ -274,13 +298,66 @@ describe('F11 — connections:test failure preserves available_models', () => {
     });
     await testHandler(null, id);
 
-    row = dbHolder.db.prepare('SELECT * FROM model_connections WHERE id = ?').get(id) as { available_models: string; status: string };
-    expect(row.status).toBe('offline');
-    expect(JSON.parse(row.available_models)).toEqual(['claude-3-7-sonnet', 'claude-3-5-haiku', 'claude-3-opus']);
+    const failed = connectionRow(dbHolder.db, id);
+    expect(failed.status).toBe('offline');
+    expect(failed.available_models).toBe(saved);
+  });
+
+  it('uses the stored key for an empty form and leaves it unchanged', async () => {
+    const id = seedConnection(dbHolder.db);
+    probeAnthropicMock.mockResolvedValueOnce({ online: true, models: ['fixture-model'] });
+    await handlers.get('connections:test')!(null, id, { api_key: '' });
+    expect(probeAnthropicMock).toHaveBeenCalledWith('sk-test');
+    expect(handlers.get('connections:get-credentials')!(null, id)).toEqual({ api_key: 'sk-test' });
+    expect(connectionRow(dbHolder.db, id).available_models).toBe('["fixture-model"]');
+  });
+
+  it('validates the same UTF-8 form limits before probing, creating or updating', async () => {
+    const db = dbHolder.db;
+    const id = seedConnection(db);
+    const large = { api_key: '样'.repeat(3000) };
+    const test = handlers.get('connections:test')!;
+    await expect(test(null, id, [])).rejects.toThrow(/plain object/);
+    await expect(test(null, id, large)).rejects.toThrow(/too large/);
+    expect(probeAnthropicMock).not.toHaveBeenCalled();
+    expect(() => handlers.get('connections:create')!(null, { name: 'too-big', provider_type: 'gemini', credentials: large })).toThrow(/too large/);
+    expect(() => handlers.get('connections:update')!(null, id, { credentials: large })).toThrow(/too large/);
+    expect(handlers.get('connections:get-credentials')!(null, id)).toEqual({ api_key: 'sk-test' });
+  });
+
+  it('only changed API credentials clear their own failed probe and named circuit', () => {
+    const db = dbHolder.db;
+    const id = seedConnection(db, { available_models: '["saved"]' });
+    const cli = seedCliConnection(db, 'ambiguous');
+    db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('circuit_breaker_failures', '4')").run();
+    db.prepare("UPDATE model_connections SET status='offline',status_reason='old auth' WHERE id=?").run(id);
+    const fail = db.prepare(`INSERT INTO llm_connection_health
+      (scope_id, connection_id, provider_type, circuit_state, last_error_kind, last_error_message, last_error_at, needs_user_action, updated_at)
+      VALUES (?, ?, ?, 'open', ?, 'fixture', 1, 1, '2026-11-26')`);
+    fail.run(id, id, 'anthropic', 'not_authenticated');
+    fail.run(cli, cli, 'codex-cli', 'ambiguous_outcome');
+    fail.run('mc_bbbbaaaa', 'mc_bbbbaaaa', 'gemini', 'not_authenticated');
+    const circuit = (key: string) => db.prepare('SELECT circuit_state, last_error_kind FROM llm_connection_health WHERE scope_id = ?').get(key);
+    const update = handlers.get('connections:update')!;
+    update(null, id, { name: 'renamed' });
+    update(null, id, { credentials: { api_key: 'sk-test' } });
+    expect(circuit(id)).toMatchObject({ circuit_state: 'open' });
+    update(null, id, { credentials: { api_key: 'replacement' } });
+    expect(circuit(id)).toEqual({ circuit_state: 'closed', last_error_kind: null });
+    expect(connectionRow(db, id)).toMatchObject({ status: 'untested', status_reason: null, available_models: '["saved"]' });
+    update(null, cli, { credentials: {} });
+    expect(circuit(cli)).toEqual({ circuit_state: 'open', last_error_kind: 'ambiguous_outcome' });
+    expect(connectionRow(db, cli).status).toBe('ambiguous');
+    expect(circuit('mc_bbbbaaaa')).toEqual({ circuit_state: 'open', last_error_kind: 'not_authenticated' });
+    expect(db.prepare("SELECT value FROM metadata WHERE key='circuit_breaker_failures'").get()).toEqual({ value: '4' });
+  });
+
+  it('does not claim success for a connection that has been deleted', () => {
+    expect(() => handlers.get('connections:update')!(null, 'mc_abcdef01', { credentials: { api_key: 'replacement' } })).toThrow();
   });
 
   it('persists a probe using the same prefilled credentials as the saved connection', async () => {
-    const db = dbHolder.db!;
+    const db = dbHolder.db;
     const id = seedConnection(db, { available_models: null });
     db.prepare("UPDATE model_connections SET status = 'unconfigured' WHERE id = ?").run(id);
     probeAnthropicMock.mockResolvedValueOnce({ online: true, models: ['fixture-model'] });
@@ -290,7 +367,7 @@ describe('F11 — connections:test failure preserves available_models', () => {
   });
 
   it('does not persist an unsaved credential probe as the saved connection status', async () => {
-    const db = dbHolder.db!;
+    const db = dbHolder.db;
     const id = seedConnection(db, { available_models: JSON.stringify(['saved-model']) });
     probeAnthropicMock.mockResolvedValueOnce({ online: true, models: ['draft-model'] });
     await handlers.get('connections:test')!(null, id, { api_key: 'fixture-unsaved-key' });
@@ -300,7 +377,7 @@ describe('F11 — connections:test failure preserves available_models', () => {
   });
 
   it('does not apply a late probe after saved credentials changed', async () => {
-    const db = dbHolder.db!;
+    const db = dbHolder.db;
     const id = seedConnection(db, { available_models: JSON.stringify(['saved-model']) });
     let finish!: (value: { online: boolean; models: string[] }) => void;
     probeAnthropicMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
@@ -327,10 +404,84 @@ describe('F11 — connections:test failure preserves available_models', () => {
   });
 });
 
+describe('named Vertex credential uploads', () => {
+  let dir: string;
+  let id: string;
+  let source: string;
+  let dest: string;
+  const old = JSON.stringify({ type: 'service_account', project_id: 'before' });
+  const next = JSON.stringify({ type: 'service_account', project_id: 'after' });
+  const upload = () => handlers.get('connections:pick-vertex-file')!(null, id);
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vertex-upload-'));
+    registerConnectionHandlers(dir);
+    const db = dbHolder.db;
+    id = seedConnection(db);
+    db.prepare("UPDATE model_connections SET provider_type='vertex', credentials=? WHERE id=?")
+      .run(JSON.stringify({ project_id: 'before', region: 'global' }), id);
+    dest = path.join(dir, 'vertex-credentials-' + id + '.json');
+    source = path.join(dir, 'source.json');
+    fs.writeFileSync(dest, old);
+    fs.writeFileSync(source, next);
+    electronMock.dialog.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [source] });
+    probeVertexMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('rolls back both stores on a failed rename, then retries without losing the region', async () => {
+    vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('fixture rename failure'); });
+    await expect(upload()).resolves.toMatchObject({ success: false });
+    expect(handlers.get('connections:get-credentials')!(null, id)).toEqual({ project_id: 'before', region: 'global' });
+    expect(fs.readFileSync(dest, 'utf8')).toBe(old);
+    expect(fs.readdirSync(dir)).toHaveLength(2);
+    await expect(upload()).resolves.toEqual({ success: true, projectId: 'after' });
+    expect(handlers.get('connections:get-credentials')!(null, id)).toEqual({ project_id: 'after', region: 'global' });
+    expect(fs.readFileSync(dest, 'utf8')).toBe(next);
+    if (process.platform !== 'win32') expect(fs.statSync(dest).mode & 0o777).toBe(0o600);
+  });
+
+  it('preserves the original file on a deferred database commit failure', async () => {
+    dbHolder.db.exec(`PRAGMA foreign_keys=ON;
+      CREATE TABLE fixture_parent (id INTEGER PRIMARY KEY);
+      CREATE TABLE fixture_child (id INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fixture_failure AFTER UPDATE OF credentials ON model_connections
+      BEGIN INSERT INTO fixture_child VALUES (42); END;`);
+    await expect(upload()).resolves.toMatchObject({ success: false });
+    expect(fs.readFileSync(dest, 'utf8')).toBe(old);
+    expect(handlers.get('connections:get-credentials')!(null, id)).toEqual({ project_id: 'before', region: 'global' });
+  });
+
+  it('does not create an orphan file if the connection disappears while choosing a file', async () => {
+    dbHolder.db.prepare('DELETE FROM model_connections WHERE id = ?').run(id);
+    await expect(upload()).resolves.toMatchObject({ success: false });
+    expect(fs.readFileSync(dest, 'utf8')).toBe(old);
+  });
+
+  it('enforces the same size cap as the legacy credential picker', async () => {
+    fs.writeFileSync(source, next + ' '.repeat(1_000_000));
+    await expect(upload()).resolves.toMatchObject({ success: false, error: 'cred.tooLarge' });
+    expect(fs.readFileSync(dest, 'utf8')).toBe(old);
+  });
+
+  it('does not apply a late probe when the file changes without changing project ID', async () => {
+    fs.writeFileSync(source, JSON.stringify({ type: 'service_account', project_id: 'before', fixture: 'replacement' }));
+    let finish!: (value: { online: boolean; models: string[] }) => void;
+    probeVertexMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = handlers.get('connections:test')!(null, id);
+    await expect(upload()).resolves.toEqual({ success: true, projectId: 'before' });
+    finish({ online: true, models: ['obsolete'] });
+    await pending;
+    expect(connectionRow(dbHolder.db, id)).toMatchObject({ status: 'untested', available_models: null });
+  });
+});
+
 describe('本地订阅 CLI 连接 IPC', () => {
   beforeEach(() => {
-    handlers.clear();
-    dbHolder.db = setupTestDb();
     routeConfig.llm = {};
     checkCliEnvironmentMock.mockReset();
     runCliLLMMock.mockReset();
@@ -342,7 +493,7 @@ describe('本地订阅 CLI 连接 IPC', () => {
 
   describe('connections:resume-future-calls', () => {
     function seedSuspended() {
-      const db = dbHolder.db!;
+      const db = dbHolder.db;
       const id = seedCliConnection(db, 'ambiguous', ['default']);
       const environment = cliEnvironment();
       const binding = bindEnvironment(db, id, environment);
@@ -493,7 +644,7 @@ describe('本地订阅 CLI 连接 IPC', () => {
   });
 
   it('keeps the cached model count and marks an outdated CLI catalog', async () => {
-    const db = dbHolder.db!;
+    const db = dbHolder.db;
     const id = seedCliConnection(db, 'online');
     const binding = bindEnvironment(db, id);
     saveCatalogSnapshot(db, {
@@ -506,6 +657,25 @@ describe('本地订阅 CLI 连接 IPC', () => {
     });
     const rows = await handlers.get('connections:list')!(null);
     expect(rows).toEqual([expect.objectContaining({ id, cli_model_count: 1, cli_catalog_outdated: true })]);
+  });
+
+  it('shows a newly fetched catalog as outdated after a scope change without scanning call history', () => {
+    const db = dbHolder.db;
+    const id = seedCliConnection(db, 'online');
+    const previous = bindEnvironment(db, id);
+    saveCatalogSnapshot(db, {
+      connectionId: id, scopeKey: previous.scopeKey, authEpoch: previous.authEpoch, cliGeneration: previous.cliGeneration,
+      source: 'codex_app_server', items: [],
+    });
+    const list = () => handlers.get('connections:list')!(null);
+    expect(list()).toMatchObject([{ id, cli_catalog_outdated: false }]);
+    bindEnvironment(db, id, cliEnvironment('codex-cli', { scope: 'new-account' }));
+    const spy = vi.spyOn(db, 'prepare');
+    try {
+      expect(list()).toMatchObject([{ id, cli_catalog_outdated: true }]);
+      expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('llm_model_observations'));
+    } finally { spy.mockRestore(); }
+    expect(handlers.get('connections:models')!(null, id)).toMatchObject({ catalogStale: true, catalogOutdated: true });
   });
 
   describe('connections:test 显式目标（design §6 / §7.2）', () => {
@@ -639,6 +809,56 @@ describe('本地订阅 CLI 连接 IPC', () => {
     });
   });
 
+  it.each(['connections:test', 'connections:check-environment'])('%s 期间归档，晚到的环境不覆盖状态，恢复后可用', async channel => {
+    const db = dbHolder.db;
+    const id = seedCliConnection(db, 'online');
+    const previous = environmentColumns(db, id);
+    let finish!: (value: ReturnType<typeof cliEnvironment>) => void;
+    checkCliEnvironmentMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = handlers.get(channel)!(null, id);
+    handlers.get('connections:archive')!(null, id);
+    finish(cliEnvironment('codex-cli', { generation: 'stale' }));
+    await pending;
+    expect(runCliLLMMock).not.toHaveBeenCalled();
+    expect(refreshCatalogMock).not.toHaveBeenCalled();
+    expect(environmentColumns(db, id)).toEqual(previous);
+    handlers.get('connections:unarchive')!(null, id);
+    expect(environmentColumns(db, id)).toEqual(previous);
+  });
+
+  it('取消收尾中的身份复查，不接受迟到结果和新账号绑定', async () => {
+    const db = dbHolder.db;
+    const id = seedCliConnection(db, 'online');
+    bindEnvironment(db, id);
+    const old = bindingRow(db, id);
+    checkCliEnvironmentMock.mockResolvedValueOnce(cliEnvironment()).mockImplementationOnce(async () => {
+      handlers.get('connections:cancel-test')!(null, id);
+      return cliEnvironment('codex-cli', { scope: 'late' });
+    });
+    runCliLLMMock.mockResolvedValueOnce(OK);
+    await expect(handlers.get('connections:test')!(null, id)).resolves.toMatchObject({ cancelled: true, online: false });
+    expect(bindingRow(db, id)).toEqual(old);
+    expect(connectionRow(db, id)).toMatchObject({ status: 'online', status_reason: 'previous reason', last_test_summary: null });
+  });
+
+  it.each([
+    ['connections:test', 'mc_aaaabbbb'],
+    ['connections:check-environment', 'mc_ccccdddd'],
+  ])('%s 首次写入暂态失败后可立即重试', async (channel, id) => {
+    const db = dbHolder.db;
+    const old = seedCliConnection(db, 'online');
+    db.prepare('UPDATE model_connections SET id = ? WHERE id = ?').run(id, old);
+    db.exec(`CREATE TRIGGER fixture_busy BEFORE UPDATE OF status ON model_connections
+      WHEN NEW.status IN ('testing', 'checking') BEGIN SELECT RAISE(ABORT, 'fixture busy'); END;`);
+    const invoke = () => handlers.get(channel)!(null, id);
+    await expect(invoke()).rejects.toThrow(/fixture busy/);
+    expect(connectionRow(db, id).status).toBe('online');
+    db.exec('DROP TRIGGER fixture_busy');
+    checkCliEnvironmentMock.mockResolvedValue(cliEnvironment());
+    runCliLLMMock.mockResolvedValue(OK);
+    await expect(invoke()).resolves.toMatchObject(channel === 'connections:test' ? { online: true } : { status: 'online' });
+  });
+
   describe('connections:test 状态语义', () => {
     it('状态不再按比例降级：部分模型失败仍为 online，失败只留在该模型的结果里', async () => {
       const id = seedCliConnection(dbHolder.db, 'untested');
@@ -693,7 +913,7 @@ describe('本地订阅 CLI 连接 IPC', () => {
       checkCliEnvironmentMock.mockResolvedValue(environment);
       runCliLLMMock.mockImplementation(async () => {
         // What the real service records when the pinned id resolves to another model.
-        recordModelObservation(dbHolder.db!, {
+        recordModelObservation(dbHolder.db, {
           connectionId: id,
           scopeKey: binding.scopeKey,
           authEpoch: binding.authEpoch,
@@ -739,7 +959,7 @@ describe('本地订阅 CLI 连接 IPC', () => {
     });
 
     it('单模型测试成功不能解决此前未决请求或重排可能已计费的 digest', async () => {
-      const db = dbHolder.db!;
+      const db = dbHolder.db;
       const id = seedCliConnection(db, 'ambiguous');
       db.prepare(`INSERT INTO cli_invocations
         (id, connection_id, provider_type, account_scope, model_alias, prompt_committed, outcome, started_at)
@@ -800,8 +1020,8 @@ describe('本地订阅 CLI 连接 IPC', () => {
       expect(row.status).toBe('online');
       expect(row.status_reason).toBe('previous reason');
       expect(JSON.parse(row.available_models!)).toEqual(['default']);
-      // Note: the environment facts observed before the cancel (path/version/generation)
-      // are still persisted; only the status is restored.
+      // Results that arrived only after cancellation do not replace environment facts.
+      expect(row.validation_fingerprint).toBe('validation-fingerprint');
     });
 
     it('测试进行中取消：已完成的结果保留在返回值，状态恢复为原状态（不按结果改写）', async () => {
@@ -835,7 +1055,7 @@ describe('本地订阅 CLI 连接 IPC', () => {
 
   describe('账号身份未读到（2026-11-20 / 2026-11-26 事故）', () => {
     function seedProven(status = 'online') {
-      const db = dbHolder.db!;
+      const db = dbHolder.db;
       const id = seedCliConnection(db, status);
       bindEnvironment(db, id);
       db.prepare(`INSERT INTO llm_connection_health
@@ -1109,11 +1329,9 @@ describe('本地订阅 CLI 连接 IPC', () => {
 // HIGH 2 (audit-10, 2026-05-21): connections:update credentials 8KB cap。
 // 之前 create path 有上限但 update path 漏检,renderer 可以先 create 1KB
 // 再 update 到 100MB,绕过 create 的限制。修复后 create / update 都用同
-// MAX_CREDENTIALS_BYTES 常量,行为对齐。
+// validateFormCredentials，按实际 UTF-8 字节计数。
 describe('HIGH 2 — connections credentials 8KB cap (create + update)', () => {
   beforeEach(() => {
-    handlers.clear();
-    dbHolder.db = setupTestDb();
     registerConnectionHandlers('/tmp/test-data');
   });
 

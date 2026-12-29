@@ -65,11 +65,6 @@ const TRUNCATED = '\n……（内容已截断，可调用 brain_prepare / brain_
 export function formatCodexRestoredContext(result: PrepareOutput): string {
   const data = formatBriefContext(result).replace(/<\/?tidemind_saved_memory\s*>/gi,
     tag => tag.replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
-  let budget = CODEX_RESTORED_CONTEXT_LIMIT - RESTORE_PREFIX.length - RESTORE_SUFFIX.length;
-  // Do not split a UTF-16 surrogate pair at the hard truncation boundary.
-  if (data.length > budget) {
-    const last = data.charCodeAt(budget - TRUNCATED.length - 1);
-    if (last >= 0xD800 && last <= 0xDBFF) budget -= 1;
-  }
+  const budget = CODEX_RESTORED_CONTEXT_LIMIT - RESTORE_PREFIX.length - RESTORE_SUFFIX.length;
   return RESTORE_PREFIX + truncateAtParagraph(data, budget, TRUNCATED) + RESTORE_SUFFIX;
 }

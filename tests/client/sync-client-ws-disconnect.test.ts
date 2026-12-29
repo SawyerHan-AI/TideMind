@@ -102,3 +102,18 @@ describe('F2 — disconnectWebSocket removes listeners before close', () => {
     expect((client as unknown as { ws: unknown }).ws).toBeNull();
   });
 });
+
+it('handles the delayed error emitted by ws when stopped during the handshake', () => {
+  const db = setupTestDb()
+  const client = new CloudSyncClient(db)
+  const socket = Object.assign(new EventEmitter(), { readyState: 0, close: vi.fn() })
+  const internals = client as unknown as { ws: typeof socket | null; wsReconnectTimer: unknown }
+  internals.ws = socket
+  try {
+    client.stop()
+    expect(socket.close).toHaveBeenCalledTimes(1)
+    expect(() => socket.emit('error', new Error('WebSocket was closed before the connection was established'))).not.toThrow()
+    expect(internals.ws).toBeNull()
+    expect(internals.wsReconnectTimer).toBeNull()
+  } finally { db.close() }
+})

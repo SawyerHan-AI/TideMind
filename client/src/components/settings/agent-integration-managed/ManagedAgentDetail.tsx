@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ChevronDown,
@@ -20,7 +20,6 @@ import type {
   AgentIntegrationCircuitResetPreviewDto,
   AgentIntegrationCodexTrustReviewDto,
   AgentIntegrationCodexTrustResultDto,
-  AgentIntegrationDetailDto,
   AgentIntegrationGuidedRemovalResultDto,
   AgentIntegrationGuidedRemovalReviewDto,
   AgentIntegrationPlanPreviewDto,
@@ -124,11 +123,18 @@ export function ManagedAgentDetail({
     const timer = window.setTimeout(refetch, 2_000)
     return () => window.clearTimeout(timer)
   }, [detail, sourceTaskState, refetch])
-  const [technical, setTechnical] = useState<AgentIntegrationDetailDto['technical'] | null>(null)
   const [technicalOpen, setTechnicalOpen] = useState(false)
+  const technicalTarget = technicalOpen && detail?.installation.id === installationId ? detail : null
+  const fetchTechnical = useCallback(async () => technicalTarget
+    ? (await agentIntegrationsApi().detail(technicalTarget.installation.id, true)).technical ?? null
+    : null, [technicalTarget])
+  const { data: technical, loading: technicalLoading, error: technicalError } = useIPC(fetchTechnical)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [sourceRetry, setSourceRetry] = useState<{ installationId: string; result: AgentIntegrationSourceRetryDto } | null>(null)
+  const [sourceRetry, setSourceRetry] = useState<AgentIntegrationSourceRetryDto | null>(null)
+  useEffect(() => {
+    setSourceRetry(null)
+  }, [sourceTaskState, detail?.installation.sourceVerification?.state, detail?.installation.version])
   const [confirmPauseInstallationId, setConfirmPauseInstallationId] = useState<string | null>(null)
   const [legacyCandidates,setLegacyCandidates]=useState<{agentId:string;name:string}[]>([])
   const [legacySelected,setLegacySelected]=useState('')
@@ -155,13 +161,11 @@ export function ManagedAgentDetail({
     })
   }, [t])
   const detailPanelRef = useRef<HTMLDivElement>(null)
-  const technicalRequestSequence = useRef(0)
   const actionRequestSequence = useRef(0)
   const pendingTabFocusInstallationId = useRef<string | null>(null)
-  const activeInstallationId = useRef(installationId)
+  const activeInstallationId = useRef<string | null>(installationId)
   const installationSnapshotState = JSON.stringify(snapshot.installations.find(item => item.id === installationId))
   const detailSnapshotRef = useRef({ id: installationId, state: installationSnapshotState })
-  activeInstallationId.current = installationId
   const acknowledgedInstallations = useRef(new Set<string>())
   const acknowledgingInstallations = useRef(new Set<string>())
 
@@ -170,11 +174,10 @@ export function ManagedAgentDetail({
     requestAnimationFrame(() => backRef.current?.focus())
   }, [focusBackButton])
 
-  useEffect(() => {
-    technicalRequestSequence.current += 1
-    actionRequestSequence.current += 1
-    setTechnical(null)
+  useLayoutEffect(() => {
+    activeInstallationId.current = installationId
     setTechnicalOpen(false)
+    setSourceRetry(null)
     setLegacyCandidates([])
     setLegacySelected('')
     setLegacyPreview(null)
@@ -188,6 +191,10 @@ export function ManagedAgentDetail({
     setActionError(null)
     setConfirmPauseInstallationId(null)
     setBusyAction(null)
+    return () => {
+      activeInstallationId.current = null
+      actionRequestSequence.current += 1
+    }
   }, [installationId])
 
   useEffect(() => {
@@ -310,25 +317,22 @@ export function ManagedAgentDetail({
   const nativeTrustKnown = family.connection?.shared
     ? canReuseSharedHostRecognition(hostLifecycle, sharedLifecycle)
     : hasHostRecognition(hostLifecycle)
-  const currentRequiredActions = detail.requiredUserActionDetails?.filter(action => action.kind !== 'codex_hook_trust' || (installation.manageable && hostLifecycle?.state === 'confirmation_required' && !nativeTrustKnown)) ?? []
+  const currentRequiredActions = historyOnly ? [] : detail.requiredUserActionDetails?.filter(action =>
+    action.kind !== 'codex_hook_trust' || (installation.manageable && hostLifecycle?.state === 'confirmation_required' && !nativeTrustKnown),
+  ) ?? []
 
-  const doAction = async (name: string, action: () => Promise<unknown>) => {
-    const targetInstallationId = installation.id
+  const doAction = async (name: string, action: (isCurrent: () => boolean) => Promise<unknown>) => {
     const requestSequence = ++actionRequestSequence.current
+    const isCurrent = () => activeInstallationId.current === installation.id && actionRequestSequence.current === requestSequence
     setBusyAction(name)
     setActionError(null)
     try {
-      await action()
-      if (activeInstallationId.current === targetInstallationId
-        && actionRequestSequence.current === requestSequence) refreshAfterAction()
+      await action(isCurrent)
+      if (isCurrent()) refreshAfterAction()
     } catch (actionFailure) {
-      if (activeInstallationId.current === targetInstallationId
-        && actionRequestSequence.current === requestSequence) {
-        setActionError(actionFailure instanceof Error ? actionFailure.message : t('agent.managed.unknownError'))
-      }
+      if (isCurrent()) setActionError(actionFailure instanceof Error ? actionFailure.message : t('agent.managed.unknownError'))
     } finally {
-      if (activeInstallationId.current === targetInstallationId
-        && actionRequestSequence.current === requestSequence) setBusyAction(null)
+      if (isCurrent()) setBusyAction(null)
     }
   }
 
@@ -424,26 +428,6 @@ export function ManagedAgentDetail({
     }
   }
 
-  const loadTechnical = async () => {
-    const next = !technicalOpen
-    setTechnicalOpen(next)
-    if (!next || technical) return
-    const requestSequence = ++technicalRequestSequence.current
-    setBusyAction('technical')
-    try {
-      const technicalDetail = await agentIntegrationsApi().detail(installation.id, true)
-      if (technicalRequestSequence.current === requestSequence) {
-        setTechnical(technicalDetail.technical ?? null)
-      }
-    } catch (technicalError) {
-      if (technicalRequestSequence.current === requestSequence) {
-        setActionError(technicalError instanceof Error ? technicalError.message : t('agent.managed.unknownError'))
-      }
-    } finally {
-      if (technicalRequestSequence.current === requestSequence) setBusyAction(null)
-    }
-  }
-
   const reviewCodexTrust = async () => {
     const targetInstallationId = installation.id
     const requestSequence = ++actionRequestSequence.current
@@ -484,6 +468,9 @@ export function ManagedAgentDetail({
     } catch (confirmError) {
       if (activeInstallationId.current === targetInstallationId
         && actionRequestSequence.current === requestSequence) {
+        // A rejected hash can no longer be relied on. Offer a fresh review.
+        setCodexTrustReview(null)
+        setCodexTrustResult(null)
         setActionError(confirmError instanceof Error ? confirmError.message : t('agent.managed.unknownError'))
       }
     } finally {
@@ -966,19 +953,20 @@ export function ManagedAgentDetail({
                   <button type="button" data-source-check-retry
                     disabled={busyAction !== null || sourceTaskState === 'checking' || sourceTaskState === 'queued'}
                     className="mt-2 rounded border border-white/10 px-2 py-1 text-xs text-indigo-300 hover:bg-white/5 disabled:opacity-50"
-                    onClick={() => void doAction('retry-source', async () => {
+                    onClick={() => void doAction('retry-source', async isCurrent => {
                       const result = await agentIntegrationsApi().retrySourceCheck(installation.id)
-                      if (activeInstallationId.current === installation.id) setSourceRetry({ installationId: installation.id, result })
+                      if (isCurrent()) setSourceRetry(result)
                     })}>
                     {t('agent.managed.sourceVerification.retry')}
                   </button>
                 )}
-                {sourceRetry?.installationId === installation.id && (
+                {sourceRetry && installation.sourceVerification.state === 'pending'
+                  && (!sourceTaskState || (sourceTaskState === 'unavailable' && sourceRetry.status === 'throttled')) && (
                   <p className="mt-1 text-gray-400" role="status">
                     {t(`agent.managed.sourceVerification.${({
                       started: 'requested', in_progress: 'checking', throttled: 'retryAt', unsupported: 'unsupported',
                       not_needed: 'states.trusted', stopped: 'unavailable', unavailable: 'unavailable',
-                    } as const)[sourceRetry.result.status]}`, { time: sourceRetry.result.retryAt ? new Date(sourceRetry.result.retryAt).toLocaleTimeString() : '' })}
+                    } as const)[sourceRetry.status]}`, { time: sourceRetry.retryAt ? new Date(sourceRetry.retryAt).toLocaleTimeString() : '' })}
                   </p>
                 )}
               </div>
@@ -1132,10 +1120,11 @@ export function ManagedAgentDetail({
                 type="button"
                 disabled={busyAction !== null}
                 onClick={() => installation.automaticConnectionEnabled
-                  ? void doAction('reconnect-automatic', async () => {
+                  ? void doAction('reconnect-automatic', async isCurrent => {
                     const result = await agentIntegrationsApi().reconnectAutomaticInstallation(installation.id)
-                    if (!result) {
+                    if (!result && isCurrent()) {
                       const latest = await agentIntegrationsApi().snapshot()
+                      if (!isCurrent()) return
                       if (latest.installations.find(item => item.id === installation.id)?.statusReason === 'native_permission_required') {
                         onReconnect(installation.id)
                         return
@@ -1192,7 +1181,7 @@ export function ManagedAgentDetail({
         <section>
           <button
             type="button"
-            onClick={() => void loadTechnical()}
+            onClick={() => setTechnicalOpen(open => !open)}
             aria-expanded={technicalOpen}
             className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-300"
           >
@@ -1201,8 +1190,10 @@ export function ManagedAgentDetail({
           </button>
           {technicalOpen && (
             <dl className="mt-2 space-y-1 rounded-lg border border-white/[0.06] bg-black/10 p-3 font-mono text-xs text-gray-400">
-              {busyAction === 'technical' ? (
+              {technicalLoading ? (
                 <div>{t('agent.managed.loading')}</div>
+              ) : technicalError ? (
+                <div role="alert" className="text-red-300">{technicalError}</div>
               ) : technical ? (
                 <>
                   <div><dt className="inline">host_variant: </dt><dd className="inline">{installation.hostVariant}</dd></div>

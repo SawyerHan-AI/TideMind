@@ -26,6 +26,12 @@ const aboutCheck = checks.find(c => c.file.includes('AboutSection'))!;
 const agentReleaseManifestCheck = checks.find(c => c.file.endsWith('agent-integration/release-manifest.ts'))!;
 const lockfileChecks = checks.filter(c => c.file.endsWith('package-lock.json'));
 
+it('binds the release acceptance policy to the current app, not an older upgrade source', () => {
+  const policy = checks.find(c => c.file.endsWith('agent-integration-host-acceptance-requirements.json'))!;
+  expect(policy.extract('{"appVersion":"0.2.105","upgradeFromAppVersions":["0.2.104"]}')).toBe('0.2.105');
+  expect(policy.extract('{"schemaVersion":4,"upgradeFromAppVersions":["0.2.104"]}')).toBeUndefined();
+});
+
 describe('check-version-sync: AboutSection extract regex (audit-5 F11)', () => {
   it('正确从 useState 解构行抽到版本号', () => {
     const src = `

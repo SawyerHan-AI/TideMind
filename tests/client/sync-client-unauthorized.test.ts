@@ -78,6 +78,23 @@ import { CloudSyncClient } from '../../client/electron/cloud/sync-client.js';
 describe('sync requests report a 401 from the cloud', () => {
   beforeEach(() => { noteUnauthorized.mockReset(); });
 
+  it('ignores a late version authorization failure from an already stopped client', async () => {
+    const db = setupTestDb();
+    const client = new CloudSyncClient(db);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      client.stop();
+      return new Response(null, { status: 401 });
+    });
+    try {
+      const internals = client as unknown as { refreshGenerationAnchor(token: string): Promise<unknown> };
+      await internals.refreshGenerationAnchor('fixture');
+      expect(noteUnauthorized).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      db.close();
+    }
+  });
+
   it.each([
     [401, true],
     [403, false],
@@ -139,8 +156,8 @@ describe('sync channel closed for an auth failure', () => {
 describe('a reconcile that stays unfinished does not make the UI reload every round', () => {
   type Internals = {
     pullChanges: () => Promise<number>; retryDeadLetters: () => Promise<void>;
-    refreshGenerationAnchor: () => Promise<{ version: number }>; maybeTriggerReconcile: () => Promise<boolean>;
-    emitDataChanged: (changed?: boolean) => void; pullDrained: boolean; reconcileChangedData: boolean;
+    refreshGenerationAnchor: () => Promise<{ version: number }>; maybeTriggerReconcile: () => Promise<{ complete: boolean; changed: boolean }>;
+    emitDataChanged: (changed?: boolean) => void; pullDrained: boolean;
   };
   async function round(changed: boolean) {
     const client = new CloudSyncClient(setupTestDb());
@@ -149,7 +166,7 @@ describe('a reconcile that stays unfinished does not make the UI reload every ro
     internals.pullChanges = async () => { internals.pullDrained = true; return 0; };
     internals.retryDeadLetters = async () => {};
     internals.refreshGenerationAnchor = async () => ({ version: 0 });
-    internals.maybeTriggerReconcile = async () => { internals.reconcileChangedData = changed; return false; };
+    internals.maybeTriggerReconcile = async () => ({ complete: false, changed });
     internals.emitDataChanged = (c = true) => { emitted.push(c); };
     await client.syncOnce();
     client.stop();

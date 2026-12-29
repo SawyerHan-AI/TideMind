@@ -34,4 +34,9 @@ describe('Claude CLI parser', () => {
       expect.objectContaining({ kind: 'quota', message: 'Claude CLI failed with exit code 1' }),
     );
   });
+
+  it('distinguishes a temporary rate limit from exhausted account quota', () => {
+    expect(() => parseClaudeResult('', 'default', 1, 'HTTP 429: rate limit exceeded'))
+      .toThrowError(expect.objectContaining({ kind: 'rate_limit', options: { needsUserAction: false } }));
+  });
 });

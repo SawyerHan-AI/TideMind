@@ -1,4 +1,6 @@
 import { ipcMain } from 'electron'
+import { getConfigSourcePath } from '@server/config.js'
+import type { AppConfig } from '@server/types.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -202,109 +204,59 @@ export async function probeOllama(url: string): Promise<ProbeResult> {
 // ============================================================
 
 export function registerHealthHandlers(dataDir: string): void {
-  ipcMain.handle('health:ollama', async () => {
-    let url = 'http://localhost:11434'
-    let isOllamaUsed = false
-    const configPath = path.join(dataDir, 'config.toml')
-    if (fs.existsSync(configPath)) {
-      try {
-        const config = parseToml(fs.readFileSync(configPath, 'utf-8')) as any
-        if (config.ollama?.url) url = config.ollama.url
-        isOllamaUsed = config.embedding?.provider === 'ollama'
-      } catch {}
+  const configPath = getConfigSourcePath()
+  const credPath = path.join(dataDir, 'vertex-credentials.json')
+  // 旧探针各自有默认值，按请求读取当前入口的原始设置，避免污染服务端缓存。
+  function readConfig(): Partial<AppConfig> {
+    try {
+      return fs.existsSync(configPath) ? parseToml(fs.readFileSync(configPath, 'utf8')) as Partial<AppConfig> : {}
+    } catch {
+      return {}
     }
-    if (!isOllamaUsed) return null
-    const result = await probeOllama(url)
+  }
+  function vertexProject(config: Partial<AppConfig>): string {
+    if (config.vertex?.project_id) return config.vertex.project_id
+    if (!fs.existsSync(credPath)) return ''
+    try {
+      const credential = JSON.parse(fs.readFileSync(credPath, 'utf8'))
+      return typeof credential?.project_id === 'string' ? credential.project_id : ''
+    } catch {
+      return ''
+    }
+  }
+  const anthropicKey = () => readConfig().anthropic?.api_key || process.env.ANTHROPIC_API_KEY || ''
+
+  ipcMain.handle('health:ollama', async () => {
+    const config = readConfig()
+    if (config.embedding?.provider !== 'ollama') return null
+    const result = await probeOllama(config.ollama?.url || 'http://localhost:11434')
     return result.online ? { online: true, models: result.models } : { online: false }
   })
 
-  ipcMain.handle('health:anthropic-models', async () => {
-    let apiKey = process.env.ANTHROPIC_API_KEY ?? ''
-    const configPath = path.join(dataDir, 'config.toml')
-    if (fs.existsSync(configPath)) {
-      try {
-        const config = parseToml(fs.readFileSync(configPath, 'utf-8')) as any
-        if (config.anthropic?.api_key) apiKey = config.anthropic.api_key
-      } catch {}
-    }
-    return await probeAnthropic(apiKey)
-  })
+  ipcMain.handle('health:anthropic-models', () => probeAnthropic(anthropicKey()))
 
   ipcMain.handle('health:vertex', () => {
-    const credPath = path.join(dataDir, 'vertex-credentials.json')
-    const configPath2 = path.join(dataDir, 'config.toml')
-
-    let projectId = ''
-    let region = 'global'
-    if (fs.existsSync(configPath2)) {
-      try {
-        const cfg = parseToml(fs.readFileSync(configPath2, 'utf-8')) as any
-        if (cfg.vertex?.project_id) projectId = cfg.vertex.project_id
-        if (cfg.vertex?.region) region = cfg.vertex.region
-      } catch {}
-    }
-
+    const config = readConfig()
+    const projectId = vertexProject(config)
+    const region = config.vertex?.region || 'global'
     const hasCredentials = fs.existsSync(credPath)
-    // 如果 config 中没有 projectId，尝试从凭证文件中读取
-    if (!projectId && hasCredentials) {
-      try {
-        const cred = JSON.parse(fs.readFileSync(credPath, 'utf-8'))
-        if (cred.project_id) projectId = cred.project_id
-      } catch {}
-    }
-    const configured = hasCredentials && !!projectId
-    return { configured, projectId, region, hasCredentials }
+    return { configured: hasCredentials && !!projectId, projectId, region, hasCredentials }
   })
 
   // Vertex AI 没有"列出可用 partner models"的 API，只能通过探测法检测
-  ipcMain.handle('health:vertex-models', async () => {
-    const credPath = path.join(dataDir, 'vertex-credentials.json')
-    const configPath3 = path.join(dataDir, 'config.toml')
-    let configRegion = 'us-east5'
-    let projectId = ''
-    if (fs.existsSync(configPath3)) {
-      try {
-        const cfg = parseToml(fs.readFileSync(configPath3, 'utf-8')) as any
-        if (cfg.vertex?.region) configRegion = cfg.vertex.region
-        if (cfg.vertex?.project_id) projectId = cfg.vertex.project_id
-      } catch {}
-    }
-    if (!projectId) {
-      try {
-        const cred = JSON.parse(fs.readFileSync(credPath, 'utf-8'))
-        if (cred.project_id) projectId = cred.project_id
-      } catch {}
-    }
-    return await probeVertex(projectId, configRegion, credPath)
+  ipcMain.handle('health:vertex-models', () => {
+    const config = readConfig()
+    return probeVertex(vertexProject(config), config.vertex?.region || 'us-east5', credPath)
   })
 
   ipcMain.handle('health:gemini-embedding', async () => {
-    const configPath4 = path.join(dataDir, 'config.toml')
-    let useVertex = true
-    let geminiApiKey = ''
-    let region = 'us-central1'
-    let projectId = ''
-
-    if (fs.existsSync(configPath4)) {
-      try {
-        const cfg = parseToml(fs.readFileSync(configPath4, 'utf-8')) as any
-        useVertex = cfg.embedding?.provider === 'vertex' || (cfg.embedding?.provider == null)
-        geminiApiKey = cfg.gemini?.api_key ?? ''
-        const r = cfg.vertex?.region ?? 'us-central1'
-        region = r === 'global' ? 'us-central1' : r
-        projectId = cfg.vertex?.project_id ?? ''
-      } catch {}
-    }
-
-    if (useVertex) {
-      const credPath = path.join(dataDir, 'vertex-credentials.json')
+    const config = readConfig()
+    const geminiApiKey = config.gemini?.api_key ?? ''
+    if ((config.embedding?.provider ?? 'vertex') === 'vertex') {
+      const location = config.vertex?.region ?? 'us-central1'
+      const region = location === 'global' ? 'us-central1' : location
       if (!fs.existsSync(credPath)) return { online: false, error: '未上传 Vertex AI 凭证' }
-      if (!projectId) {
-        try {
-          const cred = JSON.parse(fs.readFileSync(credPath, 'utf-8'))
-          projectId = cred.project_id ?? ''
-        } catch {}
-      }
+      const projectId = vertexProject(config)
       if (!projectId) return { online: false, error: '无 Project ID' }
 
       try {
@@ -345,42 +297,12 @@ export function registerHealthHandlers(dataDir: string): void {
     }
   })
 
-  ipcMain.handle('health:anthropic', () => {
-    const configPath = path.join(dataDir, 'config.toml')
-    let apiKey = process.env.ANTHROPIC_API_KEY ?? ''
-
-    if (fs.existsSync(configPath)) {
-      try {
-        const config = parseToml(fs.readFileSync(configPath, 'utf-8')) as any
-        if (config.anthropic?.api_key) apiKey = config.anthropic.api_key
-      } catch {}
-    }
-
-    return { configured: !!apiKey }
-  })
-
-  ipcMain.handle('health:gemini-models', async () => {
-    const configPath = path.join(dataDir, 'config.toml')
-    let apiKey = ''
-    if (fs.existsSync(configPath)) {
-      try {
-        const cfg = parseToml(fs.readFileSync(configPath, 'utf-8')) as any
-        apiKey = cfg.gemini?.api_key ?? ''
-      } catch {}
-    }
-    return await probeGemini(apiKey)
-  })
+  ipcMain.handle('health:anthropic', () => ({ configured: !!anthropicKey() }))
+  ipcMain.handle('health:gemini-models', () => probeGemini(readConfig().gemini?.api_key ?? ''))
 
   ipcMain.handle('health:logseq', async () => {
-    const configPath = path.join(dataDir, 'config.toml')
-    let watchPath = ''
-    if (fs.existsSync(configPath)) {
-      try {
-        const config = parseToml(fs.readFileSync(configPath, 'utf-8')) as any
-        watchPath = config.sources?.logseq?.path ?? ''
-      } catch {}
-    }
-    if (!watchPath) return { accessible: false, fileCount: 0, path: '' }
+    const watchPath = readConfig().sources?.logseq?.path
+    if (typeof watchPath !== 'string' || !watchPath) return { accessible: false, fileCount: 0, path: '' }
     // 锚定正则:只展开开头的 `~`,不替换路径中间的 `~`(与 _schemas.ts 一致)。
     const resolved = watchPath.replace(/^~(?=$|\/)/, os.homedir())
     if (!fs.existsSync(resolved)) return { accessible: false, fileCount: 0, path: resolved }
@@ -395,15 +317,8 @@ export function registerHealthHandlers(dataDir: string): void {
   })
 
   ipcMain.handle('health:obsidian', async () => {
-    const configPath = path.join(dataDir, 'config.toml')
-    let watchPath = ''
-    if (fs.existsSync(configPath)) {
-      try {
-        const config = parseToml(fs.readFileSync(configPath, 'utf-8')) as any
-        watchPath = config.sources?.obsidian?.path ?? ''
-      } catch {}
-    }
-    if (!watchPath) return { accessible: false, fileCount: 0, path: '' }
+    const watchPath = readConfig().sources?.obsidian?.path
+    if (typeof watchPath !== 'string' || !watchPath) return { accessible: false, fileCount: 0, path: '' }
     // 锚定正则:只展开开头的 `~`,不替换路径中间的 `~`(与 _schemas.ts 一致)。
     const resolved = watchPath.replace(/^~(?=$|\/)/, os.homedir())
     if (!fs.existsSync(resolved)) return { accessible: false, fileCount: 0, path: resolved }

@@ -26,7 +26,7 @@ export function InitializingSourceCard({
   const [totalFiles, setTotalFiles] = useState<number | null>(null)
   const [syncedFiles, setSyncedFiles] = useState<number>(0)
 
-  const { snapshot, uiState, aborting, discarding, start, abort, discard } = useInitSession(
+  const { snapshot, uiState, aborting, canStart, canDiscard, actionError, loadError, start, abort, discard, refresh } = useInitSession(
     source.id,
     {
       onTerminal: (snap: NoteSourceInitSnapshot) => {
@@ -61,15 +61,24 @@ export function InitializingSourceCard({
 
   const handleDiscard = async () => {
     if (!confirm(t('noteSync.init.discardConfirm'))) return
-    await discard()
-    onRefetch()
+    if (await discard()) onRefetch()
   }
 
   // ─────────────────────────────────────────────────────────────
   // UI 状态映射（设计文档第八章）
   // ─────────────────────────────────────────────────────────────
 
+  const feedback = actionError && <p role="alert" className="text-xs text-red-400">{t('common:errors.unexpectedError')}</p>
+
   // loading：mount 后第一次 fetch 中
+  if (uiState === 'loading' && loadError) {
+    return (
+      <div role="alert" className="flex gap-2 text-xs text-red-400">
+        {source.name} · {t('common:errors.unexpectedError')}
+        <button onClick={refresh} className="underline">{t('common:errors.retry')}</button>
+      </div>
+    )
+  }
   if (uiState === 'loading') {
     return (
       <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-4 space-y-3">
@@ -115,9 +124,10 @@ export function InitializingSourceCard({
             />
           ))}
         </div>
+        {feedback}
         <button
           onClick={abort}
-          disabled={aborting}
+          disabled={aborting || !snapshot.canAbort}
           className="w-full py-1.5 bg-red-600/20 hover:bg-red-600/30 text-red-400 text-xs rounded-lg transition-colors disabled:opacity-50"
         >
           {aborting ? t('noteSync.wizard.aborting') : t('noteSync.wizard.abort')}
@@ -164,9 +174,10 @@ export function InitializingSourceCard({
             </div>
           </>
         )}
+        {feedback}
         <div className="flex items-center gap-3 pt-1">
           <button
-            onClick={start}
+            onClick={start} disabled={!canStart}
             className="flex items-center gap-2 px-4 py-2 text-xs bg-indigo-500 hover:bg-indigo-400 text-white rounded-lg transition-colors"
           >
             <Play size={12} />
@@ -174,7 +185,7 @@ export function InitializingSourceCard({
           </button>
           <button
             onClick={handleDiscard}
-            disabled={discarding}
+            disabled={!canDiscard}
             className="flex items-center gap-2 px-3 py-2 text-xs text-gray-500 hover:text-red-400 transition-colors disabled:opacity-50"
           >
             <Trash2 size={12} />
@@ -195,9 +206,10 @@ export function InitializingSourceCard({
           <span className="text-[10px] text-red-400">{t('noteSync.wizard.initFailed')}</span>
         </div>
         {snapshot.error && <div className="text-xs text-red-300">{snapshot.error}</div>}
+        {feedback}
         <div className="flex items-center gap-3 pt-1">
           <button
-            onClick={start}
+            onClick={start} disabled={!canStart}
             className="flex items-center gap-2 px-3 py-1.5 text-xs bg-white/5 hover:bg-white/10 rounded-lg text-gray-300 transition-colors"
           >
             <RefreshCw size={12} />
@@ -205,7 +217,7 @@ export function InitializingSourceCard({
           </button>
           <button
             onClick={handleDiscard}
-            disabled={discarding}
+            disabled={!canDiscard}
             className="flex items-center gap-2 px-3 py-2 text-xs text-gray-500 hover:text-red-400 transition-colors disabled:opacity-50"
           >
             <Trash2 size={12} />
@@ -265,9 +277,10 @@ export function InitializingSourceCard({
           </div>
         </>
       )}
+      {feedback}
       <div className="flex items-center gap-3 pt-1">
         <button
-          onClick={start}
+          onClick={start} disabled={!canStart}
           className="flex items-center gap-2 px-4 py-2 text-xs bg-indigo-500 hover:bg-indigo-400 text-white rounded-lg transition-colors"
         >
           <Play size={12} />
@@ -275,7 +288,7 @@ export function InitializingSourceCard({
         </button>
         <button
           onClick={handleDiscard}
-          disabled={discarding}
+          disabled={!canDiscard}
           className="flex items-center gap-2 px-3 py-2 text-xs text-gray-500 hover:text-red-400 transition-colors disabled:opacity-50"
         >
           <Trash2 size={12} />

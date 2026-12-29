@@ -183,15 +183,12 @@ describe('archiveNode', () => {
   it('should report false and preserve the row when the node is already archived', () => {
     const node = seedNode(db);
     expect(archiveNode(db, node.id)).toBe(true);
-    const before = getNode(db, node.id)!;
+    const before = getNode(db, node.id);
+    // SQLite 的完整行还含有跨仓库投影未声明的 updated。
+    expect(before).toMatchObject({ archived: 1, heat: expect.any(Number), edit_seq: expect.any(Number), updated: expect.any(String) });
 
     expect(archiveNode(db, node.id)).toBe(false);
-    expect(getNode(db, node.id)).toMatchObject({
-      archived: before.archived,
-      heat: before.heat,
-      edit_seq: before.edit_seq,
-      updated: before.updated,
-    });
+    expect(getNode(db, node.id)).toStrictEqual(before);
   });
 
   it('should make archived node disappear from default UI filters (archived=0 gate)', () => {
@@ -225,6 +222,30 @@ describe('bumpHeat', () => {
 // ===== listNodes =====
 
 describe('listNodes', () => {
+  it('checks exact JSON tag membership, including escaped characters and damaged rows', () => {
+    const tags = ['Case', 'x%_', 'a"b\\c'];
+    const match = seedNode(db, { tags });
+    seedNode(db, { tags: ['case', ...tags.slice(1)] });
+    seedNode(db, { tags: ['Case', 'xAB', tags[2]] });
+    for (const raw of ['not JSON', '"Case"', '{"0":"Case"}', '{"tag":"Case"}']) {
+      const other = seedNode(db);
+      db.prepare('UPDATE nodes SET tags=? WHERE id=?').run(raw, other.id);
+    }
+    expect(listNodes(db, { tags: [...tags, tags[0]] }).map(n => n.id)).toEqual([match.id]);
+    expect(listNodes(db, { tags: ['Case'] })).toHaveLength(2);
+    db.prepare('UPDATE nodes SET tags=? WHERE id=?').run('["\\u0061\\u0062"]', match.id);
+    expect(listNodes(db, { tags: ['ab'] }).map(n => n.id)).toEqual([match.id]);
+  });
+
+  it('filters the meta flag before LIMIT and leaves omitted filters unchanged', () => {
+    const note = seedNode(db, { heat: 0.3 });
+    const meta = seedNode(db, { type: 'meta', heat: 1 });
+    const page = { orderBy: 'heat DESC', limit: 1 };
+    expect(listNodes(db, page)[0].id).toBe(meta.id);
+    expect(listNodes(db, { ...page, is_meta: false })[0].id).toBe(note.id);
+    expect(listNodes(db, { is_meta: true }).map(n => n.id)).toEqual([meta.id]);
+  });
+
   it('should filter by type', () => {
     seedNode(db, { type: 'fact', content: 'fact-1' });
     seedNode(db, { type: 'idea', content: 'idea-1' });
@@ -410,4 +431,22 @@ describe('updated field bumping', () => {
     const after = rawUpdated(node.id)!;
     expect(after > before).toBe(true);
   });
+});
+
+it('清空正文也要保存可恢复版本', () => {
+  const node = seedNode(db, { content: 'keep in history' });
+  updateNode(db, node.id, { content: '' });
+  expect(getNode(db, node.id)).toMatchObject({ content: '', version: 2, edit_seq: 2 });
+  expect(db.prepare('SELECT version, content FROM node_versions WHERE node_id=?').get(node.id))
+    .toEqual({ version: 1, content: 'keep in history' });
+});
+
+it('does not reheat an archived memory and keeps pre-edit-sequence archive history monotonic', () => {
+  const node = createNode(db, { content: 'archived fixture' });
+  db.prepare('UPDATE nodes SET edit_seq=0,version=7 WHERE id=?').run(node.id);
+  archiveNode(db, node.id);
+  const archived = getNode(db, node.id)!;
+  bumpHeat(db, node.id, 0.6);
+  expect(getNode(db, node.id)).toEqual(archived);
+  expect(archived.edit_seq).toBe(8);
 });

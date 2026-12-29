@@ -92,13 +92,14 @@ export function useAddNoteSourceConnection(step: number) {
   }, [])
 
   const selectFolderAndTest = useCallback(async () => {
-    const folder = await window.api.config.selectFolder()
-    if (!folder) return
     const seq = ++requestSeqRef.current
-    setSelectedPath(folder)
-    setTestResult(null)
-    setTesting(true)
+    setTesting(false)
     try {
+      const folder = await window.api.config.selectFolder()
+      if (!folder || requestSeqRef.current !== seq) return
+      setSelectedPath(folder)
+      setTestResult(null)
+      setTesting(true)
       const result = await window.api.noteSources.test(toolType, folder)
       if (requestSeqRef.current !== seq) return
       setTestResult(result)
@@ -113,18 +114,22 @@ export function useAddNoteSourceConnection(step: number) {
   const setNotionToken = useCallback((token: string) => {
     const value = token.trim()
     requestSeqRef.current += 1
-    setSelectedPath(value.startsWith('notion://') ? value : `notion://${value}`)
+    setSelectedPath(value.replace(/^notion:\/\//, ''))
+    setTesting(false)
     setTestResult(null)
   }, [])
 
   const testNotionToken = useCallback(async () => {
+    if (!selectedPath) return
     const seq = ++requestSeqRef.current
     setTesting(true)
     setTestResult(null)
     try {
-      const result = await window.api.noteSources.test('notion', selectedPath)
+      const result = await window.api.noteSources.test('notion', `notion://${selectedPath}`)
       if (requestSeqRef.current !== seq) return
       setTestResult(result)
+    } catch {
+      if (requestSeqRef.current === seq) setTestResult({ accessible: false, fileCount: 0 })
     } finally {
       if (requestSeqRef.current === seq) setTesting(false)
     }
@@ -142,7 +147,7 @@ export function useAddNoteSourceConnection(step: number) {
       const accountsParam = Array.from(selectedAccountZpks).join(',')
       return `${permissionResult.path}?accounts=${accountsParam}`
     }
-    return selectedPath
+    return toolType === 'notion' ? `notion://${selectedPath}` : selectedPath
   }, [permissionResult, selectedAccountZpks, selectedPath, toolType])
 
   return {

@@ -175,3 +175,18 @@ describe('tag-promote title/content 分离', () => {
     expect(result.linksCreated).toBe(3);
   });
 });
+
+it('标签定义返回前发生的正文编辑和用户撤销引用不会丢失', async () => {
+  const edited = seedNode(db, { tags: ['topic'], content: 'note' });
+  seedNode(db, { tags: ['topic'], content: 'note two' });
+  seedNode(db, { tags: ['topic'], content: 'note three' });
+  vi.mocked(callLLM).mockImplementationOnce(async () => {
+    expect(db.inTransaction).toBe(false);
+    db.prepare("UPDATE nodes SET content='user definition', edit_seq=edit_seq+1 WHERE is_tag=1").run();
+    db.prepare("UPDATE nodes SET tags='[]', edit_seq=edit_seq+1 WHERE id=?").run(edited.id);
+    return 'obsolete definition';
+  });
+  await promoteFrequentTags(db);
+  expect(db.prepare('SELECT content FROM nodes WHERE is_tag=1').pluck().get()).toBe('user definition');
+  expect(db.prepare('SELECT 1 FROM links WHERE from_id=?').get(edited.id)).toBeUndefined();
+});

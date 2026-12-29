@@ -62,22 +62,20 @@ export interface CloudAuth {
 }
 
 let cachedAuth: CloudAuth | null = null;
-let pendingOAuthState: string | null = null;
 /**
  * 迁移逻辑单次保护。`initAuth()` 理论上只在 Electron 主进程启动时调用一次,
  * 但加这个 boolean 防御 hot-reload / 测试场景下的二次调用——避免出现"两次最后弹窗"。
  */
 let migrationRan = false;
 /**
- * PKCE verifier for the current in-flight OAuth. 与 pendingOAuthState 一对一关联。
- * 流程开始(getLoginUrl / getRegisterUrl)时生成并存内存;handleOAuthCallback
- * 成功或失败(state 不匹配)后清空,one-time use。
+ * state、PKCE verifier 与登录尝试一一对应。只有匹配的回调才能消费这一组信息。
+ * 新的登录或登出会废弃旧尝试，包括已经在换取令牌的请求。
  *
  * 为什么 verifier 只在内存:PKCE 的全部价值在于"verifier 不离开设备"。
  * 即便 token 存 safeStorage 也没用——verifier 只在发起登录的那台机器、
  * 那次会话有效,重启 app 或 OAuth 超时后自动作废。
  */
-let pendingPkceVerifier: string | null = null;
+let pendingOAuth: { state: string; verifier: string; attempt: number } | null = null;
 
 // ---- Persistent storage ----
 
@@ -364,6 +362,13 @@ export function getCloudBaseUrl(): string {
 
 export function isLoggedIn(): boolean { return cachedAuth !== null; }
 
+let beforeSessionReplacement: (() => void) | null = null;
+
+/** 切换凭据前同步停止旧客户端，不能等登录调用方异步重启同步时才停。 */
+export function setBeforeSessionReplacement(listener: () => void): void {
+  beforeSessionReplacement = listener;
+}
+
 let authClearedListener: (() => void) | null = null;
 /** 登录凭据永久失效被动登出时的回调（不经过 cloud:logout）。 */
 export function setAuthClearedListener(listener: (() => void) | null): void {
@@ -407,15 +412,15 @@ function buildAuthUrl(kind: 'login' | 'register'): string {
   // P2-NEW-H: 连点两次 Login 时，第二次会无声覆盖第一次的 state/verifier —— 第一次
   // flow 回来做 CSRF 校验会失败。这里放弃第一次流是可接受的（用户意图就是新一次
   // 登录），仅记一条 warn 便于 ops 排查"登录一次失败" 的投诉。
-  if (pendingOAuthState !== null) {
+  if (pendingOAuth) {
     log.warn('in-progress OAuth flow overwritten by new buildAuthUrl call');
   }
-  pendingOAuthState = crypto.randomBytes(16).toString('hex');
+  const state = crypto.randomBytes(16).toString('hex');
   const pkce = generatePkce();
-  pendingPkceVerifier = pkce.verifier;
+  pendingOAuth = { state, verifier: pkce.verifier, attempt: ++loginAttempt };
   // state 必须嵌入 redirect URL 本身，而非作为登录页面的独立 query 参数——
   // 服务器只会把 redirect URL 原样传回，不会提取并转发外部的 state 参数
-  const redirect = `tidemind://auth/callback?state=${pendingOAuthState}`;
+  const redirect = `tidemind://auth/callback?state=${state}`;
   const params = new URLSearchParams({
     redirect,
     code_challenge: pkce.challenge,
@@ -451,21 +456,16 @@ export async function handleOAuthCallback(url: string): Promise<CloudAuth> {
 
   // CSRF validation: verify state parameter matches what we sent
   const callbackState = parsed.searchParams.get('state');
-  if (pendingOAuthState === null || callbackState !== pendingOAuthState) {
-    pendingOAuthState = null;
-    pendingPkceVerifier = null;
-    log.error('OAuth state mismatch — possible CSRF attack, ignoring callback');
+  if (!pendingOAuth || callbackState !== pendingOAuth.state) {
+    // 较早打开的浏览器页面可能晚到，拒绝该回调但保留当前页面的验证信息。
+    log.error('OAuth state mismatch — ignoring callback');
     throw new Error('OAuth state mismatch');
   }
-  pendingOAuthState = null;
-  // 保留 verifier 给 PKCE 交换用,但在两条路径结束前都会被清
-  const verifier = pendingPkceVerifier;
-  pendingPkceVerifier = null;
+  const { attempt, verifier } = pendingOAuth;
+  pendingOAuth = null;
 
   const base = getCloudBaseUrl();
-  let accessToken: string;
-  let refreshToken: string;
-  let expiresIn: number;
+  let tokens: unknown;
 
   const code = parsed.searchParams.get('code');
   if (code) {
@@ -489,10 +489,7 @@ export async function handleOAuthCallback(url: string): Promise<CloudAuth> {
       const body = await tokRes.json().catch(() => ({ error: `token exchange failed (${tokRes.status})` }));
       throw new Error(body.error_description || body.error || `token exchange failed (${tokRes.status})`);
     }
-    const data = await tokRes.json() as { access_token: string; refresh_token: string; expires_in: number };
-    accessToken = data.access_token;
-    refreshToken = data.refresh_token;
-    expiresIn = data.expires_in;
+    tokens = await tokRes.json();
   } else {
     // Legacy 路径:tokens 直接在 URL 里
     const at = parsed.searchParams.get('access_token');
@@ -501,49 +498,18 @@ export async function handleOAuthCallback(url: string): Promise<CloudAuth> {
       const error = parsed.searchParams.get('error') || 'Missing tokens in callback';
       throw new Error(error);
     }
-    accessToken = at;
-    refreshToken = rt;
-    expiresIn = parseInt(parsed.searchParams.get('expires_in') || '3600', 10);
+    tokens = { access_token: at, refresh_token: rt, expires_in: parsed.searchParams.get('expires_in') || '3600' };
   }
 
-  const thisSignIn = ++signInGeneration; // 新的一次登录:在途的旧刷新结果不得写入
-  cachedAuth = {
-    accessToken,
-    refreshToken,
-    userId: '',
-    email: '',
-    plan: null,
-    expiresAt: Date.now() + (expiresIn * 1000),
-    lastSyncedAt: null,
-  };
-
-  // Fetch user info
-  try {
-    const meRes = await fetch(`${base}/auth/me`, {
-      headers: { 'Authorization': `Bearer ${accessToken}` },
-      signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
-    });
-    // 期间又登录了一次(或已登出):这份用户信息属于上一次登录,不写入。
-    if (meRes.ok && cachedAuth && signInGeneration === thisSignIn) {
-      const body = await meRes.json() as { user: { id: string; email: string; plan?: string } };
-      cachedAuth.userId = body.user.id;
-      cachedAuth.email = body.user.email;
-      if (body.user.plan) cachedAuth.plan = body.user.plan;
-    } else if (!meRes.ok) {
-      log.warn(`/auth/me returned ${meRes.status}: ${await meRes.text().catch(() => '')}`);
-    }
-  } catch (err) {
-    log.warn(`/auth/me fetch failed: ${(err as Error).message}`);
-  }
-
-  saveAuthToDisk();
-  lastUnauthorizedReportAt = 0;
-  log.info(`logged in via OAuth callback as ${maskEmail(cachedAuth.email)} (pkce=${code ? 'yes' : 'no'})`);
-  return cachedAuth;
+  const auth = await finishLogin(attempt, base, tokens);
+  log.info(`logged in via OAuth callback as ${maskEmail(auth.email)} (pkce=${code ? 'yes' : 'no'})`);
+  return auth;
 }
 
 /** Login with email/password (direct API call, kept for backward compat) */
 export async function login(email: string, password: string): Promise<CloudAuth> {
+  const attempt = ++loginAttempt;
+  pendingOAuth = null;
   const base = getCloudBaseUrl();
   const res = await fetch(`${base}/auth/login`, {
     method: 'POST',
@@ -555,105 +521,150 @@ export async function login(email: string, password: string): Promise<CloudAuth>
     const err = await res.json().catch(() => ({ error: `Login failed (${res.status})` }));
     throw new Error(err.error ?? `Login failed (${res.status})`);
   }
-  const data = await res.json() as { access_token: string; refresh_token: string; expires_in: number; plan?: string };
-  const thisSignIn = ++signInGeneration; // 新的一次登录:在途的旧刷新结果不得写入
-  cachedAuth = {
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token,
-    userId: '',
-    email,
-    plan: data.plan ?? null,
-    expiresAt: Date.now() + (data.expires_in * 1000),
-    lastSyncedAt: null,
-  };
-  // Get user info
-  try {
-    const meRes = await fetch(`${base}/auth/me`, {
-      headers: { 'Authorization': `Bearer ${data.access_token}` },
-      signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
-    });
-    if (meRes.ok && cachedAuth && signInGeneration === thisSignIn) {
-      // /auth/me 返回 { user: { id, email, plan, ... } }（见 account-routes.ts:41）。
-      // 原代码读扁平 me.id / me.plan → 恒 undefined，userId 一直是空串、plan 不更新。
-      // 与 handleOAuthCallback 的解析保持一致。
-      const me = await meRes.json() as { user: { id: string; email: string; plan?: string } };
-      if (me.user?.id) cachedAuth.userId = me.user.id;
-      if (me.user?.email) cachedAuth.email = me.user.email;
-      if (me.user?.plan) cachedAuth.plan = me.user.plan;
-    }
-  } catch { /* ignore */ }
-
-  saveAuthToDisk();
-  lastUnauthorizedReportAt = 0;
+  const tokens: unknown = await res.json();
+  const auth = await finishLogin(attempt, base, tokens, email);
   log.info(`logged in as ${maskEmail(email)}`);
-  return cachedAuth;
+  return auth;
+}
+
+/** 2xx 也可能缺字段，不能把不完整的令牌对写进现有会话。 */
+function readTokens(value: unknown) {
+  const { access_token: accessToken, refresh_token: refreshToken, expires_in } = (value ?? {}) as Record<string, unknown>;
+  const seconds = typeof expires_in === 'string' ? Number(expires_in) : expires_in;
+  if (typeof accessToken !== 'string' || !accessToken || typeof refreshToken !== 'string' || !refreshToken
+    || typeof seconds !== 'number' || seconds <= 0 || !Number.isFinite(seconds * 1000)) {
+    throw new Error('Invalid token response');
+  }
+  return { accessToken, refreshToken, expiresAt: Date.now() + seconds * 1000 };
 }
 
 /**
- * 从 /auth/me 重新拉取 plan 写回 cachedAuth。fire-and-forget 语义，失败静默（下次再试）。
- * 背景：Creem 升级/降级发生在服务端，客户端只在 login / OAuth 回调时取过 plan，
- * 之后从不重取 → 升级后 cloud:status / memory-usage 读到的 plan 永远是旧值（Free）。
+ * 登录资料仍在请求时，现有同步客户端还在运行。先用独立对象准备新会话，
+ * 确认没有新登录或登出后再一次性切换，避免旧同步读到新账号的令牌。
  */
-async function refreshPlanFromServer(): Promise<void> {
-  if (!cachedAuth) return;
-  const base = getCloudBaseUrl();
+async function finishLogin(attempt: number, base: string, tokens: unknown, email = ''): Promise<CloudAuth> {
+  if (attempt !== loginAttempt) throw new Error('Sign-in superseded');
+  const plan = (tokens as { plan?: unknown } | null)?.plan;
+  const next: CloudAuth = {
+    ...readTokens(tokens), userId: '', email, plan: typeof plan === 'string' ? plan : null, lastSyncedAt: null,
+  };
   try {
-    // 先走 refreshTokenIfNeeded 拿可用 token,而不是直接用可能已过期的
-    // cachedAuth.accessToken。背景:用户登录但**未开云同步**时没有 30s 轮询替它刷
-    // token,access token TTL 1h 后过期,直接打 /auth/me 恒 401 → plan 永远停在登录时
-    // 的旧值(Creem 升级后 memory-usage 面板继续按 free/500 显示"已满")。
-    // transient 失败 throw 被下方 catch 兜住(plan 收敛是 best-effort,下次再试)。
-    const token = await refreshTokenIfNeeded().catch(() => null);
-    if (!token) return;
-    const meRes = await fetch(`${base}/auth/me`, {
-      headers: { 'Authorization': `Bearer ${token}` },
+    const res = await fetch(`${base}/auth/me`, {
+      headers: { Authorization: `Bearer ${next.accessToken}` },
       signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
     });
-    if (!meRes.ok) { noteUnauthorized(meRes.status); return; }
-    const body = await meRes.json() as { user?: { plan?: string } };
-    if (body.user?.plan && cachedAuth && body.user.plan !== cachedAuth.plan) {
-      cachedAuth.plan = body.user.plan;
-      saveAuthToDisk();
-      try { planChangedListener?.(); } catch { /* 监听方的错误不影响计划刷新 */ }
+    if (res.ok) {
+      const { user } = await res.json() as { user?: { id?: string; email?: string; plan?: string } };
+      if (typeof user?.id === 'string' && user.id) next.userId = user.id;
+      if (typeof user?.email === 'string' && user.email) next.email = user.email;
+      if (typeof user?.plan === 'string' && user.plan) next.plan = user.plan;
+    } else {
+      log.warn(`/auth/me returned ${res.status}`);
     }
-  } catch { /* transient — 下次 refresh 再收敛 */ }
+  } catch (error) {
+    log.warn(`/auth/me fetch failed: ${(error as Error).message}`);
+  }
+
+  if (attempt !== loginAttempt) throw new Error('Sign-in superseded');
+  if (cachedAuth) beforeSessionReplacement?.();
+  inflightRefresh = null;
+  lastUnauthorizedReportAt = 0;
+  signInGeneration++;
+  cachedAuth = next;
+  saveAuthToDisk();
+  return { ...next };
 }
 
-/** 供 IPC / UI 主动触发 plan 收敛（如用户从 Creem 升级页返回后）。返回收敛后的 plan。 */
-export async function refreshPlanNow(): Promise<string | null> {
-  await refreshPlanFromServer();
-  return cachedAuth?.plan ?? null;
-}
+// 只合并同一次登录、同一端点、同一有效令牌下尚未完成的请求。
+// 回到窗口时可能刚完成支付，需重新取数，并阻止旧响应覆盖结果。
+let inflightPlan: { generation: number; base: string; token: string; request: Promise<void> } | null = null;
 
-export async function logout(): Promise<void> {
-  // Best-effort 调服务端 /auth/logout 撤销 token(tokens_revoked_at = NOW())。
-  // 客户端原来只清内存 + keychain,从不通知服务端 → 已签发的 access(≤1h)/ refresh
-  // (30 天)token 在云端继续有效;若 token 此前泄漏(或 keychain delete 失败),
-  // 登出不提供任何服务端保护。服务端已实现撤销语义(account-routes /logout),
-  // 客户端这条主登出路径补上调用。
-  // best-effort:失败(网络/超时/服务端错误)不阻塞本地登出——本地清理必须照常进行。
-  // 在清 cachedAuth 之前抓取 token(清空后就拿不到了)。
-  // 先取一个云端仍会接受的访问令牌:闲置超过 1 小时后缓存的令牌已过期,拿它调登出
-  // 只会得到 401,会话不会被撤销,刷新令牌在云端继续有效 30 天。刷新失败不阻塞登出。
-  // 刷新最多等 5 秒:断网时不让登出卡在刷新的超时上。
-  const fresh = await Promise.race([
-    refreshTokenIfNeeded().catch(() => null),
-    new Promise<null>((resolve) => { setTimeout(() => resolve(null), LOGOUT_REFRESH_WAIT_MS).unref?.(); }),
-  ]);
-  const token = fresh ?? cachedAuth?.accessToken ?? null;
-  if (token) {
-    try {
-      const base = getCloudBaseUrl();
-      await fetch(`${base}/auth/logout`, {
-        method: 'POST',
+// A watch may acknowledge a change only after a fresh authoritative read.
+// Ordinary UI callers keep their cached plan on transient failures.
+export async function refreshPlanNow(source?: 'resume' | 'verify'): Promise<string | null> {
+  if (!cachedAuth) return null;
+  const generation = signInGeneration;
+  const base = getCloudBaseUrl();
+  const sameSession = () => signInGeneration === generation && getCloudBaseUrl() === base;
+
+  // 未开同步的账号也可能已过期。沿用现有的令牌刷新、并发合并与失败处理。
+  const token = await refreshTokenIfNeeded().catch(() => null);
+  if (!sameSession()) return null;
+  if (!token || cachedAuth?.accessToken !== token) return source === 'verify' ? null : cachedAuth?.plan ?? null;
+
+  let verified = false;
+  if (!source && inflightPlan?.generation === generation
+    && inflightPlan.base === base && inflightPlan.token === token) {
+    await inflightPlan.request;
+  } else {
+    const current = () => inflightPlan?.request === request && sameSession() && cachedAuth?.accessToken === token;
+    const load = async () => {
+      const response = await fetch(`${base}/auth/me`, {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
       });
-    } catch (err) {
-      log.warn(`server-side logout failed (continuing local logout): ${(err as Error).message}`);
-    }
+      if (!current()) return;
+      if (!response.ok) { noteUnauthorized(response.status); return; }
+      const { user } = await response.json() as { user?: { plan?: string } };
+      if (!current() || !cachedAuth || typeof user?.plan !== 'string' || !user.plan) return;
+      verified = true;
+      if (user.plan === cachedAuth.plan) return;
+      cachedAuth.plan = user.plan;
+      saveAuthToDisk();
+      try { planChangedListener?.(); } catch { /* 监听方的错误不影响计划刷新 */ }
+    };
+    const request: Promise<void> = load().catch(() => { /* 临时失败保留套餐，下次立即可重试 */ }).finally(() => {
+      if (inflightPlan?.request === request) inflightPlan = null;
+    });
+    inflightPlan = { generation, base, token, request };
+    await request;
   }
+  if (source === 'verify' && (!verified || cachedAuth?.accessToken !== token)) return null;
+  return sameSession() ? cachedAuth?.plan ?? null : null;
+}
 
+async function revokeAtServer(base: string, token: string): Promise<void> {
+  try {
+    const response = await fetch(`${base}/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
+      redirect: 'error',
+    });
+    if (!response.ok || (await response.json().catch(() => null))?.revoked === false) {
+      log.warn(`server-side logout not confirmed (HTTP ${response.status})`);
+    }
+  } catch (err) {
+    log.warn(`server-side logout failed (continuing local logout): ${(err as Error).message}`);
+  }
+}
+
+export async function logout(): Promise<void> {
+  // 过期访问令牌不能撤销会话。最多等刷新五秒，迟到的结果只用于撤销旧会话。
+  const generation = signInGeneration;
+  const base = getCloudBaseUrl();
+  loginAttempt++;
+  pendingOAuth = null;
+  const fallback = cachedAuth?.accessToken;
+  // 401 触发的刷新也要等。只在撤销旧会话时允许使用原始响应，换号后不借用新令牌。
+  const refresh = (inflightRefresh ?? sessionToken()).catch(() => null);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const fresh = await Promise.race([
+    refresh,
+    new Promise<undefined>(resolve => {
+      timeout = setTimeout(() => resolve(undefined), LOGOUT_REFRESH_WAIT_MS);
+      timeout.unref?.();
+    }),
+  ]);
+  clearTimeout(timeout);
+  if (fresh === undefined) {
+    void refresh.then(token => token ? revokeAtServer(base, token) : undefined).catch(() => {});
+  }
+  const token = fresh ?? fallback;
+  if (token) await revokeAtServer(base, token);
+  if (signInGeneration !== generation) return;
+  signInGeneration++;
+  inflightRefresh = null;
   cachedAuth = null;
   const cleared = saveAuthToDisk();
   if (!cleared) {
@@ -714,6 +725,28 @@ const LOGOUT_REFRESH_WAIT_MS = 5_000;
 let lastUnauthorizedReportAt = 0;
 /** 每次登录(密码、OAuth)加一。用来识别“刷新发起之后又重新登录过”;不能比较对象,updateCloudAuth 会换对象。 */
 let signInGeneration = 0;
+let loginAttempt = 0;
+
+export function currentSignInGeneration(): number { return signInGeneration; }
+
+// 返回发起时会话的令牌。普通调用方必须通过 refreshTokenIfNeeded 检查是否已换号。
+function sessionToken(): Promise<string | null> {
+  if (!cachedAuth) return Promise.resolve(null);
+  if (Date.now() < cachedAuth.expiresAt - 5 * 60 * 1000) return Promise.resolve(cachedAuth.accessToken);
+  return sharedRefresh();
+}
+
+// 仅在当前登录内合并刷新。旧 Promise 完成时不能清掉新会话的请求槽。
+function sharedRefresh(): Promise<string | null> {
+  if (!inflightRefresh) {
+    const pending = doRefreshToken();
+    inflightRefresh = pending;
+    pending.finally(() => {
+      if (inflightRefresh === pending) inflightRefresh = null;
+    }).catch(() => { /* 调用方处理失败 */ });
+  }
+  return inflightRefresh;
+}
 
 /**
  * 云端明确拒绝了本机的访问令牌（401），而本机认为它尚未到期：强制刷新一次。
@@ -732,11 +765,12 @@ export async function reportUnauthorized(): Promise<UnauthorizedResult> {
   if (!inflightRefresh) {
     // 只有真正发起刷新才计入节流;等待别人发起的那一次不算。
     lastUnauthorizedReportAt = now;
-    inflightRefresh = doRefreshToken();
-    inflightRefresh.finally(() => { inflightRefresh = null; }).catch(() => { /* 已被下方 await 处理 */ });
   }
+  const generation = signInGeneration;
   try {
-    return (await inflightRefresh) === null ? 'signed_out' : 'refreshed';
+    const token = await sharedRefresh();
+    if (signInGeneration !== generation) return 'unchanged';
+    return token === null ? 'signed_out' : 'refreshed';
   } catch {
     return 'unchanged';
   }
@@ -766,21 +800,10 @@ export function setPlanChangedListener(listener: (() => void) | null): void {
  * 额外:5xx 有一次短暂退避重试,避开边缘波动。
  */
 export async function refreshTokenIfNeeded(): Promise<string | null> {
-  if (!cachedAuth) return null;
-  if (Date.now() < cachedAuth.expiresAt - 5 * 60 * 1000) {
-    return cachedAuth.accessToken; // Still valid
-  }
-
-  // 已有刷新在飞 → 复用,避免 OAuth 2.1 rotating refresh-token 下的"第二个 caller
-  // 拿已作废 refresh_token 去刷 → 400 → cachedAuth 清空 → 无声登出"。
-  if (inflightRefresh) return inflightRefresh;
-
-  inflightRefresh = doRefreshToken();
-  // .finally 链清空槽位,异常路径也释放(不然下次永远不刷)。
-  // 注意:不能用 await + try/finally 写法,因为我们要立刻把 inflightRefresh 设上让
-  // 并发 caller 拿到,而不是等 await 完才设。
-  inflightRefresh.finally(() => { inflightRefresh = null; }).catch(() => { /* 已被 caller await */ });
-  return inflightRefresh;
+  const generation = signInGeneration;
+  const token = await sessionToken();
+  // 旧同步请求不应拿到新用户的访问令牌，也不能在登出后继续使用旧令牌。
+  return cachedAuth && generation === signInGeneration ? token : null;
 }
 
 /**
@@ -801,19 +824,18 @@ export async function refreshTokenIfNeeded(): Promise<string | null> {
  */
 export async function authedRedirectLocation(path: string): Promise<string | null> {
   if (!cachedAuth) return null;
-  let token: string | null;
-  try {
-    token = await refreshTokenIfNeeded();
-  } catch {
-    token = cachedAuth?.accessToken ?? null; // 临时刷新失败:用现有 token 尽力一搏
-  }
-  if (!token) return null;
+  const generation = signInGeneration;
+  const fallback = cachedAuth.accessToken;
+  const token = await refreshTokenIfNeeded().catch(() => fallback);
+  if (!token || !cachedAuth || generation !== signInGeneration) return null;
   try {
     const res = await fetch(`${getCloudBaseUrl()}${path}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
       redirect: 'manual',
+      signal: AbortSignal.timeout(AUTH_FETCH_TIMEOUT_MS),
     });
+    if (!cachedAuth || generation !== signInGeneration) return null;
     const loc = res.headers.get('location');
     if (res.status >= 300 && res.status < 400 && loc && /^https?:\/\//i.test(loc)) {
       return loc;
@@ -857,17 +879,15 @@ async function doRefreshToken(): Promise<string | null> {
   } catch (err) {
     // 网络层错误 = 临时失败,保留登录态
     log.warn(`refreshToken network failure: ${(err as Error).message} — keeping session`);
-    throw new Error(`refresh_token transient: ${(err as Error).message}`);
+    throw new Error(`refresh_token transient: ${(err as Error).message}`, { cause: err });
   }
 
   if (res.ok) {
-    const data = await res.json() as { access_token: string; refresh_token: string; expires_in: number };
-    if (!cachedAuth) return null; // 防御:并发 logout
-    if (signInGeneration !== startedWith) return cachedAuth.accessToken; // 期间已重新登录:丢弃旧登录的刷新结果
-    // 内存里换上新 token。
-    cachedAuth.accessToken = data.access_token;
-    cachedAuth.refreshToken = data.refresh_token;
-    cachedAuth.expiresAt = Date.now() + (data.expires_in * 1000);
+    const tokens = readTokens(await res.json());
+    // 原始响应只供本次登录使用。公开调用方在 await 后再次校验代次，
+    // 超时登出可用迟到的旧令牌撤销原会话，绝不能转交新的访问令牌。
+    if (!cachedAuth || signInGeneration !== startedWith) return tokens.accessToken;
+    Object.assign(cachedAuth, tokens);
     if (!saveAuthToDisk()) {
       // 持久化失败的取舍(audit-2 HIGH #3 再修正):
       //
@@ -893,7 +913,7 @@ async function doRefreshToken(): Promise<string | null> {
   // 走 classifyRefreshResult 保持源码与测试同源。
   const classification = classifyRefreshResult({ networkError: false, status: res.status });
   if (classification === 'permanent') {
-    if (signInGeneration !== startedWith) return cachedAuth?.accessToken ?? null; // 被拒的是旧登录,不动新的登录态
+    if (signInGeneration !== startedWith) return null; // 被拒的是旧登录,不动新的登录态
     log.error(`refreshToken permanent failure: ${res.status} — logging out`);
     cachedAuth = null;
     saveAuthToDisk();

@@ -102,6 +102,7 @@ export interface WalkOptions {
   excludeDir: (relPath: string) => boolean;
   /** 命中 dataless 文件的回调（用于 per-source 汇总日志） */
   onDatalessSkip?: (filePath: string) => void;
+  onScanError?: (filePath: string) => void;
 }
 
 export function walkFilesFiltered(rootDir: string, opts: WalkOptions): string[] {
@@ -113,6 +114,7 @@ export function walkFilesFiltered(rootDir: string, opts: WalkOptions): string[] 
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
+      opts.onScanError?.(dir);
       return;
     }
 
@@ -128,8 +130,12 @@ export function walkFilesFiltered(rootDir: string, opts: WalkOptions): string[] 
         continue;
       }
 
-      // 跳过旧式 iCloud stub
-      if (isICloudStubName(entry.name)) continue;
+      // 旧式占位文件可证明原路径仍存在，但不能当作正文读取。
+      if (isICloudStubName(entry.name)) {
+        const logical = entry.name.slice(1, -'.icloud'.length);
+        if (exts.includes(path.extname(logical).toLowerCase())) opts.onDatalessSkip?.(path.join(dir, logical));
+        continue;
+      }
 
       const ext = path.extname(entry.name).toLowerCase();
       if (!exts.includes(ext)) continue;
@@ -138,7 +144,8 @@ export function walkFilesFiltered(rootDir: string, opts: WalkOptions): string[] 
 
       // 跳过新式 dataless 文件（size>0, blocks=0），否则 readFileSync 会阻塞
       const st = safeStatSync(full);
-      if (st && isDataless(st)) {
+      if (!st) { opts.onScanError?.(full); continue; }
+      if (isDataless(st)) {
         opts.onDatalessSkip?.(full);
         continue;
       }
@@ -172,6 +179,19 @@ export class DatalessSkipCounter {
   reset(): void { this.count = 0; this.firstPath = null; }
 }
 
+// A full scan resolves the same root thousands of times. Remember one
+// canonical path only, and still validate the root inode before and after open.
+let lastVaultRoot: { path: string; dev: number; ino: number; canonical: string } | undefined;
+
+function resolveVaultRoot(root: string, stat: fs.Stats): string {
+  if (lastVaultRoot?.path === root && lastVaultRoot.dev === stat.dev && lastVaultRoot.ino === stat.ino) {
+    return lastVaultRoot.canonical;
+  }
+  const canonical = fs.realpathSync(root);
+  if (canonical === root) lastVaultRoot = { path: root, dev: stat.dev, ino: stat.ino, canonical };
+  return canonical;
+}
+
 /**
  * Read an Obsidian vault member without following a replaced file or directory.
  * The configured root itself must be a directory, while ancestor aliases such
@@ -190,10 +210,11 @@ export function safeReadVaultTextFileSync(filePath: string, vaultRoot: string): 
     const rootStat = fs.lstatSync(rootPath);
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return { ok: false, reason: 'error' };
     // Resolve only the parent aliases; a symlink at the vault root is rejected above.
-    const canonicalRoot = fs.realpathSync(rootPath);
+    const canonicalRoot = resolveVaultRoot(rootPath, rootStat);
     const canonicalFile = path.join(canonicalRoot, relative);
     const sameInode = (a: fs.Stats, b: fs.Stats) => a.dev === b.dev && a.ino === b.ino;
-    const dirs: Array<[string, fs.Stats]> = [[rootPath, rootStat], [canonicalRoot, rootStat]];
+    const dirs: Array<[string, fs.Stats]> = [[rootPath, rootStat]];
+    if (canonicalRoot !== rootPath) dirs.push([canonicalRoot, rootStat]);
     let current = canonicalRoot;
     const parts = relative.split(path.sep);
     for (const part of parts.slice(0, -1)) {

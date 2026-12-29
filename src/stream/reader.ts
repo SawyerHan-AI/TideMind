@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import { safeReadVaultTextFileSync } from '../utils/safe-fs.js';
 import path from 'node:path';
 import { getDataDir } from '../config.js';
 import { createLogger } from '../utils/logger.js';
@@ -20,7 +20,7 @@ export interface StreamEntry {
  * 输入格式: "stream/YYYY-MM-DD.md#anchor-id"
  */
 export function parseStreamRef(ref: string): { filePath: string; anchorId: string } | null {
-  const match = ref.match(/^stream\/(.+\.md)#(.+)$/);
+  const match = ref.match(/^stream\/(\d{4}-\d{2}-\d{2}\.md)#([^"\r\n]+)$/);
   if (!match) return null;
   return {
     filePath: path.join(getDataDir(), 'stream', match[1]),
@@ -36,9 +36,9 @@ export function readStreamEntry(ref: string): StreamEntry | null {
   if (!parsed) return null;
 
   const { filePath, anchorId } = parsed;
-  if (!fs.existsSync(filePath)) return null;
-
-  const content = fs.readFileSync(filePath, 'utf-8');
+  const read = safeReadVaultTextFileSync(filePath, path.dirname(filePath));
+  if (!read.ok) return null;
+  const { content } = read;
   const anchorTag = `<a id="${anchorId}"></a>`;
   const anchorPos = content.indexOf(anchorTag);
   if (anchorPos === -1) {

@@ -314,6 +314,23 @@ describe('Codex compaction restore metadata state', () => {
     expect(db.inTransaction).toBe(false);
   });
 
+  it('does not contend for a writer when the marker is absent, in flight or already delivered', () => {
+    const claimed = { ...scope, sessionId: 'claimed' };
+    const delivered = { ...scope, sessionId: 'delivered' };
+    store.markPending(claimed);
+    store.claimPending(claimed, 'earlier');
+    store.markPending(delivered);
+    store.markEmitted(delivered, store.claimPending(delivered, 'earlier')!);
+    other.exec('BEGIN IMMEDIATE');
+    try {
+      for (const target of [scope, claimed, delivered]) {
+        expect(store.claimPending(target, 'next')).toBeNull();
+      }
+    } finally {
+      other.exec('ROLLBACK');
+    }
+  });
+
   it('keeps a marker retryable when another connection holds the write lock', () => {
     store.markPending(scope);
     const before = raw();

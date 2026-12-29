@@ -204,6 +204,7 @@ export function walkMdFiles(
   excludedDirs: string[],
   onDatalessSkip?: (filePath: string) => void,
   onScanError?: (filePath: string) => void,
+  onFile?: (filePath: string, relPath: string, stat: fs.Stats) => void,
 ): string[] {
   const results: string[] = [];
   const visited = new Set<string>();
@@ -263,6 +264,7 @@ export function walkMdFiles(
         onDatalessSkip?.(full);
         continue;
       }
+      onFile?.(full, relPath, st);
       results.push(full);
     }
     // A directory replaced while enumerating is an incomplete scan, never a deletion oracle.

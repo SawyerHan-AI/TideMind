@@ -15,6 +15,7 @@ import {
 import {
   TIDEMIND_RELEASE_TEAM_ID,
   inspectPhysicalTideMindCandidateApp,
+  machArchitectures,
 } from './tidemind-candidate-app-identity.mjs'
 import { assertAcceptedReleaseCandidate } from './verify-agent-host-release-artifacts.mjs'
 import { validateCandidateArchiveEntries } from './agent-host-candidate-transfer.mjs'
@@ -103,10 +104,12 @@ export function assertAgentIntegrationReleaseAcceptance(contract) {
 export const AGENT_RUNTIME_BUNDLES = Object.freeze([
   'agent-diagnostic-runner.cjs',
   'agent-host-activity-export.cjs',
+  'agent-host-target-metadata-export.cjs',
   'hook-session-start.cjs',
   'hook-kimi-session-start-activity.cjs',
   'hook-pre-compact.cjs',
   'hook-post-compact.cjs',
+  'hook-codex-user-prompt-submit.cjs',
   'hook-session-end.cjs',
   'hook-cursor-lifecycle.cjs',
   'hook-windsurf-lifecycle.cjs',
@@ -187,15 +190,18 @@ const appCandidates = fs.readdirSync(releaseDir, { withFileTypes: true })
   .filter((entry) => entry.isDirectory() && entry.name.startsWith('mac'))
   .map((entry) => path.join(releaseDir, entry.name, 'Tide Mind.app'))
   .filter((candidate) => fs.existsSync(candidate))
-const app = argument('--app') ?? appCandidates.find((candidate) => {
+const selectedApp = argument('--app') ?? appCandidates.find((candidate) => {
   const executable = path.join(candidate, 'Contents/MacOS/Tide Mind')
-  return fs.existsSync(executable) && run('/usr/bin/file', [executable]).includes(expectedMachArch)
+  return fs.existsSync(executable) && machArchitectures(executable).includes(expectedMachArch)
 })
-if (!app) throw new Error(`missing ${arch} Tide Mind.app in ${releaseDir}`)
+if (!selectedApp) throw new Error(`missing ${arch} Tide Mind.app in ${releaseDir}`)
+// createRequire needs an absolute path. Resolve parent aliases (e.g. /var)
+// while keeping the .app entry itself visible to the physical identity check.
+const app = path.join(fs.realpathSync(path.dirname(selectedApp)), path.basename(selectedApp))
 
 const executable = path.join(app, 'Contents/MacOS/Tide Mind')
 const resources = path.join(app, 'Contents/Resources')
-const executableArchitectures = run('/usr/bin/lipo', ['-archs', executable]).trim().split(/\s+/)
+const executableArchitectures = machArchitectures(executable)
 if (!executableArchitectures.includes(expectedMachArch)) {
   throw new Error(`main executable architecture mismatch: ${executableArchitectures.join(', ')}`)
 }
@@ -222,6 +228,7 @@ const packagedAgentManifest = inspectPackagedAgentIntegrationReleaseManifest(
   sourceAgentManifest,
 )
 const unpackedRoot = path.join(resources, 'app.asar.unpacked')
+requireNonEmptyFile(path.join(unpackedRoot, 'out', 'bin', 'build-provenance.json'), 'build provenance')
 for (const bundle of AGENT_RUNTIME_BUNDLES) {
   requireNonEmptyFile(path.join(unpackedRoot, 'out', 'bin', bundle), `Agent runtime bundle ${bundle}`)
 }
@@ -264,9 +271,9 @@ if (!nativeFiles.includes(betterSqliteNative) || !nativeFiles.includes(sqliteVec
   throw new Error('packaged Agent runtime native dependency is outside the verified native file set')
 }
 for (const nativeFile of nativeFiles) {
-  const description = run('/usr/bin/file', [nativeFile]).trim()
-  if (!description.includes(expectedMachArch)) {
-    throw new Error(`native architecture mismatch for ${nativeFile}: ${description}`)
+  const architectures = machArchitectures(nativeFile)
+  if (!architectures.includes(expectedMachArch)) {
+    throw new Error(`native architecture mismatch for ${nativeFile}: ${architectures.join(', ')}`)
   }
 }
 

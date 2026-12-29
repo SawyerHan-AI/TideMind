@@ -27,11 +27,18 @@ import os from 'node:os'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import Database from 'better-sqlite3'
 import { parse as parseToml } from 'smol-toml'
+import { z } from 'zod'
+import {
+  CLI_MANAGEMENT_ELIGIBILITY_SCHEMA_VERSION,
+  MAX_CLI_EXECUTABLE_PROOF_BYTES,
+} from '../../client/electron/agent-integration/discovery'
 import {
   bindAgentIntegrationExecutionPort,
   createProductionAgentIntegrationComposition,
+  type ProductionAgentIntegrationOptions,
 } from '../../client/electron/agent-integration/production-service'
 import { createP0HostAdapters } from '../../client/electron/agent-integration/hosts/p0-adapter-registry'
 import { canonicalizeInstallationIdentity } from '../../client/electron/agent-integration/identity'
@@ -84,6 +91,73 @@ function builtRuntimeContext(home: string): AdapterRuntimeContext {
     postCompactScriptPath: path.join(bin, 'hook-post-compact.cjs'),
     tideMindVersion: bundledVersion,
   }
+}
+
+function kimiOptions(
+  runtime: AdapterRuntimeContext,
+  configRoot: string,
+  executable: string,
+): ProductionAgentIntegrationOptions {
+  const packageProvenance = 'npm_metadata:@moonshot-ai/kimi-code'
+  const identity = canonicalizeInstallationIdentity({
+    runtimeRealm: runtime.runtimeRealm,
+    osUserIdentity: 'usr_kimi_e2e',
+    productFamilyId: 'kimi-code',
+    hostVariant: 'kimi-code-cli',
+    configRoot,
+    distribution: {
+      distributionId: 'cli:kimi-code-cli',
+      executableRealpath: executable,
+      packageProvenance,
+      capabilityFingerprint: 'npm-kimi-0.41.0-e2e',
+    },
+  })
+  return {
+    homeDir: runtime.homeDir,
+    applicationDataDir: runtime.applicationDataDir,
+    runtimeContext: runtime,
+    adapters: createP0HostAdapters(),
+    enabledAdapterIds: ['kimi-code-cli'],
+    scanner: { scan: async () => ({
+      installations: [{
+        catalogId: 'kimi-code-cli',
+        displayName: 'Kimi Code',
+        identity,
+        configRoot,
+        executablePath: executable,
+        detectedVersion: '0.41.0',
+        versionDetectionMethod: 'cli_version',
+        managementEligibility: {
+          schemaVersion: CLI_MANAGEMENT_ELIGIBILITY_SCHEMA_VERSION,
+          eligible: true,
+          executableSizeBytes: fs.statSync(executable).size,
+          proofLimitBytes: MAX_CLI_EXECUTABLE_PROOF_BYTES,
+        },
+        provenance: [packageProvenance],
+        evidence: [],
+      }],
+      unresolved: [],
+      diagnostics: [],
+    }) },
+    canManageInstallation: () => true,
+    fixtureMode: 'isolated_ui_audit',
+    autoRestore: true,
+    startRuntime: false,
+    notifications: { deliver: vi.fn() },
+  }
+}
+
+const digestReceiptSchema = z.looseObject({ status: z.string() })
+
+function digestReceipt(result: unknown) {
+  const [first] = CallToolResultSchema.parse(result).content
+  if (first?.type !== 'text') throw new Error('Expected a text receipt from brain_digest')
+  return digestReceiptSchema.parse(JSON.parse(first.text))
+}
+
+function readKimiHooks(configRoot: string) {
+  const config = parseToml(fs.readFileSync(path.join(configRoot, 'config.toml'), 'utf8'))
+  return z.array(z.object({ event: z.string(), command: z.string() })).parse(config.hooks)
 }
 
 function parseConfiguredCommand(command: string): string[] {
@@ -206,54 +280,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
       to_id: linkTo.id,
       relation: [{ type: 'supports', confidence: 0.9 }],
     })!
-    const identity = canonicalizeInstallationIdentity({
-      runtimeRealm: 'local_macos',
-      osUserIdentity: 'usr_kimi_e2e',
-      productFamilyId: 'kimi-code',
-      hostVariant: 'kimi-code-cli',
-      configRoot,
-      distribution: {
-        distributionId: 'cli:kimi-code-cli',
-        executableRealpath: executable,
-        packageProvenance: 'npm_metadata:@moonshot-ai/kimi-code',
-        capabilityFingerprint: 'npm-kimi-0.41.0-e2e',
-      },
-    })
-    const scanner = { scan: async () => ({
-      installations: [{
-        catalogId: 'kimi-code-cli' as const,
-        displayName: 'Kimi Code',
-        identity,
-        configRoot,
-        executablePath: executable,
-        detectedVersion: '0.41.0',
-        versionDetectionMethod: 'npm_package_manifest' as const,
-        managementEligibility: {
-          schemaVersion: 1 as const,
-          eligible: true as const,
-          executableSizeBytes: fs.statSync(executable).size,
-          proofLimitBytes: 512 * 1024 * 1024,
-        },
-        provenance: ['npm_metadata:@moonshot-ai/kimi-code'],
-        evidence: [],
-      }],
-      unresolved: [],
-      diagnostics: [],
-    }) }
-    const options = {
-      homeDir: home,
-      applicationDataDir: appData,
-      runtimeContext: runtime,
-      adapters: createP0HostAdapters(),
-      enabledAdapterIds: ['kimi-code-cli' as const],
-      scanner,
-      canManageInstallation: () => true,
-      fixtureMode: 'isolated_ui_audit' as const,
-      autoRestore: true,
-      startRuntime: false,
-      notifications: { deliver: vi.fn() },
-    }
-
+    const options = kimiOptions(runtime, configRoot, executable)
     let first = createProductionAgentIntegrationComposition(db, options)
     let unbind = bindAgentIntegrationExecutionPort(first.coordinator)
     try {
@@ -281,15 +308,19 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
       expect(db.prepare('SELECT COUNT(*) AS count FROM reconcile_runs').get()).toEqual({ count: 1 })
       expect(db.prepare('SELECT COUNT(*) AS count FROM projection_mutations').get())
         .toEqual({ count: 3 })
-      const consent = db.prepare(`SELECT status, allowed_components_json, normalized_targets_json
-        FROM agent_consents`).get() as any
+      const consent = z.object({
+        status: z.string(), allowed_components_json: z.string(), normalized_targets_json: z.string(),
+      }).parse(db.prepare(`SELECT status, allowed_components_json, normalized_targets_json
+        FROM agent_consents`).get())
       expect(consent.status).toBe('active')
       expect(JSON.parse(consent.allowed_components_json)).toEqual([
         'instruction', 'lifecycle', 'memory_tools',
       ])
       expect(JSON.parse(consent.normalized_targets_json)).toHaveLength(4)
-      const frozenRun = db.prepare(`SELECT state, consent_envelope_id, writer_fence_snapshot_json,
-        prepared_plan_json FROM reconcile_runs`).get() as any
+      const frozenRun = z.object({
+        state: z.string(), consent_envelope_id: z.string(), writer_fence_snapshot_json: z.string(), prepared_plan_json: z.string(),
+      }).parse(db.prepare(`SELECT state, consent_envelope_id, writer_fence_snapshot_json,
+        prepared_plan_json FROM reconcile_runs`).get())
       expect(frozenRun.state).toBe('applied_unverified')
       expect(frozenRun.consent_envelope_id).toEqual(expect.any(String))
       expect(JSON.parse(frozenRun.writer_fence_snapshot_json)).not.toEqual({})
@@ -317,17 +348,17 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
         EB_HOST_VARIANT: 'kimi-code-cli',
         EB_ACTIVITY_GENERATION_TOKEN: frozenPlan.activityGenerationToken,
       })
-      const hooksAfter = (parseToml(fs.readFileSync(path.join(configRoot, 'config.toml'), 'utf8')) as any).hooks
+      const hooksAfter = readKimiHooks(configRoot)
       expect(hooksAfter).toHaveLength(5)
-      expect(hooksAfter.filter((hook: any) => hook.event === 'UserPromptSubmit')).toHaveLength(1)
-      expect(hooksAfter.filter((hook: any) => hook.event === 'SessionStart')).toHaveLength(1)
+      expect(hooksAfter.filter(hook => hook.event === 'UserPromptSubmit')).toHaveLength(1)
+      expect(hooksAfter.filter(hook => hook.event === 'SessionStart')).toHaveLength(1)
       expect(hooksAfter[0].command).toContain('--expected-skill-sha256')
       expect(hooksAfter[0].command).toContain('--suppress-session-start-activity')
       expect(fs.existsSync(path.join(configRoot, 'skills', `tidemind-${AGENT_ID}`, 'SKILL.md'))).toBe(false)
       expect(fs.existsSync(path.join(configRoot, 'skills', `tidemind-${AGENT_ID}`))).toBe(false)
       expect(fs.existsSync(path.join(configRoot, 'skills', 'tidemind', 'SKILL.md'))).toBe(true)
       const migratedSkillLedger = db.prepare(`SELECT target_path, state, owned_fragment_hash
-        FROM managed_artifacts WHERE component_type = 'skill' ORDER BY target_path`).all() as any[]
+        FROM managed_artifacts WHERE component_type = 'skill' ORDER BY target_path`).all()
       expect(migratedSkillLedger).toEqual(expect.arrayContaining([
         expect.objectContaining({
           target_path: path.join(configRoot, 'skills', `tidemind-${AGENT_ID}`, 'SKILL.md'),
@@ -347,9 +378,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
       first = restarted
       unbind = bindAgentIntegrationExecutionPort(restarted.coordinator)
       const hookEnv = isolatedProcessEnv(home, hookTmpDir)
-      const migratedHooks = (parseToml(
-        fs.readFileSync(path.join(configRoot, 'config.toml'), 'utf8'),
-      ) as any).hooks as Array<{ event: string; command: string }>
+      const migratedHooks = readKimiHooks(configRoot)
       for (const event of ['SessionStart', 'PreCompact', 'PostCompact', 'SessionEnd']) {
         const configured = migratedHooks.find(hook => hook.event === event)
         expect(configured, `missing migrated ${event} hook`).toBeDefined()
@@ -407,7 +436,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(rejectedDigest.isError).not.toBe(true)
-        expect(JSON.parse((rejectedDigest.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(rejectedDigest)).toMatchObject({
           status: 'rejected',
         })
         const noOpDigest = await mcpClient.callTool({
@@ -420,7 +449,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(noOpDigest.isError).not.toBe(true)
-        expect(JSON.parse((noOpDigest.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(noOpDigest)).toMatchObject({
           status: 'rejected',
         })
         const operationCountBeforeNoOpUnlink = db.prepare(`SELECT COUNT(*) AS count
@@ -435,7 +464,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(noOpUnlink.isError).not.toBe(true)
-        expect(JSON.parse((noOpUnlink.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(noOpUnlink)).toMatchObject({
           status: 'rejected',
           reject_reason: expect.stringContaining('没有可断开的活跃链接'),
         })
@@ -468,7 +497,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(correction.isError).not.toBe(true)
-        expect(JSON.parse((correction.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(correction)).toMatchObject({
           status: 'processed',
           updated_nodes: [{ id: correctionTarget.id }],
         })
@@ -487,7 +516,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(unlink.isError).not.toBe(true)
-        expect(JSON.parse((unlink.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(unlink)).toMatchObject({
           status: 'processed',
         })
         expect(db.prepare('SELECT deleted FROM links WHERE id = ?').get(existingLink.id))
@@ -504,7 +533,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(asyncDigest.isError).not.toBe(true)
-        expect(JSON.parse((asyncDigest.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(asyncDigest)).toMatchObject({
           status: 'accepted',
           trace_id: expect.any(String),
         })
@@ -521,7 +550,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(digest.isError).not.toBe(true)
-        expect(JSON.parse((digest.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(digest)).toMatchObject({
           status: 'processed',
           archived_nodes: [ARCHIVE_TARGET_ID],
         })
@@ -544,7 +573,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
           },
         })
         expect(repeatedArchive.isError).not.toBe(true)
-        expect(JSON.parse((repeatedArchive.content[0] as { text: string }).text)).toMatchObject({
+        expect(digestReceipt(repeatedArchive)).toMatchObject({
           status: 'rejected',
           reject_reason: expect.stringContaining('已归档'),
         })
@@ -559,8 +588,8 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
         resetDigestActivity()
         const concurrentOperationsBefore = (db.prepare(`SELECT COUNT(*) AS count
           FROM operation_log WHERE operation = 'digest'`).get() as { count: number }).count
-        const concurrentBefore = db.prepare(`SELECT edit_seq FROM nodes WHERE id = ?`)
-          .get(CONCURRENT_ARCHIVE_TARGET_ID) as { edit_seq: number }
+        const concurrentBefore = db.prepare(`SELECT edit_seq, version FROM nodes WHERE id = ?`)
+          .get(CONCURRENT_ARCHIVE_TARGET_ID) as { edit_seq: number; version: number }
         const secondTransport = new StdioClientTransport({
           command: migratedMcp.command,
           args: migratedMcp.args,
@@ -591,16 +620,16 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
               },
             }),
           ])
-          expect(concurrentResults.map(result => JSON.parse(
-            (result.content[0] as { text: string }).text,
-          ).status).sort()).toEqual(['processed', 'rejected'])
+          expect(concurrentResults.map(result => digestReceipt(result).status).sort()).toEqual(['processed', 'rejected'])
         } finally {
           await secondClient.close()
         }
         expect(db.prepare(`SELECT archived, edit_seq FROM nodes WHERE id = ?`)
           .get(CONCURRENT_ARCHIVE_TARGET_ID)).toEqual({
           archived: 1,
-          edit_seq: concurrentBefore.edit_seq + 1,
+          // Legacy rows with edit_seq=0 arbitrate by version. Two competing
+          // requests may advance that effective sequence exactly once.
+          edit_seq: (concurrentBefore.edit_seq || concurrentBefore.version) + 1,
         })
         expect(db.prepare(`SELECT COUNT(*) AS count FROM operation_log
           WHERE operation = 'digest'`).get()).toEqual({ count: concurrentOperationsBefore + 1 })
@@ -645,7 +674,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
         userSetting: { theme: 'moon' },
         mcpServers: { userServer: { command: '/usr/bin/true' } },
       })
-      const tomlDisconnected = parseToml(fs.readFileSync(path.join(configRoot, 'config.toml'), 'utf8')) as any
+      const tomlDisconnected = parseToml(fs.readFileSync(path.join(configRoot, 'config.toml'), 'utf8'))
       expect(tomlDisconnected.model).toBe('kimi-for-coding')
       expect(tomlDisconnected.hooks).toBeUndefined()
       expect(fs.existsSync(path.join(configRoot, 'skills', 'tidemind', 'SKILL.md'))).toBe(false)
@@ -701,34 +730,7 @@ describe('Kimi 0.2.91 production upgrade acceptance', () => {
     ensureSchema(db)
     db.prepare(`INSERT INTO agents (id, name, tool_type, archived, created)
       VALUES (?, 'Kimi legacy', 'kimi-code', 0, ?)`).run(AGENT_ID, new Date().toISOString())
-    const identity = canonicalizeInstallationIdentity({
-      runtimeRealm: 'local_macos', osUserIdentity: 'usr_kimi_e2e', productFamilyId: 'kimi-code',
-      hostVariant: 'kimi-code-cli', configRoot,
-      distribution: {
-        distributionId: 'cli:kimi-code-cli', executableRealpath: executable,
-        packageProvenance: 'npm_metadata:@moonshot-ai/kimi-code',
-        capabilityFingerprint: 'npm-kimi-0.41.0-e2e',
-      },
-    })
-    const scanner = { scan: async () => ({
-      installations: [{
-        catalogId: 'kimi-code-cli' as const, displayName: 'Kimi Code', identity, configRoot,
-        executablePath: executable, detectedVersion: '0.41.0',
-        versionDetectionMethod: 'npm_package_manifest' as const,
-        managementEligibility: {
-          schemaVersion: 1 as const, eligible: true as const,
-          executableSizeBytes: fs.statSync(executable).size, proofLimitBytes: 512 * 1024 * 1024,
-        },
-        provenance: ['npm_metadata:@moonshot-ai/kimi-code'], evidence: [],
-      }],
-      unresolved: [], diagnostics: [],
-    }) }
-    const options = {
-      homeDir: home, applicationDataDir: appData, runtimeContext: runtime,
-      adapters: createP0HostAdapters(), enabledAdapterIds: ['kimi-code-cli' as const], scanner,
-      canManageInstallation: () => true, fixtureMode: 'isolated_ui_audit' as const,
-      autoRestore: true, startRuntime: false, notifications: { deliver: vi.fn() },
-    }
+    const options = kimiOptions(runtime, configRoot, executable)
     let composition = createProductionAgentIntegrationComposition(db, options)
     let unbind = bindAgentIntegrationExecutionPort(composition.coordinator)
     try {

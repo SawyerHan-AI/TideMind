@@ -223,6 +223,7 @@ export async function openInitializedDatabase(
     try {
       db.pragma(`busy_timeout = ${request.busyTimeoutMs}`)
       db.pragma('foreign_keys = ON')
+      db.pragma('temp_store = MEMORY')
       // Checkpoint ownership belongs to the scheduler pass boundary. Automatic
       // checkpoints can otherwise make an arbitrary short batch/foreground
       // commit inherit hundreds of milliseconds of checkpoint I/O.

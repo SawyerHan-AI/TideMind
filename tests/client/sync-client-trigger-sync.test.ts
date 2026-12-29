@@ -5,6 +5,8 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { setupTestDb } from '../helpers/test-db.js';
+import { runExclusive } from '../../client/electron/cloud/reconcile-lock.js';
+import type { Reconciler } from '../../client/electron/cloud/reconciler.js';
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
@@ -85,3 +87,25 @@ describe('F4 — triggerSync NPE on concurrent destroy', () => {
     expect(res).toEqual({ success: false, error: 'not_initialized' });
   });
 });
+
+it('does not report a stopped client as successful when a replacement is already running', async () => {
+  const db = setupTestDb()
+  try {
+    createCloudSyncClient(db)
+    vi.mocked(refreshTokenIfNeeded).mockResolvedValueOnce('fixture')
+    const pending = triggerSync()
+    createCloudSyncClient(db)
+    expect(await pending).toEqual({ success: false, error: 'destroyed_during_sync' })
+  } finally { destroySyncClient(); db.close() }
+})
+
+it('aborts a standalone manual reconcile on sign-out without a live sync client', async () => {
+  destroySyncClient()
+  const abort = vi.fn()
+  const result = await runExclusive(async register => {
+    register({ abort } as unknown as Reconciler)
+    destroySyncClient()
+  })
+  expect(result.ok).toBe(true)
+  expect(abort).toHaveBeenCalledTimes(1)
+})

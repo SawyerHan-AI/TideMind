@@ -16,6 +16,8 @@ import { useInitSession } from './useInitSession'
 export function AddNoteSourceInitStep({
   sourceId,
   initPreview,
+  previewError,
+  retryPreview,
   toolType,
   onSessionStarted,
   onTerminal,
@@ -23,21 +25,30 @@ export function AddNoteSourceInitStep({
   toolType: string
   sourceId: string | null
   initPreview: InitPreview | null
-  /** 会话首次进入 running 时调用一次。父组件用于标记 cleanupBeforeClose 行为分支。 */
+  previewError: boolean
+  retryPreview: () => void
+  /** 启动请求发出后立即保留会话，即使首个状态推送尚未到达。 */
   onSessionStarted?: () => void
   /** 会话进入终态（done / aborted / error）时回调。 */
   onTerminal?: (snapshot: NoteSourceInitSnapshot) => void
 }) {
   const { t } = useTranslation('settings')
 
-  const { snapshot, uiState, aborting, start, abort } = useInitSession(sourceId, {
+  const { snapshot, uiState, starting, aborting, start, canStart, abort, actionError, loadError, refresh } = useInitSession(sourceId, {
     onTerminal: (snap) => onTerminal?.(snap),
   })
 
-  // 第一次看到 running 时通知父组件
+  const handleStart = () => {
+    if (start() && !startedNotifiedRef.current) {
+      startedNotifiedRef.current = true
+      onSessionStarted?.()
+    }
+  }
+
+  // 也接管已有会话。
   const startedNotifiedRef = useRef(false)
   useEffect(() => {
-    if (uiState === 'running' && !startedNotifiedRef.current) {
+    if ((uiState === 'running' || uiState === 'aborting') && !startedNotifiedRef.current) {
       startedNotifiedRef.current = true
       onSessionStarted?.()
     }
@@ -46,10 +57,17 @@ export function AddNoteSourceInitStep({
   const phases = noteSourceInitPhases(toolType)
   const showPreview = uiState === 'idle' || uiState === 'loading'
   const showProgress = uiState === 'running' || uiState === 'aborting'
-  const showError = uiState === 'error'
+  const showError = uiState === 'error' || uiState === 'aborted'
 
   return (
     <div className="space-y-4">
+      {(previewError || loadError) && showPreview && (
+        <div role="alert" className="flex items-center gap-2 text-xs text-red-400">
+          {t('noteSync.wizard.initFailed')}
+          <button onClick={previewError ? retryPreview : refresh} className="underline">{t('noteSync.init.retry')}</button>
+        </div>
+      )}
+      {actionError && !showError && <p role="alert" className="text-xs text-red-400">{t('common:errors.unexpectedError')}</p>}
       {/* 预览 */}
       {showPreview && initPreview && (
         <>
@@ -84,12 +102,12 @@ export function AddNoteSourceInitStep({
             </div>
           </div>}
           <button
-            onClick={start}
-            disabled={!sourceId}
+            onClick={handleStart}
+            disabled={!canStart}
             className="w-full py-2 bg-indigo-500 hover:bg-indigo-400 text-white text-sm rounded-lg transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
           >
             <Zap size={14} />
-            {t('noteSync.wizard.startInit')}
+            {t(starting ? 'noteSync.wizard.starting' : 'noteSync.wizard.startInit')}
           </button>
         </>
       )}
@@ -143,14 +161,17 @@ export function AddNoteSourceInitStep({
         <div className="space-y-3 p-4 bg-white/[0.03] rounded-xl border border-red-500/20">
           <h3 className="text-sm font-medium text-red-400 flex items-center gap-2">
             <AlertCircle size={14} />
-            {t('noteSync.wizard.initFailed')}
+            {t(uiState === 'aborted' ? 'noteSync.init.interrupted' : 'noteSync.wizard.initFailed')}
           </h3>
+          <button onClick={handleStart} disabled={!canStart} className="text-xs text-indigo-400 underline disabled:opacity-50">
+            {t(uiState === 'aborted' ? 'noteSync.init.continueInit' : 'noteSync.init.retry')}
+          </button>
           {snapshot.error && <div className="text-xs text-red-300">{snapshot.error}</div>}
         </div>
       )}
 
       {/* Loading preview */}
-      {!initPreview && !showProgress && !showError && uiState !== 'done' && uiState !== 'aborted' && (
+      {!initPreview && showPreview && !previewError && !loadError && (
         <div className="flex items-center gap-2 text-gray-400 py-8 justify-center">
           <Loader2 size={16} className="animate-spin" />
           <span className="text-sm">{t('noteSync.wizard.scanning')}</span>

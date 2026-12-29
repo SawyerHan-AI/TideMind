@@ -48,34 +48,24 @@ export const SIGNAL_PARAM_MAP: Record<string, Array<{ strategy: string; params: 
  * - 如果旧窗口数量显著少于新窗口，说明衰减删掉了很多
  */
 export function collectLinkSurvival(db: Database.Database): void {
-  // 当前窗口：7-14 天前创建的 auto 链接
-  const current = db.prepare(`
-    SELECT COUNT(*) as cnt, AVG(strength) as avg_strength
+  // 同一次查询比较两个窗口，按实际时间处理 ISO 和旧版 SQLite 格式。
+  const { current, older, avg } = db.prepare(`
+    SELECT COUNT(*) FILTER (WHERE julianday(created) >= julianday('now', '-14 days')) AS current,
+           AVG(strength) FILTER (WHERE julianday(created) >= julianday('now', '-14 days')) AS avg,
+           COUNT(*) FILTER (WHERE julianday(created) < julianday('now', '-14 days')) AS older
     FROM links
-    WHERE auto = 1
-      AND deleted = 0
-      AND created BETWEEN datetime('now', '-14 days') AND datetime('now', '-7 days')
-  `).get() as { cnt: number; avg_strength: number | null };
-
-  if (current.cnt < 5) return;
-
-  // 旧窗口：14-21 天前创建的 auto 链接（用于估算淘汰率）
-  const older = db.prepare(`
-    SELECT COUNT(*) as cnt
-    FROM links
-    WHERE auto = 1
-      AND deleted = 0
-      AND created BETWEEN datetime('now', '-21 days') AND datetime('now', '-14 days')
-  `).get() as { cnt: number };
-
-  const avgStrength = current.avg_strength ?? 0.5;
+    WHERE auto = 1 AND deleted = 0
+      AND julianday(created) BETWEEN julianday('now', '-21 days') AND julianday('now', '-7 days')
+  `).get() as { current: number; older: number; avg: number | null };
+  if (current < 5) return;
+  const avgStrength = avg ?? 0.5;
   // 强度信号：初始 0.5，衰减到 0.05 删除。以 0.3 为基准
   const strengthSignal = (avgStrength - 0.3) * (1 / 0.2); // 0.3→0, 0.5→1.0, 0.1→-1.0
 
   // 淘汰率信号：如果旧窗口链接数量远少于新窗口，说明删了很多
   let attritionSignal = 0;
-  if (current.cnt > 0 && older.cnt > 0) {
-    const survivalRatio = older.cnt / current.cnt; // <1 说明旧的被删了
+  if (older > 0) {
+    const survivalRatio = older / current; // <1 说明旧的被删了
     attritionSignal = (survivalRatio - 0.5) * 2; // 0.5→0, 1.0→1.0, 0→-1.0
   }
 
@@ -88,13 +78,13 @@ export function collectLinkSurvival(db: Database.Database): void {
       signal_type: 'link_survival',
       signal_value: signal,
       context: JSON.stringify({
-        current_count: current.cnt, avg_strength: avgStrength,
-        older_count: older.cnt, strength_signal: strengthSignal, attrition_signal: attritionSignal,
+        current_count: current, avg_strength: avgStrength,
+        older_count: older, strength_signal: strengthSignal, attrition_signal: attritionSignal,
       }),
     });
   }
 
-  log.info(`链接健康度: ${current.cnt}条, 平均强度=${avgStrength.toFixed(3)}, 旧窗口=${older.cnt}条`);
+  log.info(`链接健康度: ${current}条, 平均强度=${avgStrength.toFixed(3)}, 旧窗口=${older}条`);
 }
 
 /**
@@ -104,27 +94,29 @@ export function collectLinkSurvival(db: Database.Database): void {
  * 改为直接查 operation_log：recall 操作的 output_node_ids 是否包含该节点 ID。
  */
 export function collectRecallHitRate(db: Database.Database): void {
-  // 获取 30-60 天前创建的非 meta 节点
+  // created 索引先按日期粗筛，预留跨时区的相邻日期，再按实际时间精确划窗。
   const targetNodes = db.prepare(`
     SELECT id FROM nodes
     WHERE is_meta = 0 AND is_superseded = 0 AND archived = 0
-      AND created BETWEEN datetime('now', '-60 days') AND datetime('now', '-30 days')
+      AND created >= date('now', '-61 days') AND created < date('now', '-28 days')
+      AND julianday(created) BETWEEN julianday('now', '-60 days') AND julianday('now', '-30 days')
   `).all() as Array<{ id: string }>;
 
   if (targetNodes.length < 10) return;
 
-  // 统计被 recall 命中过的节点数（output_node_ids 是 JSON 数组字符串）
-  // 使用 JSON 精确引用匹配 "nodeId" 避免子串误匹配（如 "abc" 匹配到 "xabcy"）
-  let hitCount = 0;
-  for (const node of targetNodes) {
-    const hit = db.prepare(`
-      SELECT 1 FROM operation_log
-      WHERE operation = 'recall'
-        AND output_node_ids LIKE ?
-      LIMIT 1
-    `).get(`%"${node.id}"%`) as unknown;
-    if (hit) hitCount++;
+  // 仅扫描一次召回记录。json_each 的整数 key 只来自数组，精确匹配 ID，
+  // 避免 LIKE 通配符误命中，也不让损坏的历史记录中断本轮采集。
+  const unmatched = new Set(targetNodes.map(n => n.id));
+  const recalled = db.prepare(`
+    SELECT j.value AS id FROM operation_log o,
+      json_each(CASE WHEN json_valid(o.output_node_ids) THEN o.output_node_ids ELSE '[]' END) j
+    WHERE o.operation = 'recall' AND typeof(j.key) = 'integer' AND j.type = 'text'
+  `);
+  for (const { id } of recalled.iterate() as Iterable<{ id: string }>) {
+    unmatched.delete(id);
+    if (unmatched.size === 0) break;
   }
+  const hitCount = targetNodes.length - unmatched.size;
 
   const hitRate = hitCount / targetNodes.length;
   // 命中率 0.3 为基准
@@ -153,7 +145,7 @@ export function collectCorrectionRate(db: Database.Database): void {
       SUM(CASE WHEN input_summary LIKE 'correction%' THEN 1 ELSE 0 END) as corrections
     FROM operation_log
     WHERE operation = 'digest'
-      AND created > datetime('now', '-30 days')
+      AND created >= date('now', '-31 days') AND julianday(created) > julianday('now', '-30 days')
   `).get() as { total: number; corrections: number };
 
   if (result.total < 10) return;
@@ -180,31 +172,25 @@ export function collectCorrectionRate(db: Database.Database): void {
  * 有 → 说明 recall 返回了有用信息，用户基于它继续对话
  */
 export function collectSessionContinuity(db: Database.Database): void {
-  const totalRecalls = db.prepare(`
-    SELECT COUNT(*) as cnt FROM operation_log
-    WHERE operation = 'recall' AND session IS NOT NULL
-      AND created > datetime('now', '-30 days')
-  `).get() as { cnt: number };
+  // 同会话排序一次，直接看每次 recall 之后 (0, 30 分钟] 内是否有 digest。
+  // 两种时间格式统一到整数毫秒，避免浮点日期相减把恰好 30 分钟判成超时。
+  const { total, followed } = db.prepare(`
+    WITH events AS (
+      SELECT operation, MAX(operation = 'digest') OVER (
+        PARTITION BY session ORDER BY ROUND(unixepoch(created, 'subsec') * 1000)
+        RANGE BETWEEN 1 FOLLOWING AND 1800000 FOLLOWING
+      ) AS has_digest
+      FROM operation_log
+      WHERE session IS NOT NULL AND operation IN ('recall', 'digest')
+        AND created >= date('now', '-31 days')
+        AND julianday(created) > julianday('now', '-30 days')
+    )
+    SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE has_digest) AS followed
+    FROM events WHERE operation = 'recall'
+  `).get() as { total: number; followed: number };
+  if (total < 10) return;
 
-  if (totalRecalls.cnt < 10) return;
-
-  // 注意：datetime() 输出格式 'YYYY-MM-DD HH:MM:SS' 与存储的 ISO 格式
-  // 'YYYY-MM-DDTHH:MM:SS.sssZ' 不兼容，用 julianday 做时间差比较
-  const followedByDigest = db.prepare(`
-    SELECT COUNT(DISTINCT r.id) as cnt
-    FROM operation_log r
-    WHERE r.operation = 'recall' AND r.session IS NOT NULL
-      AND r.created > datetime('now', '-30 days')
-      AND EXISTS (
-        SELECT 1 FROM operation_log d
-        WHERE d.operation = 'digest'
-          AND d.session = r.session
-          AND julianday(d.created) > julianday(r.created)
-          AND julianday(d.created) - julianday(r.created) <= 30.0 / (24.0 * 60.0)
-      )
-  `).get() as { cnt: number };
-
-  const continuityRate = followedByDigest.cnt / totalRecalls.cnt;
+  const continuityRate = followed / total;
   // 0.4 为基准
   const signal = Math.max(-1, Math.min(1, (continuityRate - 0.4) * (1 / 0.6)));
 
@@ -213,11 +199,11 @@ export function collectSessionContinuity(db: Database.Database): void {
       strategy_name: mapping.strategy,
       signal_type: 'session_continuity',
       signal_value: signal,
-      context: JSON.stringify({ total: totalRecalls.cnt, followed: followedByDigest.cnt, rate: continuityRate }),
+      context: JSON.stringify({ total, followed, rate: continuityRate }),
     });
   }
 
-  log.info(`Session 连续性: ${followedByDigest.cnt}/${totalRecalls.cnt} = ${(continuityRate * 100).toFixed(1)}%`);
+  log.info(`Session 连续性: ${followed}/${total} = ${(continuityRate * 100).toFixed(1)}%`);
 }
 
 /**

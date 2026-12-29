@@ -7,12 +7,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../../src/strategy/loader.js', () => ({
   getParam: (_strategy: string, _param: string, fallback: number) => fallback,
   getPrompt: () => '',
+  getLLMOptions: () => ({}),
+  renderUserPrompt: (_name: string, _vars: unknown, fallback: string) => fallback,
   loadStrategies: () => {},
   getStrategy: () => null,
 }));
 
 vi.mock('../../src/stream/writer.js', () => ({
-  appendToStream: vi.fn().mockReturnValue('stream:2026-03-25:abc123:1'),
+  appendToStream: vi.fn().mockResolvedValue('stream:2026-03-25:abc123:1'),
 }));
 
 vi.mock('../../src/config.js', () => ({
@@ -63,8 +65,8 @@ vi.mock('../../src/graph/landing.js', () => ({
   }),
 }));
 
-vi.mock('../../src/graph/dedup.js', () => ({
-  reconsolidateNode: vi.fn().mockResolvedValue(undefined),
+vi.mock('../../src/graph/dedup.js', async (importOriginal) => ({
+  reconsolidateNode: vi.fn((await importOriginal<typeof import('../../src/graph/dedup.js')>()).reconsolidateNode),
 }));
 
 vi.mock('../../src/db/vectors.js', () => ({
@@ -104,7 +106,6 @@ beforeEach(() => {
     confirmedLinks: [],
     pendingLinks: [],
   });
-  vi.mocked(reconsolidateNode).mockResolvedValue(undefined);
 });
 
 // ===== 常规消化 =====
@@ -478,7 +479,9 @@ describe('digest - archive mode', () => {
   it('rejects an already archived node without changing its row or operation log', async () => {
     const node = seedNode(db, { content: 'already archived target' });
     expect(repo.nodes.archiveNode(node.id)).toBe(true);
-    const before = getNode(db, node.id)!;
+    const before = getNode(db, node.id);
+    // SQLite 的完整行还含有跨仓库投影未声明的 updated。
+    expect(before).toMatchObject({ archived: 1, heat: expect.any(Number), edit_seq: expect.any(Number), updated: expect.any(String) });
     const operationCountBefore = (db.prepare(
       "SELECT COUNT(*) AS count FROM operation_log WHERE operation = 'digest'",
     ).get() as { count: number }).count;
@@ -494,12 +497,7 @@ describe('digest - archive mode', () => {
       status: 'rejected',
       reject_reason: expect.stringContaining('已归档'),
     });
-    expect(getNode(db, node.id)).toMatchObject({
-      archived: before.archived,
-      heat: before.heat,
-      edit_seq: before.edit_seq,
-      updated: before.updated,
-    });
+    expect(getNode(db, node.id)).toStrictEqual(before);
     expect((db.prepare(
       "SELECT COUNT(*) AS count FROM operation_log WHERE operation = 'digest'",
     ).get() as { count: number }).count).toBe(operationCountBefore);
@@ -915,42 +913,6 @@ describe('digest - merge path with real reconsolidateNode', () => {
       confirmedLinks: [],
       pendingLinks: [],
     });
-    // 让真函数跑(默认 mock 是 no-op)。dedup.ts 内部还会调 isLlmConfigured/callLLM,
-    // 但 isLlmConfigured 的 mock 返回 true,callLLM 返回 'LLM response'。
-    vi.mocked(reconsolidateNode).mockImplementation(
-      async (
-        db: Database.Database,
-        nodeId: string,
-        newContent: string,
-        reason?: string,
-        opts?: { newTags?: string[] },
-      ) => {
-        // 直接走真路径
-        const real = await import('../../src/graph/dedup.js');
-        // 但 default vi.mock 替换了模块,无法 importActual。改成手写一次实际公式
-        // (实际行为复制自 dedup.ts:88-97):
-        //   bump heat + 0.3 钳到 1.0, last_reconsolidated = now, updated = now,
-        //   tag 合并
-        const node = repo.nodes.getNode(nodeId);
-        if (!node) return;
-        const ts = new Date().toISOString();
-        let mergedTags: string | undefined;
-        if (opts?.newTags && opts.newTags.length > 0) {
-          const existing = node.tags ? JSON.parse(node.tags) as string[] : [];
-          mergedTags = JSON.stringify([...new Set([...existing, ...opts.newTags])]);
-        }
-        db.prepare(
-          mergedTags
-            ? `UPDATE nodes SET heat = MIN(heat + 0.3, 1.0), last_reconsolidated = ?, updated = ?, tags = ? WHERE id = ?`
-            : `UPDATE nodes SET heat = MIN(heat + 0.3, 1.0), last_reconsolidated = ?, updated = ? WHERE id = ?`,
-        ).run(...(mergedTags ? [ts, ts, mergedTags, nodeId] : [ts, ts, nodeId]));
-        // 简单忽略 real 引用(避免未使用变量警告)
-        void real;
-        void newContent;
-        void reason;
-      },
-    );
-
     await digest(repo, {
       content: 'similar new content that triggers dedup merge',
       async: false,
@@ -974,13 +936,6 @@ describe('digest - merge path with real reconsolidateNode', () => {
       confirmedLinks: [],
       pendingLinks: [],
     });
-    // 在 dedup.ts 内部:opts.newTags + existing.tags → 去重 union
-    // 我们让 mock 直接代理真行为(用 vi.importActual)
-    const realDedup = await vi.importActual<typeof import('../../src/graph/dedup.js')>(
-      '../../src/graph/dedup.js',
-    );
-    vi.mocked(reconsolidateNode).mockImplementation(realDedup.reconsolidateNode);
-
     await digest(repo, {
       content: 'similar content with new tags',
       tags: ['shared', 'newtag'],
@@ -1269,5 +1224,140 @@ describe('assessContentQuality boundary tests', () => {
     });
     const node = getNode(db, result.created_nodes![0].id);
     expect(node!.heat).toBeCloseTo(0.85, 2);
+  });
+});
+
+describe('去重写入保全', () => {
+  async function enterMerge(content = 'original target with some details') {
+    const target = seedNode(db, { content, heat: 0.5 });
+    vi.mocked(isVecLoaded).mockReturnValue(true);
+    vi.mocked(findLandingConnections).mockReturnValue({
+      action: 'merge', mergeTarget: target.id, confirmedLinks: [], pendingLinks: [],
+    });
+    return target;
+  }
+
+  it.each(['error', 'empty', 'short', 'unchanged'])('未能合并时仍可检索源记忆 (%s)', async outcome => {
+    const target = await enterMerge();
+    const { callLLM } = await import('../../src/llm/client.js');
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      if (outcome === 'error') throw new Error('offline');
+      return outcome === 'empty' ? ' ' : outcome === 'short' ? 'x' : target.content;
+    });
+    const content = 'original target with an additional fact';
+    const result = await digest(repo, { content, async: false });
+    expect(callLLM).toHaveBeenCalledTimes(1);
+    expect(getNode(db, result.created_nodes![0].id)).toMatchObject({ content, archived: 0 });
+    expect(getNode(db, target.id)?.content).toEqual(target.content);
+    expect(db.prepare("SELECT 1 FROM timeline_events WHERE subtype='dedup_merge'").get()).toBeUndefined();
+    expect((await import('../../src/db/vectors.js')).deleteVector).not.toHaveBeenCalled();
+  });
+
+  it.each(['', ' (new)'])('模型仅复述短片段时保留长文和来源，附加后缀 %j', async suffix => {
+    const target = await enterMerge('old detail '.repeat(100));
+    const content = 'new detail only';
+    const { callLLM } = await import('../../src/llm/client.js');
+    vi.mocked(callLLM).mockResolvedValueOnce(content + suffix);
+    const result = await digest(repo, { content, async: false });
+    expect(callLLM).toHaveBeenCalledTimes(1);
+    expect(getNode(db, target.id)).toMatchObject({ content: target.content, version: target.version });
+    expect(getNode(db, result.created_nodes![0].id)).toMatchObject({ content, archived: 0 });
+    expect(db.prepare("SELECT 1 FROM timeline_events WHERE subtype='dedup_merge'").get()).toBeUndefined();
+    expect((await import('../../src/db/vectors.js')).deleteVector).not.toHaveBeenCalled();
+  });
+
+  it.each(['source', 'target'])('不覆盖模型等待期间的编辑 (%s)', async side => {
+    const target = await enterMerge();
+    const { callLLM } = await import('../../src/llm/client.js');
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      expect(db.inTransaction).toBe(false);
+      db.prepare('UPDATE nodes SET content=?, edit_seq=edit_seq+1 WHERE id ' + (side === 'target' ? '=' : '!=') + ' ?')
+        .run('manual correction', target.id);
+      return 'stale merged content from the old input';
+    });
+    const content = 'incoming additional fact';
+    const result = await digest(repo, { content, async: false });
+    expect(getNode(db, target.id)?.content).toBe(side === 'target' ? 'manual correction' : target.content);
+    expect(getNode(db, result.created_nodes![0].id)).toMatchObject({
+      content: side === 'source' ? 'manual correction' : content, archived: 0,
+    });
+  });
+
+  it('来源归档失败会回滚目标改写、版本历史及加热', async () => {
+    const target = await enterMerge();
+    const source = seedNode(db, { content: target.content + ' additional fact' });
+    db.exec(`CREATE TRIGGER stop_archive BEFORE UPDATE OF archived ON nodes WHEN NEW.archived=1
+      BEGIN SELECT RAISE(ABORT, 'archive error'); END`);
+    const { callLLM } = await import('../../src/llm/client.js');
+    vi.mocked(callLLM).mockResolvedValueOnce(source.content);
+    await expect(reconsolidateNode(db, target.id, source.content, 'merge', { source })).rejects.toThrow('archive error');
+    expect(getNode(db, target.id)).toEqual(target);
+    expect(getNode(db, source.id)).toEqual(source);
+    expect(db.prepare('SELECT COUNT(*) FROM node_versions').pluck().get()).toBe(0);
+  });
+});
+
+describe('异步写入的认领和重试', () => {
+  it('同步导入已保存原文时，索引故障仍把节点身份交还给来源队列', async () => {
+    vi.mocked(isVecLoaded).mockReturnValue(true);
+    vi.spyOn(repo.vectors, 'insertSegmentVectors').mockRejectedValueOnce(new Error('index unavailable'));
+    const content = '来源可用该标识提交或撤销已保存的原文';
+    const result = await digest(repo, { content, async: false, source: { tool: 'logseq' }, skipDedupMerge: true });
+    expect(result.status).toBe('processed');
+    expect(getNode(db, result.created_nodes![0].id)).toMatchObject({ content });
+  });
+
+  it('原文落库后索引失败，重试复用同一节点并保留唯一的创建记录', async () => {
+    vi.mocked(isVecLoaded).mockReturnValue(true);
+    const insert = vi.spyOn(repo.vectors, 'insertSegmentVectors')
+      .mockRejectedValueOnce(new Error('fixture index unavailable')).mockResolvedValue(0);
+    const input = { content: '一段应当仅入库一次的内容', _retryStreamRef: 'stream/2026-01-01.md#s-test' };
+    await expect(processDigestRetry(repo, input, 'same-trace')).rejects.toThrow('fixture index');
+    await processDigestRetry(repo, input, 'same-trace');
+    const ids = db.prepare('SELECT id FROM nodes').pluck().all();
+    expect(ids).toHaveLength(1);
+    expect(insert.mock.calls.map(args => args[0])).toEqual([ids[0], ids[0]]);
+    expect(db.prepare("SELECT COUNT(*) FROM operation_log WHERE operation='digest'").pluck().get()).toBe(1);
+    expect(db.prepare('SELECT COUNT(*) FROM strategy_feedback').pluck().get()).toBe(1);
+  });
+
+  it('重试不还原期间手动编辑或已归档的原文', async () => {
+    const input = { content: '原始内容不应覆盖用户后续编辑' };
+    await processDigestRetry(repo, input, 'old-trace');
+    db.exec("UPDATE nodes SET content='用户已经修订的版本', archived=1, edit_seq=edit_seq+2");
+    vi.mocked(isVecLoaded).mockReturnValue(true);
+    const insert = vi.spyOn(repo.vectors, 'insertSegmentVectors').mockResolvedValue(0);
+    await processDigestRetry(repo, input, 'old-trace');
+    expect(db.prepare('SELECT content,archived FROM nodes').all()).toEqual([{ content: '用户已经修订的版本', archived: 1 }]);
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('过期任务迟到后不删除也不重置已重新认领的工作 (%s)', async success => {
+    const { waitForBackgroundWork } = await import('../../src/utils/background-work.js');
+    const { claimNextPendingDigest } = await import('../../src/db/pending-digests.js');
+    vi.mocked(isVecLoaded).mockReturnValue(true);
+    let finish!: () => void;
+    const paused = new Promise<void>(resolve => { finish = resolve; });
+    vi.spyOn(repo.vectors, 'insertSegmentVectors').mockImplementation(async () => {
+      await paused;
+      if (!success) throw new Error('late failure');
+      return 0;
+    });
+    const accepted = await digest(repo, { content: '异步索引的陈旧认领' });
+    expect(accepted.status).toBe('accepted');
+    db.exec("UPDATE pending_digests SET processing_started_at='2000-01-01',next_retry_at='2000-01-01'");
+    const newer = claimNextPendingDigest(db)!;
+    expect(newer.retry_count).toBe(1);
+    finish();
+    await waitForBackgroundWork();
+    expect(db.prepare('SELECT status,retry_count FROM pending_digests WHERE id=?').get(newer.id))
+      .toEqual({ status: 'processing', retry_count: 1 });
+  });
+
+  it('队列写入未成功时先完成同步写入，再告知调用方已保存', async () => {
+    db.exec("CREATE TRIGGER no_queue BEFORE INSERT ON pending_digests BEGIN SELECT RAISE(ABORT,'queue unavailable'); END");
+    const result = await digest(repo, { content: '不能谎报已接受的未持久化任务' });
+    expect(result.status).toBe('processed');
+    expect(getNode(db, result.created_nodes![0].id)?.content).toBe('不能谎报已接受的未持久化任务');
   });
 });

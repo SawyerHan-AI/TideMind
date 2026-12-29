@@ -1,6 +1,29 @@
+import { withApplyGuard } from '../../../src/db/sync-guard.js'
+import { captureVectorParentSync } from '@server/db/vector-parent-sync.js'
 import type Database from 'better-sqlite3'
+import { manifestCausalSeq, normalizeTs } from './reconciler-utils.js'
 
 export type CloudTable = 'nodes' | 'links'
+
+// Only the fixed SQL templates below are cached. Bind every incoming value.
+const statements = new WeakMap<Database.Database, Map<string, Database.Statement>>()
+function statement(db: Database.Database, sql: string): Database.Statement {
+  let cache = statements.get(db)
+  if (!cache) {
+    cache = new Map()
+    statements.set(db, cache)
+  }
+  let stmt = cache.get(sql)
+  if (!stmt) {
+    stmt = db.prepare(sql)
+    cache.set(sql, stmt)
+  }
+  return stmt
+}
+
+function hasTable(db: Database.Database, name: string): boolean {
+  return !!statement(db, "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'").get(name)
+}
 
 function toBool(value: unknown): boolean {
   return value === true || value === 1 || value === '1' || value === 'true'
@@ -21,18 +44,18 @@ function jsonArrayText(value: unknown): string {
 
 function deleteVectorIfPresent(db: Database.Database, nodeId: string): void {
   try {
-    db.prepare('DELETE FROM metadata WHERE key=?').run(`vector.projection_checksum:${nodeId}`)
-    const segments = db.prepare(
+    statement(db, 'DELETE FROM metadata WHERE key=?').run(`vector.projection_checksum:${nodeId}`)
+    const segments = statement(db,
       'SELECT segment_id FROM node_segments WHERE node_id = ?',
     ).all(nodeId) as Array<{ segment_id: string }>
     try {
-      const deleteVec = db.prepare('DELETE FROM nodes_vec WHERE id = ?')
+      const deleteVec = statement(db, 'DELETE FROM nodes_vec WHERE id = ?')
       for (const segment of segments) deleteVec.run(segment.segment_id)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (!/no such (table|module):/i.test(msg)) throw err
     }
-    db.prepare('DELETE FROM node_segments WHERE node_id = ?').run(nodeId)
+    statement(db, 'DELETE FROM node_segments WHERE node_id = ?').run(nodeId)
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     if (!/no such (table|module):/i.test(msg)) throw err
@@ -41,25 +64,24 @@ function deleteVectorIfPresent(db: Database.Database, nodeId: string): void {
 
 /** ISO `updated` 时间戳比较:a >= b。null/无效当最旧(epoch),两者皆无效时返回 true(取云端,与历史无条件覆盖一致)。 */
 function updatedGte(a: unknown, b: unknown): boolean {
-  const ta = typeof a === 'string' ? Date.parse(a) : NaN
-  const tb = typeof b === 'string' ? Date.parse(b) : NaN
-  const va = Number.isNaN(ta) ? -Infinity : ta
-  const vb = Number.isNaN(tb) ? -Infinity : tb
-  return va >= vb
+  if (a === b) return true // 相同的无效值也都按 -Infinity 比较。
+  const parse = (value: unknown) => typeof value === 'string' ? normalizeTs(value, -Infinity) : -Infinity
+  return parse(a) >= parse(b)
 }
 
 /**
- * 内容方向裁决:云端内容是否不旧于本地。`(edit_seq, updated)` 字典序——edit_seq 为主、
- * updated 次。edit_seq 缺失(旧数据/旧客户端,默认 0)时退化为纯 `updated` 比较,与 M1 一致。
- * 这是 M3 关死"云端代谢晚于编辑、但基于旧版本改写"对抗态的核心:用户编辑 bump edit_seq,
- * 过时代谢的 edit_seq 不超过本地 → 内容保留本地。
+ * 内容方向与清单、上传一致。旧节点缺少正 edit_seq 时使用正文 version，
+ * 链接没有 version。同序再比 updated。归档与恢复单独比较真实 edit_seq。
  */
 function contentTakesCloud(
   cloud: { edit_seq?: unknown; updated?: unknown },
-  local: { edit_seq?: number; updated?: string },
+  local: { edit_seq?: number; updated?: string; version?: number },
+  nodeVersion?: number,
 ): boolean {
-  const ce = Number(cloud.edit_seq ?? 0)
-  const le = Number(local.edit_seq ?? 0)
+  const ce = manifestCausalSeq({ edit_seq: Number(cloud.edit_seq), version: nodeVersion })
+  // 双方均无可比较的编辑序号时沿用旧协议按时间判断。不能把插入时的
+  // version 默认值 1 当作云端发送的编辑序号，覆盖本地明确的 edit_seq。
+  const le = ce === 0 ? Number(local.edit_seq ?? 0) : manifestCausalSeq(local)
   if (ce !== le) return ce > le
   return updatedGte(cloud.updated, local.updated)
 }
@@ -67,8 +89,7 @@ function contentTakesCloud(
 /** 下行版本防护开关:metadata['cloud.downlink_guard']。默认开;显式设为 'off' 时回退到无条件覆盖(逃生舱)。 */
 function downlinkGuardEnabled(db: Database.Database): boolean {
   try {
-    const row = db
-      .prepare(`SELECT value FROM metadata WHERE key = 'cloud.downlink_guard'`)
+    const row = statement(db, `SELECT value FROM metadata WHERE key = 'cloud.downlink_guard'`)
       .get() as { value?: string } | undefined
     return row?.value !== 'off'
   } catch {
@@ -76,9 +97,40 @@ function downlinkGuardEnabled(db: Database.Database): boolean {
   }
 }
 
+const nodeColumns = 'id type content title heat refinement connectivity independence specificity subjectivity actuality is_crystal is_tag is_meta source_tool source_session source_stream source_timestamp tags created last_reconsolidated version archived is_keystone is_superseded source_device maturity_score updated edit_seq decay_gen'.split(' ')
+const linkColumns = 'id from_id to_id relation strength note auto status created updated edit_seq deleted'.split(' ')
+
+// Replays are common after interrupted pulls. Test all persisted fields with
+// SQLite's NULL-safe equality before touching FTS, tag and graph indexes.
+function rowUpdater(table: CloudTable, fields: string[]) {
+  const sql = `UPDATE ${table} SET ${fields.map(col => col + '=?').join(',')} WHERE id=?
+    AND (${fields.join(',')}) IS NOT (${fields.map(() => '?').join(',')})`
+  return (db: Database.Database, id: unknown, values: unknown[]) => {
+    statement(db, sql).run(...values, id, ...values)
+  }
+}
+
+function rowWriter(table: CloudTable, columns: string[]) {
+  const update = rowUpdater(table, columns.slice(1))
+  const insert = `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
+  return (db: Database.Database, exists: boolean, values: unknown[]) => {
+    if (!exists) {
+      statement(db, insert).run(...values)
+      return
+    }
+    update(db, values[0], values.slice(1))
+  }
+}
+const writeNode = rowWriter('nodes', nodeColumns)
+const writeLink = rowWriter('links', linkColumns)
+const updateNodeDerived = rowUpdater('nodes', [
+  'heat', 'connectivity', 'independence', 'maturity_score', 'is_keystone', 'is_superseded', 'decay_gen',
+])
+const updateLinkStrength = rowUpdater('links', ['strength'])
+
 /** 无条件整行写入(新节点 / 云端归档 / 关闭防护 / 云端较新时用)。
  *  localSuperseded:调用方传入的本地 is_superseded 态,与云端值 OR 合并(单调粘滞)。 */
-function insertFullNodeRow(db: Database.Database, row: Record<string, unknown>, localSuperseded = false): void {
+function insertFullNodeRow(db: Database.Database, row: Record<string, unknown>, exists: boolean, localSuperseded = false): void {
   // 纵深防御(2026-06-18 supersede-heat-cloud-roundtrip):退休(superseded)节点的派生字段
   // 必须落地板。即便服务端因旧版本/部署 skew 仍下发高 heat/connectivity/maturity,本地镜像
   // 也强制 heat=0.01/connectivity=0/maturity_score=0,杜绝旧版本在图谱里以高热/大节点复活。
@@ -91,7 +143,6 @@ function insertFullNodeRow(db: Database.Database, row: Record<string, unknown>, 
   // REPLACE deletes the parent row and cascades durable bundles/upload work.
   // Update in place so a score-only sync cannot erase locally preserved data.
   const sup = localSuperseded || toBool(row.is_superseded)
-  const columns = 'id type content title heat refinement connectivity independence specificity subjectivity actuality is_crystal is_tag is_meta source_tool source_session source_stream source_timestamp tags created last_reconsolidated version archived is_keystone is_superseded source_device maturity_score updated edit_seq decay_gen'.split(' ')
   const values = [
     row.id,
     row.type ?? 'fact',
@@ -126,60 +177,51 @@ function insertFullNodeRow(db: Database.Database, row: Record<string, unknown>, 
   ]
   // Explicit UPDATE/INSERT preserves children and the conflict policy of existing
   // dirty/tag triggers (SQLite UPSERT can override trigger OR REPLACE handling).
-  db.transaction(() => {
-    const updated = db.prepare(`UPDATE nodes SET ${columns.slice(1).map(column => `${column}=?`).join(',')} WHERE id=?`)
-      .run(...values.slice(1), values[0])
-    if (!updated.changes) db.prepare(`INSERT INTO nodes (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`)
-      .run(...values)
-  }).immediate()
+  writeNode(db, exists, values)
+  captureVectorParentSync(db)?.([row])
 }
 
 /**
- * 下行 apply 一个云端节点行(M1:`updated` wall-clock 字段分层防护)。
- *
- * 分三种情形:
- *  1. 新节点 / 关闭防护 / 云端归档(tombstone 优先,与服务端 reconcile-policy 对称)→ 整行写入。
- *  2. 云端 active 且 `updated` 不旧于本地 → 整行写入(现行为)。
- *  3. 本地内容更新(本地有未上行编辑)→ **只更新与内容无关的运行派生字段**(heat/connectivity/
- *     independence/maturity_score 等),内容及其分类/提炼结果(content/title/type/tags/三维/
- *     archived/version)与 `updated` **保留本地**。
- *
- * 情形 3 是止血 current-state #4(下行盲覆盖永久丢失本地未上行编辑)的关键:既不丢用户编辑,
- * 又让派生字段继续跟随云端代谢权威;且因 `updated` 保留本地(更新),后续 reconcile 仍判定
- * "本地较新"从而把本地新内容上行。M3 会把 `updated` 比较升级为 `(edit_seq, updated)` 因果版本,
- * 关死"云端代谢晚于编辑、但基于旧版本改写"的对抗态。
+ * 和上传、清单仲裁一致，归档状态不同时先比 edit_seq，同序保留归档。
+ * 旧版省略 edit_seq 的归档仍生效。较旧的归档时间不能覆盖较新的正文。
+ * 单独调用时，从读取本地版本到更新行及清理向量都在同一写事务中。
  */
 export function applyCloudNodeRow(db: Database.Database, row: Record<string, unknown>): void {
+  if (!db.inTransaction) return db.transaction(() => applyCloudNodeRow(db, row)).immediate()
   const id = row.id
+  if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid cloud node id')
   const cloudArchived = toBool(row.archived)
+  const local = statement(db, 'SELECT edit_seq, version, updated, archived, is_superseded, content, title FROM nodes WHERE id = ?')
+    .get(id) as { edit_seq: number; version: number; updated: string; archived: number; is_superseded: number; content: string; title: string | null } | undefined
 
-  if (typeof id !== 'string') {
-    insertFullNodeRow(db, row)
+  if (!local || !downlinkGuardEnabled(db)) {
+    insertFullNodeRow(db, row, !!local)
+    if (cloudArchived || (local && (local.content !== row.content || (local.title ?? null) !== (row.title ?? null)))) deleteVectorIfPresent(db, id)
     return
   }
 
-  const local = db
-    .prepare(`SELECT edit_seq, updated, is_superseded, content, title FROM nodes WHERE id = ?`)
-    .get(id) as { edit_seq?: number; updated?: string; is_superseded?: number; content?: string; title?: string | null } | undefined
-
-  // 情形 1:新节点 / 云端归档(tombstone 优先,不受本地 edit_seq/updated 阻拦)/ 关闭防护 → 整行写入。
-  // F1 修复(2026-06-24 logseq-orphan):local 存在且 guard 开(主要是 cloudArchived 子情况)时传
-  // localSuperseded 做 is_superseded OR 单调,防陈旧云端 active 整行覆盖把本地退休节点复活——这是
-  // supersede-heat 审计标 LOW-3 未修的 Case1 洞,实测在 2026-06-21/23 复活了 ~3000 个退休孤儿。
-  // !local(新节点无本地态)与 guard-off(逃生舱,放弃所有下行防护)传 false 维持既定语义。
-  const guardOn = downlinkGuardEnabled(db)
-  if (!local || cloudArchived || !guardOn) {
-    insertFullNodeRow(db, row, !!local && guardOn ? (local.is_superseded ?? 0) === 1 : false)
-    if (cloudArchived || (local && (local.content !== row.content || (local.title ?? null) !== (row.title ?? null)))) deleteVectorIfPresent(db, id)
-    return
+  const cloudSeq = Number(row.edit_seq ?? 0)
+  const localArchived = local.archived === 1
+  if (cloudArchived !== localArchived) {
+    if (cloudArchived && row.edit_seq != null && cloudSeq < local.edit_seq) return
+    if (localArchived && cloudSeq <= local.edit_seq) return
+    if (cloudArchived && !updatedGte(row.updated, local.updated)) {
+      const retired = local.is_superseded === 1 || toBool(row.is_superseded)
+      statement(db, `UPDATE nodes SET archived=1, edit_seq=MAX(edit_seq, ?), is_superseded=?,
+        heat=CASE WHEN ? THEN 0.01 ELSE heat END, connectivity=CASE WHEN ? THEN 0 ELSE connectivity END,
+        maturity_score=CASE WHEN ? THEN 0 ELSE maturity_score END WHERE id=?`)
+        .run(cloudSeq, Number(retired), Number(retired), Number(retired), Number(retired), id)
+      deleteVectorIfPresent(db, id)
+      return
+    }
   }
 
   // 情形 2:云端内容不旧于本地((edit_seq, updated) 字典序)→ 整行取云端。
   // HIGH-B 修复:传本地 is_superseded 做 OR 合并 —— 多设备并发下,另一端陈旧 active 但 edit_seq 更高
   // 的行会经 contentTakesCloud 走到这里,不能把本地刚退休节点翻回 active(supersede 单调)。
-  if (contentTakesCloud(row, local)) {
-    if (local.content !== row.content || (local.title ?? null) !== (row.title ?? null)) deleteVectorIfPresent(db, id)
-    insertFullNodeRow(db, row, (local.is_superseded ?? 0) === 1)
+  if (cloudArchived !== localArchived || contentTakesCloud(row, local, Number(row.version))) {
+    if (cloudArchived || local.content !== row.content || (local.title ?? null) !== (row.title ?? null)) deleteVectorIfPresent(db, id)
+    insertFullNodeRow(db, row, true, local.is_superseded === 1)
     return
   }
 
@@ -199,13 +241,7 @@ export function applyCloudNodeRow(db: Database.Database, row: Record<string, unk
   // supEffective 据合并值判定 → 本地已退休时强制三字段落地板。
   const localSuperseded = (local.is_superseded ?? 0) === 1
   const supEffective = localSuperseded || toBool(row.is_superseded)
-  db.prepare(`
-    UPDATE nodes SET
-      heat = ?, connectivity = ?, independence = ?,
-      maturity_score = ?,
-      is_keystone = ?, is_superseded = ?, decay_gen = ?
-    WHERE id = ?
-  `).run(
+  updateNodeDerived(db, id, [
     supEffective ? 0.01 : Number(row.heat ?? 1.0),
     supEffective ? 0 : Number(row.connectivity ?? 0.0),
     Number(row.independence ?? 0.0),
@@ -213,30 +249,24 @@ export function applyCloudNodeRow(db: Database.Database, row: Record<string, unk
     toBool(row.is_keystone) ? 1 : 0,
     supEffective ? 1 : 0,
     Number(row.decay_gen ?? 0),
-    id,
-  )
+  ])
 }
 
 export function applyCloudLinkRow(db: Database.Database, row: Record<string, unknown>): void {
+  if (!db.inTransaction) return db.transaction(() => applyCloudLinkRow(db, row)).immediate()
   const id = row.id
+  if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid cloud link id')
   // M10 + links 下行防护(审计 HIGH):本地 link 若 (edit_seq, updated) 更新(有未上行的编辑/软删)
   // → 不被云端旧版本盲覆盖。否则本地软删(deleted=1、edit_seq 已 bump)会被云端 deleted=0 下行
   // 复活,或本地 link 编辑被云端 strength decay 的旧版本覆盖丢失(对齐 nodes 的 contentTakesCloud)。
-  if (typeof id === 'string' && downlinkGuardEnabled(db)) {
-    const local = db
-      .prepare(`SELECT edit_seq, updated FROM links WHERE id = ?`)
-      .get(id) as { edit_seq?: number; updated?: string } | undefined
-    if (local && !contentTakesCloud(row, local)) {
-      // Cloud strength is derived; preserve newer local semantic edits.
-      db.prepare('UPDATE links SET strength = ? WHERE id = ?').run(Number(row.strength ?? 0.5), id)
-      return
-    }
+  const local = statement(db, 'SELECT edit_seq, updated FROM links WHERE id = ?')
+    .get(id) as { edit_seq?: number; updated?: string } | undefined
+  if (local && downlinkGuardEnabled(db) && !contentTakesCloud(row, local)) {
+    // Cloud strength is derived; preserve newer local semantic edits.
+    updateLinkStrength(db, id, [Number(row.strength ?? 0.5)])
+    return
   }
-  db.prepare(`
-    INSERT OR REPLACE INTO links (
-      id, from_id, to_id, relation, strength, note, auto, status, created, updated, edit_seq, deleted
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-  `).run(
+  writeLink(db, !!local, [
     row.id,
     row.from_id,
     row.to_id,
@@ -249,33 +279,22 @@ export function applyCloudLinkRow(db: Database.Database, row: Record<string, unk
     row.updated ?? row.created ?? new Date().toISOString(),
     Number(row.edit_seq ?? 0),
     toBool(row.deleted) ? 1 : 0,
-  )
+  ])
 }
 
-/**
- * 回声抑制(M6):下行 apply 期间置 sync_apply_guard.applying=1,使 nodes/links 写触发器不记
- * 脏集(cloud_dirty),避免"下行写入被当成本地写又上行"的回声环。guard 表不存在(旧 schema 未
- * 迁移)时静默跳过(那种库也没触发器,无需抑制)。
- */
-export function withApplyGuard<T>(db: Database.Database, fn: () => T): T {
-  let guarded = false
-  try {
-    db.prepare(`UPDATE sync_apply_guard SET applying = 1 WHERE k = 0`).run()
-    guarded = true
-  } catch { /* 无 guard 表 → 无触发器,无需抑制 */ }
-  try {
-    return fn()
-  } finally {
-    if (guarded) {
-      try { db.prepare(`UPDATE sync_apply_guard SET applying = 0 WHERE k = 0`).run() } catch { /* 同上 */ }
-    }
-  }
-}
+export { withApplyGuard }
 
 export function parseCloudSyncVersion(raw: unknown): number | null {
   const version = typeof raw === 'number' ? raw
     : typeof raw === 'string' && /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : NaN
   return Number.isSafeInteger(version) && version >= 0 ? version : null
+}
+
+// Cache statements per connection, never the result of the legacy schema check.
+export function prepareDeadLetterAck(db: Database.Database): Database.Statement | null {
+  return hasTable(db, 'cloud_sync_dead_letters')
+    ? statement(db, 'DELETE FROM cloud_sync_dead_letters WHERE resource_table = ? AND resource_id = ? AND sync_version <= ?')
+    : null
 }
 
 export function applyCloudRows(
@@ -284,12 +303,9 @@ export function applyCloudRows(
   rows: Array<Record<string, unknown>>,
 ): void {
   if (rows.length === 0) return
-  const hasDeadLetters = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cloud_sync_dead_letters'").get()
-  const acknowledge = hasDeadLetters
-    ? db.prepare('DELETE FROM cloud_sync_dead_letters WHERE resource_table = ? AND resource_id = ? AND sync_version <= ?')
-    : null
-  const insert = db.transaction((items: Array<Record<string, unknown>>) => {
-    for (const row of items) {
+  const acknowledge = prepareDeadLetterAck(db)
+  withApplyGuard(db, () => {
+    for (const row of rows) {
       if (table === 'nodes') applyCloudNodeRow(db, row)
       else applyCloudLinkRow(db, row)
       // Reconcile is also a delivery path. Acknowledge only the version actually
@@ -300,5 +316,4 @@ export function applyCloudRows(
       }
     }
   })
-  withApplyGuard(db, () => insert(rows))
 }

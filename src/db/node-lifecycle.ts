@@ -1,11 +1,10 @@
 import type Database from 'better-sqlite3';
-import { createLink, linkExists } from './links.js';
+import { createLink, deleteLink, getLinksForNode, updateLinkStrength } from './links.js';
+import type { BrainLink } from '../types.js';
 import { deleteVector } from './vectors.js';
 import { createLogger } from '../utils/logger.js';
 import { now } from '../utils/time.js';
 import { getLocalGeneration } from '../metabolism/generation-decay.js';
-
-interface LinkRow { id: string; from_id: string; to_id: string; strength: number; }
 
 const log = createLogger('node-lifecycle');
 
@@ -103,7 +102,7 @@ export function archiveNodeWithVectors(db: Database.Database, nodeId: string): b
   // 受影响。
   return db.transaction(() => {
     const result = db.prepare(
-      'UPDATE nodes SET archived = 1, heat = 0.02, edit_seq = edit_seq + 1, updated = ? WHERE id = ? AND archived = 0',
+      'UPDATE nodes SET archived = 1, heat = 0.02, edit_seq = COALESCE(NULLIF(edit_seq, 0), version, 0) + 1, updated = ? WHERE id = ? AND archived = 0',
     ).run(now(), nodeId);
     if (result.changes > 0) deleteVector(db, nodeId);
     return result.changes > 0;
@@ -113,7 +112,7 @@ export function archiveNodeWithVectors(db: Database.Database, nodeId: string): b
 export function reArchiveNodeWithVectors(db: Database.Database, nodeId: string): boolean {
   return db.transaction(() => {
     const result = db.prepare(
-      'UPDATE nodes SET archived = 1, heat = 0.01, edit_seq = edit_seq + 1, updated = ? WHERE id = ? AND archived = 0',
+      'UPDATE nodes SET archived = 1, heat = 0.01, edit_seq = COALESCE(NULLIF(edit_seq, 0), version, 0) + 1, updated = ? WHERE id = ? AND archived = 0',
     ).run(now(), nodeId);
     if (result.changes > 0) {
       deleteVector(db, nodeId);
@@ -127,7 +126,7 @@ export function unarchiveNodeRecordOnly(db: Database.Database, nodeId: string): 
   // 被 recompute/synaptic 冻结(都过滤 archived),不重锚则恢复后(archived=0)重入衰减集,下次
   // generation 重算 gen=G−旧decay_gen 巨大 → heat=0.5 被砸到 0.01,M5 恢复在 heat 维度失效。
   const result = db.prepare(
-    'UPDATE nodes SET archived = 0, heat = 0.5, edit_seq = edit_seq + 1, decay_gen = ?, updated = ? WHERE id = ? AND archived = 1',
+    'UPDATE nodes SET archived = 0, heat = 0.5, edit_seq = COALESCE(NULLIF(edit_seq, 0), version, 0) + 1, decay_gen = ?, updated = ? WHERE id = ? AND archived = 1',
   ).run(getLocalGeneration(db), now(), nodeId);
   return result.changes > 0;
 }
@@ -143,92 +142,72 @@ export function retireNodeWithoutReplacement(db: Database.Database, nodeId: stri
   // (对比 deleteNodeDependentsBatch:节点行随后被 DELETE,FK 要求边先物理删,那里保持硬删。)
   const ts = now();
   db.transaction(() => {
-    db.prepare('UPDATE nodes SET is_superseded = 1, heat = 0.01, connectivity = 0, maturity_score = 0, edit_seq = edit_seq + 1, updated = ? WHERE id = ?').run(ts, nodeId);
+    db.prepare('UPDATE nodes SET is_superseded = 1, heat = 0.01, connectivity = 0, maturity_score = 0, edit_seq = COALESCE(NULLIF(edit_seq, 0), version, 0) + 1, updated = ? WHERE id = ?').run(ts, nodeId);
     db.prepare('UPDATE links SET deleted = 1, updated = ?, edit_seq = edit_seq + 1 WHERE (from_id = ? OR to_id = ?) AND deleted = 0').run(ts, nodeId, nodeId);
   })();
 }
 
 export function markNodeSupersededRecordOnly(db: Database.Database, nodeId: string): void {
-  db.prepare('UPDATE nodes SET is_superseded = 1, heat = 0.01, connectivity = 0, maturity_score = 0, edit_seq = edit_seq + 1, updated = ? WHERE id = ?').run(now(), nodeId);
+  db.prepare('UPDATE nodes SET is_superseded = 1, heat = 0.01, connectivity = 0, maturity_score = 0, edit_seq = COALESCE(NULLIF(edit_seq, 0), version, 0) + 1, updated = ? WHERE id = ?').run(now(), nodeId);
 }
 
-/**
- * Mark oldNodeId as superseded by newNodeId and migrate its graph edges.
- *
- * 整体包事务:十几条 UPDATE/INSERT/DELETE 跨 links + nodes 多表写入,中途崩溃
- * 会留下"is_superseded=1 但 links 仍指向老节点"的孤儿状态(与 v15/v16 修补的
- * 孤儿向量同源)。better-sqlite3 嵌套自动转 SAVEPOINT,与上层 transaction 兼容。
- */
+// Keep the same identity and user-choice precedence as duplicate-link-gc.
+// A shared endpoint alone does not make two relations interchangeable.
+function edgeKey(link: BrainLink): string {
+  return JSON.stringify([link.from_id, link.to_id, link.relation[0]?.type ?? '', link.note ?? '']);
+}
+
+const edgePriority = { rejected_by_user: 2, confirmed: 1, pending: 0 };
+
+/** Redirect graph edges and keep exactly one directed version link. */
 export function supersedeNodeWithLinks(
   db: Database.Database,
   oldNodeId: string,
   newNodeId: string,
 ): void {
+  if (oldNodeId === newNodeId) return;
   db.transaction(() => {
-    // 事务内一致时间戳：所有 link 重定向使用同一 updated 值，避免微秒级漂移。
-    // 必须 bump updated，否则 reconcile 看不到 supersede 的 link reroute（manifest LWW）。
     const ts = now();
+    const original = getLinksForNode(db, oldNodeId, { includeRejected: true });
+    const existing = getLinksForNode(db, newNodeId, { includeRejected: true });
+    const targets = new Map(existing.map(link => [edgeKey(link), link]));
+    const move = db.prepare('UPDATE links SET from_id = ?, to_id = ?, updated = ?, edit_seq = edit_seq + 1 WHERE id = ?');
+    let versionLink = original.find(link => link.from_id === oldNodeId && link.to_id === newNodeId
+      && link.status === 'confirmed' && link.relation[0]?.type === 'updates');
 
-    const outLinks = db.prepare(
-      'SELECT * FROM links WHERE from_id = ? AND to_id != ? AND deleted = 0',
-    ).all(oldNodeId, newNodeId) as LinkRow[];
-
-    const inLinks = db.prepare(
-      'SELECT * FROM links WHERE to_id = ? AND from_id != ? AND deleted = 0',
-    ).all(oldNodeId, newNodeId) as LinkRow[];
-
-    for (const link of outLinks) {
-      const existingLinkOnNew = db.prepare(
-        'SELECT id, strength FROM links WHERE from_id = ? AND to_id = ? AND deleted = 0',
-      ).get(newNodeId, link.to_id) as Pick<LinkRow, 'id' | 'strength'> | undefined;
-
-      if (!existingLinkOnNew) {
-        db.prepare('UPDATE links SET from_id = ?, updated = ?, edit_seq = edit_seq + 1 WHERE id = ?').run(newNodeId, ts, link.id);
-      } else if (link.strength > existingLinkOnNew.strength) {
-        db.prepare('UPDATE links SET strength = ?, updated = ? WHERE id = ?').run(link.strength, ts, existingLinkOnNew.id);
+    for (const link of original) {
+      const from = link.from_id === oldNodeId ? newNodeId : link.from_id;
+      const to = link.to_id === oldNodeId ? newNodeId : link.to_id;
+      if (from === to) continue;
+      const redirected = { ...link, from_id: from, to_id: to };
+      const key = edgeKey(redirected);
+      const previous = targets.get(key);
+      if (previous) {
+        const winner = edgePriority[link.status] > edgePriority[previous.status] ? redirected : previous;
+        const strength = Math.max(link.strength, previous.strength);
+        if (strength > winner.strength) updateLinkStrength(db, winner.id, strength);
+        winner.strength = strength;
+        if (winner === previous) continue;
+        deleteLink(db, previous.id);
       }
+      move.run(from, to, ts, link.id);
+      targets.set(key, redirected);
     }
 
-    for (const link of inLinks) {
-      const existingLinkOnNew = db.prepare(
-        'SELECT id, strength FROM links WHERE from_id = ? AND to_id = ? AND deleted = 0',
-      ).get(link.from_id, newNodeId) as Pick<LinkRow, 'id' | 'strength'> | undefined;
+    versionLink ??= createLink(db, {
+      from_id: oldNodeId, to_id: newNodeId,
+      relation: [{ type: 'updates', confidence: 0.9 }],
+      strength: 0.9, note: '节点版本更新', auto: true, status: 'confirmed',
+    }) ?? undefined;
+    if (!versionLink) throw new Error('Missing version link');
 
-      if (!existingLinkOnNew) {
-        db.prepare('UPDATE links SET to_id = ?, updated = ?, edit_seq = edit_seq + 1 WHERE id = ?').run(newNodeId, ts, link.id);
-      } else if (link.strength > existingLinkOnNew.strength) {
-        db.prepare('UPDATE links SET strength = ?, updated = ? WHERE id = ?').run(link.strength, ts, existingLinkOnNew.id);
-      }
-    }
-
-    if (!linkExists(db, oldNodeId, newNodeId)) {
-      createLink(db, {
-        from_id: oldNodeId,
-        to_id: newNodeId,
-        relation: [{ type: 'updates', confidence: 0.9 }],
-        strength: 0.9,
-        note: '节点版本更新',
-        auto: true,
-        status: 'confirmed',
-      });
-    }
-
-    // M10:老节点**保留**(is_superseded=1)→ 未被重定向的残留边必须**软删**(deleted=1 + bump
-    // edit_seq/updated)而非硬删,否则边在 server 仍 alive、本地硬删 → reconcile 判 onlyServer
-    // 复活,指向 superseded 老节点污染 connectivity/计数。已重定向(from/to 改指 newNode)的边不在
-    // 此 WHERE 范围,不受影响;新建的 oldNode→newNode "updates" 边被 NOT(...) 排除保留。
-    db.prepare(
-      'UPDATE links SET deleted = 1, updated = ?, edit_seq = edit_seq + 1 WHERE (from_id = ? OR to_id = ?) AND NOT (from_id = ? AND to_id = ?) AND deleted = 0',
-    ).run(ts, oldNodeId, oldNodeId, oldNodeId, newNodeId);
-
-    // 退休节点的派生字段全部落地板:heat=0.01 + connectivity=0 + maturity_score=0
-    //(图谱节点大小由 connectivity 驱动,旧版本不该残留为大节点)。
-    // bump edit_seq:让 supersede 成为因果版本事件,上行 reconcile 不被并发云端代谢按
-    //(edit_seq, updated)LWW 拒收,确保"退休"状态可靠传到云端(对齐 archiveNodeWithVectors)。
-    // 三处退休函数(retire/markRecordOnly/此处)共用同一 UPDATE 形状。
-    // 参见 docs/design/supersede-heat-cloud-roundtrip-fix-2026-06-18.md。
-    db.prepare('UPDATE nodes SET is_superseded = 1, heat = 0.01, connectivity = 0, maturity_score = 0, edit_seq = edit_seq + 1, updated = ? WHERE id = ?').run(ts, oldNodeId);
-  })();
-
+    // Tombstone leftover duplicates and old self-links so other devices
+    // cannot bring them back as server-only edges.
+    db.prepare(`
+      UPDATE links SET deleted = 1, updated = ?, edit_seq = edit_seq + 1
+      WHERE (from_id = ? OR to_id = ?) AND id != ? AND deleted = 0
+    `).run(ts, oldNodeId, oldNodeId, versionLink.id);
+    markNodeSupersededRecordOnly(db, oldNodeId);
+  }).immediate();
   log.info(`节点版本替代: ${oldNodeId} -> ${newNodeId}`);
 }

@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { BrainNode } from '../types.js';
-import { getNode, updateNode } from '../db/nodes.js';
+import { getNode, isCurrentModelInput, updateNode } from '../db/nodes.js';
 import { createLink, linkExists, getLinksForNode } from '../db/links.js';
 import { isVecLoaded } from '../db/connection.js';
 import { daysAgo, now } from '../utils/time.js';
@@ -161,25 +161,14 @@ export function planReconsolidateItems(db: Database.Database, row: RecallFollowu
         if (awaitingAnnotation(nodeA)) { retryLater = true; continue; }
         if (add(`conflict:${nodeA.id}`, () => deepReconsolidate(db, nodeA, nodes, context))) conflictBudget--;
       } else if (signal.confidence >= 0.3 && signal.type === 'cross_node' && signal.nodeB) {
-        // 节点间疑似矛盾：创建 pending 链接交给 link-evaluate 判断，再深度读较旧的一方
+        // 节点间疑似矛盾：深度读较旧的一方，成功后再同时写入待评估的关联。
         const nodeB = nodes.find(n => n.id === signal.nodeB);
         if (!nodeB || linkExists(db, nodeA.id, nodeB.id)) continue;
         const target = nodeA.version <= nodeB.version ? nodeA : nodeB;
         if (awaitingAnnotation(target)) { retryLater = true; continue; }
-        if (add(`conflict:${target.id}`, async () => {
-          if (!linkExists(db, nodeA.id, nodeB.id)) {
-            createLink(db, {
-              from_id: nodeA.id,
-              to_id: nodeB.id,
-              relation: [{ type: 'contradicts', confidence: signal.confidence }],
-              strength: signal.confidence,
-              auto: true,
-              status: 'pending',
-              note: '再巩固：启发式检测到疑似矛盾',
-            });
-          }
-          await deepReconsolidate(db, target, nodes, context);
-        })) conflictBudget--;
+        if (add(`conflict:${target.id}`, () => deepReconsolidate(db, target, nodes, context, {
+          nodeA, nodeB, confidence: signal.confidence,
+        }))) conflictBudget--;
       }
     }
   }
@@ -204,46 +193,63 @@ async function deepReconsolidate(
   node: BrainNode,
   contextNodes: BrainNode[],
   callerContext?: string,
+  conflict?: { nodeA: BrainNode; nodeB: BrainNode; confidence: number },
 ): Promise<void> {
-  // 未标注的节点不做深度再巩固:annotate 尚未给出维度标注,
-  // 贸然让 LLM 判断"冲突/过时"会在缺失上下文的情况下做出错判断,
-  // 并且这类节点本该先走 annotate 再进入成熟流程。
-  if ((node.refinement ?? 0) <= 0) {
-    log.debug(`深度再巩固跳过 node=${node.id}: 未经标注 (refinement=${node.refinement})`);
-    return;
-  }
-  // legacy 熔断由调度器在 claim 之前判断，连接级熔断由队列 runner 预检；这里不再重复检查，
-  // 否则会把“暂时调不了”固化成“已处理”。
-  if (!isLlmConfigured()) {
-    const ts = now();
-    db.prepare(`
-      UPDATE nodes SET refinement = MIN(refinement + 0.1, 1.0),
-                       last_reconsolidated = ?,
-                       updated = ?
-      WHERE id = ?
-    `).run(ts, ts, node.id);
-    refreshMaturityScore(db, node.id);
-    return;
-  }
+  const annotated = (node.refinement ?? 0) > 0;
+  if (!annotated && !conflict) return;
+  if (!isCurrentModelInput(db, node)) return;
 
-  const contextContents = contextNodes
+  // 队列按条目串行执行，前一项可能已经修改后面的上下文。序号和内容共用
+  // 同一份快照，并在模型返回后连同目标节点一起核对。
+  const useModel = annotated && isLlmConfigured();
+  const contextNodesList = useModel ? contextNodes
     .filter(n => n.id !== node.id)
     .slice(0, 5)
-    .map(n => n.content);
+    .map(n => getNode(db, n.id))
+    .filter((n): n is BrainNode => !!n && !n.archived && !n.is_superseded) : [];
+  const response = useModel ? await requestReconsolidation(node, contextNodesList, callerContext) : null;
+
+  db.transaction(() => {
+    if (!isCurrentModelInput(db, node) || !contextNodesList.every(n => isCurrentModelInput(db, n))) return;
+
+    // 模型确定失败时，队列要能重新规划这条工作。若提前建边，下轮会被
+    // linkExists 误判为已完成。并发新增的关系（含用户拒绝）始终保留。
+    if (conflict) {
+      const { nodeA, nodeB, confidence } = conflict;
+      if (!isCurrentModelInput(db, nodeA) || !isCurrentModelInput(db, nodeB)) return;
+      if (!linkExists(db, nodeA.id, nodeB.id)) {
+        createLink(db, {
+          from_id: nodeA.id, to_id: nodeB.id,
+          relation: [{ type: 'contradicts', confidence }],
+          strength: confidence, auto: true, status: 'pending',
+          note: '再巩固：启发式检测到疑似矛盾',
+        });
+      }
+    }
+    // 未标注的节点不做深度读，无模型时已标注的节点沿用精炼度降级。
+    if (!annotated) return;
+    if (response === null) boostRefinement(db, node.id);
+    else applyReconsolidation(db, node, contextNodesList, callerContext, response);
+  }).immediate();
+}
+
+function requestReconsolidation(
+  node: BrainNode,
+  contextNodesList: BrainNode[],
+  callerContext?: string,
+): Promise<string> {
+  const contextContents = contextNodesList.map(n => n.content);
 
   // 包含调用方上下文作为额外信号
   if (callerContext) {
     contextContents.unshift(`[当前对话上下文] ${callerContext}`);
   }
 
-  // 构建上下文节点列表（用于序号匹配）
-  const contextNodesList = contextNodes.filter(n => n.id !== node.id).slice(0, 5);
-
   const fallbackReconPrompt = reconsolidatePrompt(node.content, contextContents, {
     created: node.created,
     version: node.version,
   });
-  const response = await callLLM({
+  return callLLM({
     system: getPrompt('reconsolidate', RECONSOLIDATE_SYSTEM),
     prompt: renderUserPrompt('reconsolidate', {
       node_content: node.content,
@@ -255,7 +261,25 @@ async function deepReconsolidate(
     maxTokens: 500,
     operationName: 'reconsolidate',
   });
+}
 
+function boostRefinement(db: Database.Database, id: string): void {
+  const ts = now();
+  db.prepare(`
+    UPDATE nodes SET refinement = MIN(refinement + 0.1, 1.0),
+                     last_reconsolidated = ?, updated = ?
+    WHERE id = ?
+  `).run(ts, ts, id);
+  refreshMaturityScore(db, id);
+}
+
+function applyReconsolidation(
+  db: Database.Database,
+  node: BrainNode,
+  contextNodesList: BrainNode[],
+  callerContext: string | undefined,
+  response: string,
+): void {
   const result = parseLLMJson<{
     needs_update?: boolean;
     updated_content?: string | null;
@@ -267,23 +291,17 @@ async function deepReconsolidate(
   }>(response);
   log.debug(`深度读结果 node=${node.id} needs_update=${result?.needs_update} conflict=${result?.conflict_detected}`);
   if (!result) {
-    const ts = now();
-    db.prepare(`
-      UPDATE nodes SET refinement = MIN(refinement + 0.1, 1.0),
-                       last_reconsolidated = ?,
-                       updated = ?
-      WHERE id = ?
-    `).run(ts, ts, node.id);
-    refreshMaturityScore(db, node.id);
+    boostRefinement(db, node.id);
     return;
   }
 
-  const contentWasUpdated = !!(result.needs_update && result.updated_content);
+  const contentWasUpdated = !!(result.needs_update === true && typeof result.updated_content === 'string' && result.updated_content.trim()
+    && result.updated_content !== node.content);
   if (contentWasUpdated) {
     updateNode(db, node.id, { content: result.updated_content!, refinement: 0 }, 'deep reconsolidation', { skipEditSeqBump: true });
   }
 
-  if (result.conflict_detected) {
+  if (result.conflict_detected === true) {
     // 按序号匹配冲突节点（如有 callerContext 占了序号 1，需要偏移）
     const indexOffset = callerContext ? 1 : 0;
     // 如果 callerContext 存在而 LLM 返回 index=1，说明把上下文本身当成冲突目标，丢弃
@@ -309,14 +327,14 @@ async function deepReconsolidate(
         strength: 0.7,
         auto: true,
         status: 'pending',
-        note: result.reason || '再巩固：检测到矛盾',
+        note: typeof result.reason === 'string' && result.reason ? result.reason : '再巩固：检测到矛盾',
       });
     }
   }
 
-  const newIndependence = typeof result.new_independence === 'number'
+  const newIndependence = typeof result.new_independence === 'number' && Number.isFinite(result.new_independence)
     ? Math.max(0, Math.min(1, result.new_independence))
-    : node.independence;
+    : null;
 
   // 读 params:优先新名 refinement_boost,向后兼容老 independence_boost 名字
   // (老 params 文件里写的 independence_boost 但代码一直是 hardcode 0.15 + 加到
@@ -324,25 +342,14 @@ async function deepReconsolidate(
   const refinementBoost = getParam<number>('reconsolidate', 'refinement_boost',
     getParam<number>('reconsolidate', 'independence_boost', 0.15));
 
-  if (!contentWasUpdated) {
-    const ts = now();
-    db.prepare(`
-      UPDATE nodes SET
-        refinement = MIN(refinement + ?, 1.0),
-        independence = ?,
-        last_reconsolidated = ?,
-        updated = ?
-      WHERE id = ?
-    `).run(refinementBoost, newIndependence, ts, ts, node.id);
-  } else {
-    const ts = now();
-    db.prepare(`
-      UPDATE nodes SET
-        independence = ?,
-        last_reconsolidated = ?,
-        updated = ?
-      WHERE id = ?
-    `).run(newIndependence, ts, ts, node.id);
-  }
+  const ts = now();
+  db.prepare(`
+    UPDATE nodes SET
+      refinement = MIN(refinement + ?, 1.0),
+      independence = COALESCE(?, independence),
+      last_reconsolidated = ?,
+      updated = ?
+    WHERE id = ?
+  `).run(contentWasUpdated ? 0 : refinementBoost, newIndependence, ts, ts, node.id);
   refreshMaturityScore(db, node.id);
 }

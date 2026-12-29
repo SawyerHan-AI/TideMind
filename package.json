@@ -1,6 +1,6 @@
 {
   "name": "tidemind",
-  "version": "0.2.104",
+  "version": "0.2.105",
   "description": "Tide Mind — 基于活图的认知系统，通过 MCP 协议为 AI 工具提供记忆服务",
   "type": "module",
   "bin": {
@@ -41,12 +41,12 @@
     "@notionhq/client": "^2.2.14",
     "@types/js-yaml": "^4.0.9",
     "better-sqlite3": "^12.9.0",
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^4.3.3",
     "nanoid": "^5.1.16",
-    "protobufjs": "^7.6.5",
+    "protobufjs": "^7.6.6",
     "smol-toml": "^1.7.1",
     "sqlite-vec": "^0.1.7",
-    "undici": "^7.29.0",
+    "undici": "^7.30.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -57,12 +57,13 @@
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.58.1",
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "vitest": "4.1.12"
   },
   "overrides": {
-    "minimatch@>=7.0.0 <11.0.1": "11.0.5",
+    "minimatch@>=7.0.0 <11.0.1": "11.0.30",
     "gaxios": "^7.1.4",
-    "esbuild": "^0.28.1"
+    "esbuild": "^0.28.1",
+    "hono": "4.13.28"
   }
 }

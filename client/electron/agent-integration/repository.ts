@@ -867,6 +867,30 @@ export class AgentIntegrationRepository {
 
   constructor(private readonly db: Database.Database) {}
 
+  // Only static, parameterized queries. Reuse the compiled SQLite programs on
+  // this connection, never the results of verification or identity checks.
+  private readonly snapshotStatements = new Map<string, Database.Statement>()
+
+  private snapshotQuery(sql: string): Database.Statement {
+    let statement = this.snapshotStatements.get(sql)
+    if (!statement) {
+      statement = this.db.prepare(sql)
+      this.snapshotStatements.set(sql, statement)
+    }
+    return statement
+  }
+
+  unreadInstallationEventCount(installationId: string): number {
+    // Same bound as the event list, without sorting or copying event payloads.
+    return (this.snapshotQuery(`
+      SELECT COUNT(*) AS total FROM (
+        SELECT 1 FROM agent_integration_events
+        WHERE installation_id=? AND state='unread' AND kind!='connection_issue'
+        LIMIT 1000
+      )
+    `).get(installationId) as { total: number }).total
+  }
+
   connectionIntent(installationId: string): ConnectionIntent {
     const row = this.getInstallation(installationId)
     if (!row) throw new Error('Unknown connection member')
@@ -980,7 +1004,7 @@ export class AgentIntegrationRepository {
   }
 
   connectionIdentity(installationId: string): { key: string; shared: boolean; generation: number | null; valid: boolean } {
-    const binding = this.db.prepare(`SELECT b.id,b.generation FROM agent_identity_binding_members m
+    const binding = this.snapshotQuery(`SELECT b.id,b.generation FROM agent_identity_binding_members m
       JOIN agent_identity_bindings b ON b.id=m.binding_id WHERE m.installation_id=?`).get(installationId) as { id: string; generation: number } | undefined
     if (!binding) return { key: `installation:${installationId}`, shared: false, generation: null, valid: true }
     try {
@@ -1702,7 +1726,7 @@ export class AgentIntegrationRepository {
   }
 
   getInstallation(id: string): AgentInstallationRow | undefined {
-    return this.db.prepare('SELECT * FROM agent_installations WHERE id = ?')
+    return this.snapshotQuery('SELECT * FROM agent_installations WHERE id = ?')
       .get(id) as AgentInstallationRow | undefined
   }
 
@@ -2413,9 +2437,8 @@ export class AgentIntegrationRepository {
             END,
             updated_at = ?
         WHERE id = ?
-      `).run(installation.host_variant === 'codex-cli'
-        ? JSON.stringify({ ...metadata, consecutiveDetectionMisses: 0, lastDetectionObservationAt: scannedAt })
-        : installation.metadata_json, scannedAt, installationId)
+      `).run(JSON.stringify({ ...metadata, consecutiveDetectionMisses: 0, lastDetectionObservationAt: scannedAt }),
+        scannedAt, installationId)
       this.recordEvent({
         installationId,
         kind: 'host_probe_uncertain',
@@ -2819,7 +2842,7 @@ export class AgentIntegrationRepository {
   }
 
   listInstallationComponentDetails(installationId: string): Array<Record<string, unknown>> {
-    return this.db.prepare(`
+    return this.snapshotQuery(`
       SELECT c.*, a.component_type, a.target_path, a.ownership_key,
              a.projection_version, a.selector_schema_version, a.state AS artifact_state,
              a.owned_fragment_hash, a.observed_fragment_hash,
@@ -2855,7 +2878,7 @@ export class AgentIntegrationRepository {
   observedUseSignals(installationId: string): ReadonlySet<string> {
     try {
       // Use observed under an earlier connection does not vouch for a new one that has not been used yet.
-      return new Set((this.db.prepare(`SELECT DISTINCT o.signal_name AS signal FROM agent_caller_observations o
+      return new Set((this.snapshotQuery(`SELECT DISTINCT o.signal_name AS signal FROM agent_caller_observations o
         WHERE (o.caller_installation_id = @id OR (o.caller_installation_id = '' AND o.config_agent_id IN (${CONFIGURED_AGENT_IDS_SQL})))
           AND o.last_observed_at >= COALESCE((SELECT s.created_at FROM agent_consents s JOIN agent_installations i
             ON i.consent_envelope_id = s.id WHERE i.id = @id), '9999')`)
@@ -2868,7 +2891,7 @@ export class AgentIntegrationRepository {
   /** Real use credited to this Installation by the process that made the call; unidentified callers fall back to the configured identity. */
   latestObservedUseAt(installationId: string): string | null {
     try {
-      const row = this.db.prepare(`SELECT MAX(o.last_observed_at) AS at FROM agent_caller_observations o
+      const row = this.snapshotQuery(`SELECT MAX(o.last_observed_at) AS at FROM agent_caller_observations o
         WHERE o.caller_installation_id = @id
           OR (o.caller_installation_id = '' AND o.config_agent_id IN (${CONFIGURED_AGENT_IDS_SQL}))`)
         .get({ id: installationId }) as { at: string | null } | undefined
@@ -2879,7 +2902,7 @@ export class AgentIntegrationRepository {
   }
 
   latestVerifiedHostActivityAt(installationId: string, now: string): string | null {
-    const row = this.db.prepare(`
+    const row = this.snapshotQuery(`
       SELECT MAX(evidence.observed_at) AS observed_at
       FROM agent_host_activity_evidence evidence
       JOIN agent_installations installation
@@ -2961,7 +2984,7 @@ export class AgentIntegrationRepository {
     state: string
     prepared_plan_json: string
   } | undefined {
-    return this.db.prepare(`
+    return this.snapshotQuery(`
       SELECT operation_type, state, prepared_plan_json
       FROM reconcile_runs
       WHERE installation_id = ?
@@ -3154,7 +3177,16 @@ export class AgentIntegrationRepository {
         SELECT id, state, started_at FROM agent_integration_apply_tasks
         WHERE operation_type = 'connect'
       `).all() as Array<{ id: string; state: DurableApplyTaskRow['state']; started_at: string }>
-        const itemFacts = this.db.prepare(`
+        // Before a run exists there is no run authority to resolve. The only
+        // active items are pending/running. Every other item, including malformed
+        // or interrupted outcomes and empty tasks, requires attention. Check
+        // the whole ledger in this read transaction, never a recent page.
+        const hasRuns = this.db.prepare('SELECT 1 FROM reconcile_runs LIMIT 1').get()
+        const activeTasks = hasRuns ? null : new Set(this.db.prepare(`
+          SELECT DISTINCT task_id FROM agent_integration_apply_task_items
+          WHERE state IN ('pending','running')
+        `).pluck().all() as string[])
+        const itemFacts = !hasRuns ? [] : this.db.prepare(`
         SELECT item.task_id, item.installation_id, item.state, item.run_id,
                ${preparationFailureSuccessorSql()} AS superseded_by_run_id,
                CASE WHEN json_valid(item.result_json) = 1
@@ -3217,10 +3249,12 @@ export class AgentIntegrationRepository {
 
         const refs: ApplyTaskFeedRef[] = taskHeaders.map(task => {
           const facts = factsByTask.get(task.id) ?? []
-          const priority = task.state === 'running' ? 0 : facts.length === 0 ? 1 : Math.min(...facts.map(fact => {
+          let priority = task.state === 'running' || activeTasks?.has(task.id) ? 0 : facts.length ? 3 : 1
+          for (const fact of facts) {
+            if (priority === 0) break
             const overlay = overlayByItem.get(`${task.id}\0${fact.installation_id}`)
-            return applyTaskFeedItemPriority(fact, overlay ?? null)
-          }))
+            priority = Math.min(priority, applyTaskFeedItemPriority(fact, overlay ?? null))
+          }
           const overlays = overlaysByTask.get(task.id) ?? []
           return {
             key: `task:${task.id}` as const,
@@ -3267,11 +3301,9 @@ export class AgentIntegrationRepository {
       const { refs, runsById, attentionCount, activeCount } = traversal
       let startIndex = 0
       if (cursor?.direction === 'next') {
-        startIndex = refs.findIndex(ref => compareRefToCursor(ref, cursor) > 0)
-        if (startIndex < 0) startIndex = refs.length
+        startIndex = applyTaskFeedBoundary(refs, cursor)
       } else if (cursor?.direction === 'previous') {
-        const boundary = refs.findIndex(ref => compareRefToCursor(ref, cursor) >= 0)
-        startIndex = Math.max(0, (boundary < 0 ? refs.length : boundary) - limit)
+        startIndex = Math.max(0, applyTaskFeedBoundary(refs, cursor) - limit)
       }
       const pageRefs = refs.slice(startIndex, startIndex + limit)
       const taskIds = pageRefs.filter(ref => ref.source === 'task').map(ref => ref.stableId)
@@ -5926,6 +5958,19 @@ function compareApplyTaskFeedRefs(left: ApplyTaskFeedRef, right: ApplyTaskFeedRe
     || right.startedAt.localeCompare(left.startedAt)
     || left.source.localeCompare(right.source)
     || right.stableId.localeCompare(left.stableId)
+}
+
+/** First ref after a next cursor, or at/after the anchor of a previous cursor. */
+function applyTaskFeedBoundary(refs: readonly ApplyTaskFeedRef[], cursor: ApplyTaskFeedCursorPayload): number {
+  let lo = 0
+  let hi = refs.length
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2)
+    const order = compareRefToCursor(refs[mid], cursor)
+    if (order < 0 || (order === 0 && cursor.direction === 'next')) lo = mid + 1
+    else hi = mid
+  }
+  return lo
 }
 
 function compareRefToCursor(ref: ApplyTaskFeedRef, cursor: ApplyTaskFeedCursorPayload): number {

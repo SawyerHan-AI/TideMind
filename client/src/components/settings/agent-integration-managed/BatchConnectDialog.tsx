@@ -20,6 +20,7 @@ import {
   safeDisplayTarget,
   summarizeExecutionResults,
 } from './presentation'
+import { mergeApplyTaskProgress } from './apply-task-presentation'
 import { RequiredUserActionDetail } from './RequiredUserActionDetail'
 import { agentIntegrationsApi } from './types'
 
@@ -57,7 +58,7 @@ function requestedConnectCandidateIds(
   return requestedInstallationIds?.length
     ? requestedInstallationIds.filter(id => installations.some(item => item.id === id && item.manageable))
     : installations
-      .filter(item => item.manageable && item.statusGroup === 'awaiting_connection')
+      .filter(item => item.manageable && !item.automaticConnectionEnabled && item.statusGroup === 'awaiting_connection')
       .map(item => item.id)
 }
 
@@ -118,7 +119,6 @@ export function BatchConnectDialog({
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [withoutLifecycle, setWithoutLifecycle] = useState<Set<string>>(new Set())
   const [confirmedIds, setConfirmedIds] = useState<string[]>([])
-  const [execution, setExecution] = useState<AgentIntegrationApplyResultDto | null>(null)
   const [applyTask, setApplyTask] = useState<AgentIntegrationApplyTaskDto | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -210,7 +210,6 @@ export function BatchConnectDialog({
     setStep('select')
     setInitialPreview(null)
     setConfirmedPreview(null)
-    setExecution(null)
     setApplyTask(null)
     setSelected(new Set())
     setWithoutLifecycle(new Set())
@@ -251,8 +250,7 @@ export function BatchConnectDialog({
     if (!trackedTaskIdsRef.current.has(task.id)) return
     reportTask(task)
     if (openRef.current && task.id === taskIdRef.current) {
-      setApplyTask(task)
-      setExecution({ planHash: task.planHash, results: task.results })
+      setApplyTask(current => mergeApplyTaskProgress(current, task))
     }
   }), [reportTask])
 
@@ -267,11 +265,11 @@ export function BatchConnectDialog({
     if (open) return
     const previous = previousFocusRef.current
     if (!previous) return
-    const executionMayChangeTrigger = execution !== null
+    const executionMayChangeTrigger = applyTask !== null
     if (!executionMayChangeTrigger && previous.isConnected) previous.focus()
     else fallbackFocusRef?.current?.focus()
     previousFocusRef.current = null
-  }, [execution, fallbackFocusRef, open])
+  }, [applyTask, fallbackFocusRef, open])
 
   useEffect(() => {
     if (!open) return
@@ -342,7 +340,6 @@ export function BatchConnectDialog({
       if (isCurrent()) {
         taskIdRef.current = task.id
         setApplyTask(task)
-        setExecution({ planHash: task.planHash, results: task.results })
         setLoading(false)
       }
       // The preload listener is registered before React. Read the task back as
@@ -351,8 +348,7 @@ export function BatchConnectDialog({
       const latest = await agentIntegrationsApi().getApplyTask(task.id)
       reportTask(latest)
       if (isCurrent() && taskIdRef.current === latest.id) {
-        setApplyTask(latest)
-        setExecution({ planHash: latest.planHash, results: latest.results })
+        setApplyTask(current => mergeApplyTaskProgress(current, latest))
       }
     } catch (applyError) {
       if (isCurrent()) setError(batchConnectErrorText(applyError, t))
@@ -362,7 +358,7 @@ export function BatchConnectDialog({
   }
 
   const retryFailed = async () => {
-    const failedIds = execution ? executionInstallationIds(execution.results, 'failed') : []
+    const failedIds = applyTask ? executionInstallationIds(applyTask.results, 'failed') : []
     if (failedIds.length === 0) return
     const isCurrent = beginAction()
     setLoading(true)
@@ -372,7 +368,8 @@ export function BatchConnectDialog({
       if (!isCurrent()) return
       setInitialPreview(next)
       setConfirmedPreview(null)
-      setExecution(null)
+      taskIdRef.current = null
+      setApplyTask(null)
       setSelected(new Set(failedIds))
       setWithoutLifecycle(current => new Set([...current].filter(id => failedIds.includes(id))))
       setConfirmedIds([])
@@ -386,7 +383,7 @@ export function BatchConnectDialog({
   }
 
   const regenerateRecovery = async () => {
-    const recoveryIds = execution ? executionInstallationIds(execution.results, 'needs_recovery') : []
+    const recoveryIds = applyTask ? executionInstallationIds(applyTask.results, 'needs_recovery') : []
     if (recoveryIds.length === 0) return
     const isCurrent = beginAction()
     setLoading(true)
@@ -396,7 +393,8 @@ export function BatchConnectDialog({
       if (!isCurrent()) return
       setInitialPreview(next)
       setConfirmedPreview(null)
-      setExecution(null)
+      taskIdRef.current = null
+      setApplyTask(null)
       setSelected(new Set(recoveryIds))
       setWithoutLifecycle(current => new Set([...current].filter(id => recoveryIds.includes(id))))
       setConfirmedIds([])
@@ -419,7 +417,6 @@ export function BatchConnectDialog({
     setInitialPreview(null)
     setConfirmedPreview(null)
     setConfirmedIds([])
-    setExecution(null)
     setApplyTask(null)
     taskIdRef.current = null
     setStep('select')
@@ -486,7 +483,7 @@ export function BatchConnectDialog({
   }
 
   const preview = step === 'select' ? initialPreview : confirmedPreview
-  const executionSummary = execution ? summarizeExecutionResults(execution.results) : null
+  const executionSummary = applyTask ? summarizeExecutionResults(applyTask.results) : null
   const titleId = 'managed-agent-connect-title'
 
   return createPortal(
@@ -686,7 +683,7 @@ export function BatchConnectDialog({
 
           {step === 'execute' && (
             <div>
-              <p className="mb-4 text-xs text-gray-400">{applyTask?.state === 'running' ? t('agent.managed.connectingAndVerifying') : t('agent.managed.executionComplete')}</p>
+              <p className="mb-4 text-xs text-gray-400">{applyTask?.state === 'running' || (!applyTask && loading) ? t('agent.managed.connectingAndVerifying') : t('agent.managed.executionComplete')}</p>
               {executionSummary && (
                 <p className="mb-3 text-xs text-gray-300" aria-live="polite">
                   {executionSummary.total}
@@ -712,7 +709,7 @@ export function BatchConnectDialog({
                   </div>
                   )
                 })}
-                {execution?.results.map(item => {
+                {applyTask?.results.map(item => {
                   const displayName = confirmedPreview?.installations.find(candidate => candidate.installationId === item.installationId)?.displayName ?? item.installationId
                   const name = `${displayName} · ${installationIdentityLabel(snapshot, item.installationId, t('agent.managed.defaultProfile'))}`
                   return (
@@ -789,7 +786,7 @@ export function BatchConnectDialog({
           )}
           {step === 'execute' && applyTask?.state !== 'running' && !loading && (
             <div className="flex items-center gap-2">
-              {error && !execution && (
+              {error && !applyTask && (
                 <button
                   type="button"
                   onClick={() => void reloadCurrentSelection()}
@@ -798,23 +795,23 @@ export function BatchConnectDialog({
                   {t('agent.managed.regeneratePlan')}
                 </button>
               )}
-              {execution?.results.some(result => result.status === 'failed') && (
+              {applyTask?.results.some(result => result.status === 'failed') && (
                 <button
                   type="button"
                   onClick={() => void retryFailed()}
                   className="rounded-lg border border-white/10 px-4 py-2 text-xs text-gray-300 hover:bg-white/5"
                 >
-                  {t('agent.managed.retryFailedCount', { count: execution.results.filter(result => result.status === 'failed').length })}
+                  {t('agent.managed.retryFailedCount', { count: applyTask.results.filter(result => result.status === 'failed').length })}
                 </button>
               )}
-              {execution?.results.some(result => result.status === 'needs_recovery') && (
+              {applyTask?.results.some(result => result.status === 'needs_recovery') && (
                 <button
                   type="button"
                   onClick={() => void regenerateRecovery()}
                   className="rounded-lg border border-white/10 px-4 py-2 text-xs text-gray-300 hover:bg-white/5"
                 >
                   {t('agent.managed.regenerateRecoveryCount', {
-                    count: execution.results.filter(result => result.status === 'needs_recovery').length,
+                    count: applyTask.results.filter(result => result.status === 'needs_recovery').length,
                   })}
                 </button>
               )}

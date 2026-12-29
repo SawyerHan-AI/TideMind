@@ -1,5 +1,5 @@
 import type { SearchResult } from '../types.js';
-import type { IRepository } from '../db/repository.js';
+import type { IRepository, SearchFilter } from '../db/repository.js';
 import { EMBEDDING_RECALL_TIMEOUT_MS } from '../llm/embedding.js';
 import { l2DistanceToSimilarity } from '../utils/similarity.js';
 import { createLogger } from '../utils/logger.js';
@@ -20,9 +20,12 @@ export async function searchVector(
     createdAfter?: string;
     createdBefore?: string;
     excludeMeta?: boolean;
+    tags?: string[];
+    fromAgents?: string[];
   } = {},
 ): Promise<SearchResult[]> {
   const limit = options.limit ?? 20;
+  if (!Number.isSafeInteger(limit) || limit <= 0) return [];
 
   // 获取查询向量（有 context 时拼接，增强语义信号）
   const embeddingText = options.context
@@ -35,7 +38,14 @@ export async function searchVector(
     return [];
   }
 
-  const vecResults = repo.vectors.searchVectors(queryEmbedding, limit * 2);
+  const vecResults = repo.vectors.searchVectors(queryEmbedding, limit * 2, {
+    type: options.type as SearchFilter['type'],
+    is_meta: options.excludeMeta ? false : undefined,
+    createdAfter: options.createdAfter,
+    createdBefore: options.createdBefore,
+    tags: options.tags,
+    fromAgents: options.fromAgents,
+  });
   if (vecResults.length === 0) return [];
 
   const results: SearchResult[] = [];
@@ -45,7 +55,7 @@ export async function searchVector(
 
   for (const vr of vecResults) {
     const node = nodeMap.get(vr.id);
-    if (!node || node.heat < 0.01) continue;
+    if (!node || node.heat <= 0.01) continue;
     if (node.archived || node.is_superseded) continue;
     if (options.type && node.type !== options.type) continue;
     if (options.excludeMeta && node.is_meta) continue;

@@ -341,6 +341,11 @@ export class CliChildProcessRunner {
     );
     timeout.unref?.();
 
+    const onPipeError = (error: Error) =>
+      terminate(outcomeError('process_crash', promptCommitted, spec.purpose, error));
+    child.stdin.on('error', onPipeError);
+    child.stdout.on('error', onPipeError);
+    child.stderr.on('error', onPipeError);
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > stdoutLimit) {
@@ -358,11 +363,19 @@ export class CliChildProcessRunner {
       stderr += stderrDecoder.write(chunk);
     });
 
-    const completion = new Promise<CliProcessResult>((resolve, reject) => {
+    // The child may exit while the caller is still verifying the account. Hold
+    // failures as values until that hook settles so there is no early rejection.
+    const completion = new Promise<CliProcessResult | CliLLMError>((resolve) => {
+      const onExit = () => {
+        if (!promptCommitted) terminalError ??= outcomeError('process_crash', false, spec.purpose);
+      };
+      child.once('exit', onExit);
       child.once('error', (error) => {
         terminalError ??= outcomeError('process_crash', promptCommitted, spec.purpose, error);
       });
       child.once('close', (code, signal) => {
+        onExit();
+        terminationStarted = true;
         clearTimeout(timeout);
         if (killTimer) {
           clearTimeout(killTimer);
@@ -372,11 +385,7 @@ export class CliChildProcessRunner {
         stdout += stdoutDecoder.end();
         stderr += stderrDecoder.end();
         void this.registry.unregister(child).then(() => {
-          if (terminalError) {
-            reject(terminalError);
-            return;
-          }
-          resolve({
+          resolve(terminalError ?? {
             stdout,
             stderr,
             exitCode: code ?? -1,
@@ -384,7 +393,7 @@ export class CliChildProcessRunner {
             promptCommitted,
           });
         }, (error) => {
-          reject(outcomeError('process_crash', promptCommitted, spec.purpose, error));
+          resolve(outcomeError('process_crash', promptCommitted, spec.purpose, error));
         });
       });
     });
@@ -393,31 +402,30 @@ export class CliChildProcessRunner {
       await spec.onBeforePromptCommit?.();
       if (spec.signal?.aborted) {
         terminate(outcomeError('aborted', false, spec.purpose, spec.signal.reason));
-      } else {
+      } else if (!terminalError) {
         // Last gate before submission: a quiescing/stopping runtime refuses here,
         // which is a definite non-submission (nothing was written to stdin).
         this.registry.assertCommitAllowed();
-        // Conservatively mark committed before write: EPIPE may occur after the
-        // child has consumed a prefix, and must not be replayed in background.
-        promptCommitted = true;
-        await spec.onPromptCommitted?.();
-        await new Promise<void>((resolve, reject) => {
+        // A failed ledger transaction prevented submission. Once it succeeds,
+        // mark committed before writing: EPIPE may follow a consumed prefix.
+        const commit = spec.onPromptCommitted?.();
+        if (commit) await commit;
+        if (!terminalError) {
+          promptCommitted = true;
           child.stdin.end(spec.stdin, 'utf8', (error?: Error | null) => {
-            if (error) reject(error);
-            else resolve();
+            if (error) onPipeError(error);
           });
-        }).catch((error) => {
-          terminate(outcomeError('process_crash', promptCommitted, spec.purpose, error));
-        });
+        }
       }
-      return await completion;
     } catch (error) {
       terminate(
         error instanceof CliLLMError
           ? error
           : outcomeError('process_crash', promptCommitted, spec.purpose, error),
       );
-      return await completion;
     }
+    const result = await completion;
+    if (result instanceof CliLLMError) throw result;
+    return result;
   }
 }

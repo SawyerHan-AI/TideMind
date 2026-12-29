@@ -2308,10 +2308,17 @@ export async function discoverRegisteredCli(
 ): Promise<LocalDiscoveryReport> {
   const probe = P0_DISCOVERY_PROBES.find(candidate => candidate.kind === 'cli'
     && (candidate.catalogId === catalogId || candidate.detectOnlyFallbackCatalogId === catalogId))
-  if (!probe || probe.kind !== 'cli' || !isSafeAbsolutePath(executable)) return stabilizeReport([])
+  if (!probe || probe.kind !== 'cli' || !isSafeAbsolutePath(executable)) {
+    return { installations: [], diagnostics: [], unresolved: [{
+      catalogIds: [catalogId], reason: 'surface_identity_unproven', summary: 'Invalid registered CLI path or variant.', evidence: [],
+    }] }
+  }
+  const registeredCommand = probe.commands.find(name => name === path.basename(executable)) ?? probe.commands[0]
   return stabilizeReport([await discoverCli(probe, context, {
     ...dependencies,
-    whichAll: async command => command === (probe.commands.find(name => name === path.basename(executable)) ?? probe.commands[0]) ? [executable] : [],
+    // Production lstat returns undefined only on ENOENT. Other failures are
+    // reported by discoverCli as unresolved, never as a confirmed absence.
+    whichAll: async command => command === registeredCommand && await dependencies.fs.lstat(executable) ? [executable] : [],
   }, 2_500, 20_000)])
 }
 

@@ -5,7 +5,7 @@ import { getGateStatus } from '../db/stats.js';
 import { getParamFeedback, getParamFeedbackByRange, logTimelineEvent } from '../db/log.js';
 import { getConfig, isLlmConfigured } from '../config.js';
 import { getParam, getPrompt, getLLMOptions, getStrategy, renderUserPrompt } from '../strategy/loader.js';
-import { now } from '../utils/time.js';
+import { daysAgo, now } from '../utils/time.js';
 import { createLogger } from '../utils/logger.js';
 import { parseLLMJson } from '../llm/json-parse.js';
 import { collectAllSignals, SIGNAL_PARAM_MAP } from './feedback-signals.js';
@@ -21,6 +21,12 @@ const EVOLUTION_BLACKLIST = new Set(['evolution-learning2', 'evolution-learning3
 const PARAM_BLACKLIST = new Set([
   'interval_minutes', 'lookback_hours', 'llm_tier', 'thinking', 'thinking_budget',
   'max_tokens', 'content_budget', 'max_content_per_node', 'model',
+]);
+
+// 用作 SQLite LIMIT 或邻居数的参数必须始终为整数，连续两轮 ±10% 后也一样。
+const COUNT_PARAMS = new Set([
+  'batch_size', 'neighbor_count', 'frequent_tags_limit', 'max_links_per_run',
+  'min_shared_neighbors', 'max_index_standard',
 ]);
 
 /**
@@ -173,7 +179,7 @@ export async function runLearning2(db: Database.Database): Promise<{
       `).get(strategy) as { created: string } | undefined;
 
       if (recentAdjustment) {
-        const daysSince = (Date.now() - new Date(recentAdjustment.created).getTime()) / (24 * 60 * 60 * 1000);
+        const daysSince = daysAgo(recentAdjustment.created);
         if (daysSince < cooldownDays) continue;
       }
 
@@ -182,9 +188,12 @@ export async function runLearning2(db: Database.Database): Promise<{
       if (feedback.length < minSamples) continue;
 
       // 计算趋势：前 15 天 vs 后 15 天
-      const midpoint = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
-      const earlyHalf = feedback.filter(f => f.created < midpoint);
-      const lateHalf = feedback.filter(f => f.created >= midpoint);
+      const earlyHalf: typeof feedback = [];
+      const lateHalf: typeof feedback = [];
+      for (const sample of feedback) {
+        const age = daysAgo(sample.created);
+        if (Number.isFinite(age)) (age > 15 ? earlyHalf : lateHalf).push(sample);
+      }
 
       if (earlyHalf.length < 5 || lateHalf.length < 5) continue;
 
@@ -236,7 +245,8 @@ export async function runLearning2(db: Database.Database): Promise<{
         });
 
         const parsed = parseLLMJson<{ direction: string; reason?: string }>(llmResponse);
-        if (!parsed || parsed.direction === 'hold') continue;
+        if (parsed?.direction !== 'increase' && parsed?.direction !== 'decrease') continue;
+        const reason = typeof parsed.reason === 'string' ? parsed.reason : `trend=${trend.toFixed(3)}`;
 
         // 计算新值（±maxAdjustmentPct）
         const direction = parsed.direction === 'increase' ? 1 : -1;
@@ -246,7 +256,9 @@ export async function runLearning2(db: Database.Database): Promise<{
           : direction * 0.01;
 
         // 钳到合法区间(防 LLM 长期推到 dedup_threshold=0.4 等灾难值)
-        const newValue = clampParam(adjustableParam, rawNewValue);
+        const adjusted = clampParam(adjustableParam, rawNewValue);
+        const newValue = COUNT_PARAMS.has(adjustableParam) ? Math.round(adjusted) : roundAdjustment(adjusted);
+        if (!Number.isFinite(newValue)) continue;
 
         // 钳后值与当前值相等说明已在边界 → 跳过本次调整,避免重复无效记录
         if (newValue === currentValue) {
@@ -254,31 +266,27 @@ export async function runLearning2(db: Database.Database): Promise<{
           continue;
         }
 
-        // 更新策略文件
-        const updated = updateStrategyParam(strategiesDir, strategy, adjustableParam, newValue);
-        if (!updated) continue;
-
         // 记录调整前的平均反馈作为 pre_avg
         const preAvg = feedback.reduce((s, f) => s + f.signal_value, 0) / feedback.length;
 
         // 原子写入：参数调整记录 + 策略版本
-        db.transaction(() => {
+        const updated = updateStrategyParam(db, strategiesDir, {
+          strategy, param: adjustableParam, expected: [currentValue], value: newValue,
+          reason: `Learning II 参数调整: ${adjustableParam} ${currentValue} → ${newValue.toFixed(4)} (${reason})`,
+        }, () => {
           db.prepare(`
             INSERT INTO param_adjustments (strategy_name, param_name, signal_type, old_value, new_value, reason, status, pre_avg, monitoring_start, monitoring_end, created)
             VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
           `).run(
             strategy, adjustableParam, signalType, currentValue, newValue,
-            parsed.reason ?? `trend=${trend.toFixed(3)}`,
+            reason,
             preAvg,
             now(),
             new Date(Date.now() + monitoringDays * 24 * 60 * 60 * 1000).toISOString(),
             now(),
           );
-
-          recordStrategyVersion(db, strategy, strategiesDir,
-            `Learning II 参数调整: ${adjustableParam} ${currentValue} → ${newValue.toFixed(4)} (${parsed.reason})`
-          );
-        })();
+        });
+        if (!updated) continue;
 
         appendEvolutionLog(evolutionLogPath, {
           timestamp: now(),
@@ -287,7 +295,7 @@ export async function runLearning2(db: Database.Database): Promise<{
           param_name: adjustableParam,
           old_value: currentValue,
           new_value: newValue,
-          reason: parsed.reason ?? '',
+          reason,
           metrics: { trend, earlyAvg, lateAvg, samples: feedback.length },
         });
 
@@ -299,7 +307,7 @@ export async function runLearning2(db: Database.Database): Promise<{
             action: 'param_adjusted',
             strategy, param: adjustableParam,
             old_value: currentValue, new_value: newValue,
-            trend, reason: parsed.reason,
+            trend, reason,
           },
           important: 1,
         });
@@ -342,7 +350,7 @@ export function checkMonitoringWindows(
 
   const expiredAdjustments = db.prepare(`
     SELECT * FROM param_adjustments
-    WHERE status = 'active' AND monitoring_end < ?
+    WHERE status = 'active' AND julianday(monitoring_end) < julianday(?)
   `).all(now()) as Array<{
     id: number; strategy_name: string; param_name: string; signal_type: string | null;
     old_value: number; new_value: number; reason: string;
@@ -379,18 +387,17 @@ export function checkMonitoringWindows(
 
     if (postAvg < preAvg - 0.05) {
       // 调整后更差 → 回滚
-      const rolled = updateStrategyParam(strategiesDir, adj.strategy_name, adj.param_name, adj.old_value);
+      const rolled = updateStrategyParam(db, strategiesDir, {
+        strategy: adj.strategy_name, param: adj.param_name, value: adj.old_value,
+        // 旧版记录里存的是舍入前的值，文件存的是 4 位小数。
+        expected: [adj.new_value, roundAdjustment(adj.new_value)],
+        reason: `Learning II 回滚: ${adj.param_name} ${adj.new_value} → ${adj.old_value} (post_avg=${postAvg.toFixed(3)} < pre_avg=${preAvg.toFixed(3)})`,
+      }, () => {
+        db.prepare(
+          "UPDATE param_adjustments SET status = 'rolled_back', post_avg = ? WHERE id = ?"
+        ).run(postAvg, adj.id);
+      });
       if (rolled) {
-        db.transaction(() => {
-          db.prepare(
-            "UPDATE param_adjustments SET status = 'rolled_back', post_avg = ? WHERE id = ?"
-          ).run(postAvg, adj.id);
-
-          recordStrategyVersion(db, adj.strategy_name, strategiesDir,
-            `Learning II 回滚: ${adj.param_name} ${adj.new_value} → ${adj.old_value} (post_avg=${postAvg.toFixed(3)} < pre_avg=${preAvg.toFixed(3)})`
-          );
-        })();
-
         appendEvolutionLog(evolutionLogPath, {
           timestamp: now(),
           strategy: adj.strategy_name,
@@ -448,7 +455,7 @@ function atomicWriteFileSync(targetPath: string, content: string): void {
   const tmpPath = targetPath + '.tmp.' + Date.now();
   const fd = fs.openSync(tmpPath, 'w');
   try {
-    fs.writeSync(fd, content, 0, 'utf-8');
+    fs.writeFileSync(fd, content, 'utf-8');
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -465,98 +472,53 @@ function atomicWriteFileSync(targetPath: string, content: string): void {
   }
 }
 
-
-/**
- * 更新策略参数文件中的参数值
- * 优先写入 .params.md，回退写入 .system.md（未拆分的策略把参数表内嵌在 system 文件中）
- * 匹配 | paramName | oldValue | description | 格式
- */
-function updateStrategyParam(
-  strategiesDir: string,
-  strategyName: string,
-  paramName: string,
-  newValue: number,
-): boolean {
-  // 格式化数值：整数保留整数，小数保留合理精度。
-  // 注意 toFixed(4) 对极小值(如 0.00001234)会得到 "0.0000" → 去零后变 "0.0",
-  // 相当于把参数静默截断为 0。这里检测这种情况,退回到 toPrecision 保留有效位。
-  let formatted: string;
-  if (Number.isInteger(newValue)) {
-    formatted = String(newValue);
-  } else {
-    formatted = newValue.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.0');
-    if (formatted === '0.0' && newValue !== 0) {
-      // toFixed(4) 精度不够，用 toPrecision(4) 保 4 位有效数字
-      // 结果可能是 "1.234e-5" 这种科学计数法，param 表格格式兼容数字字面量
-      formatted = newValue.toPrecision(4);
-    }
-  }
-
-  // 匹配参数表行: | paramName | value | description |
-  const escapedName = paramName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(
-    `(\\|\\s*${escapedName}\\s*\\|\\s*)[^|\\n]+(\\s*\\|)`,
-  );
-
-  // 优先写入 .params.md
-  const paramsPath = path.join(strategiesDir, `${strategyName}.params.md`);
-  if (fs.existsSync(paramsPath)) {
-    let content = fs.readFileSync(paramsPath, 'utf-8');
-    if (pattern.test(content)) {
-      content = content.replace(pattern, `$1${formatted} $2`);
-      atomicWriteFileSync(paramsPath, content);
-      return true;
-    }
-  }
-
-  // 回退到 .system.md:metabolism-params / recall-rank / link-discover 等策略
-  // 没拆 .params.md,参数表内嵌在 system 文件里。注意 loader 只认 .system.md
-  // 后缀(strategy/loader.ts),历史命名 {name}.md 已废弃 —— 写到 {name}.md
-  // loader 永远读不到,等于静默丢弃调整。
-  const filePath = path.join(strategiesDir, `${strategyName}.system.md`);
-  if (!fs.existsSync(filePath)) {
-    log.warn(`策略文件不存在,参数 ${strategyName}.${paramName} 无法写入 (尝试过 ${strategyName}.params.md / ${strategyName}.system.md)`);
-    return false;
-  }
-
-  let content = fs.readFileSync(filePath, 'utf-8');
-  if (!pattern.test(content)) {
-    log.warn(`参数 ${paramName} 在策略 ${strategyName} 中未找到`);
-    return false;
-  }
-
-  content = content.replace(pattern, `$1${formatted} $2`);
-  atomicWriteFileSync(filePath, content);
-  return true;
+/** 只舍入新建议，回滚要还原用户原先的精度。极小的非零值不能舍入成 0。 */
+function roundAdjustment(value: number): number {
+  return Number(value.toFixed(4)) || value;
 }
 
-// ── 版本记录 ──────────────────────────────────────────────────
-
-function recordStrategyVersion(
+/**
+ * 优先改独立参数表，再找 system 内嵌参数。等待模型或监控窗口期间，用户可能
+ * 已经自行编辑，必须核对磁盘上的现值。版本名与 loader 一致，避免参数表混入
+ * 系统提示词的回滚历史。先执行 SQL 再换文件，写文件失败则撤回本次 SQL。
+ */
+function updateStrategyParam(
   db: Database.Database,
-  strategyName: string,
   strategiesDir: string,
-  reason: string,
-): void {
-  try {
-    // 优先记录 .params.md 的内容（参数变更通常在这里）;回退 .system.md,
-    // 与 updateStrategyParam 的目标文件保持一致(历史命名 {name}.md 已废弃)
-    const paramsPath = path.join(strategiesDir, `${strategyName}.params.md`);
-    const mainPath = path.join(strategiesDir, `${strategyName}.system.md`);
-    const filePath = fs.existsSync(paramsPath) ? paramsPath : mainPath;
-    const content = fs.readFileSync(filePath, 'utf-8');
+  change: { strategy: string; param: string; expected: number[]; value: number; reason: string },
+  recordAdjustment: () => void,
+): boolean {
+  const { strategy, param, expected, value, reason } = change;
+  const escaped = param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`^(\\|[ \\t]*${escaped}[ \\t]*\\|[ \\t]*)([^|\\r\\n]+?)([ \\t]*\\|)`, 'm');
+  return db.transaction(() => {
+    for (const variant of ['params', 'system']) {
+      const file = path.join(strategiesDir, `${strategy}.${variant}.md`);
+      if (!fs.existsSync(file)) continue;
+      const original = fs.readFileSync(file, 'utf8');
+      const match = pattern.exec(original);
+      if (!match) continue;
+      if (!match[2].trim() || !expected.includes(Number(match[2]))) {
+        log.info(`参数 ${strategy}.${param} 已由其他操作修改，跳过写回`);
+        return false;
+      }
 
-    const lastVersion = db.prepare(
-      'SELECT MAX(version) as v FROM strategy_versions WHERE strategy_name = ?'
-    ).get(strategyName) as { v: number | null } | undefined;
-    const newVersion = (lastVersion?.v ?? 0) + 1;
-
-    db.prepare(
-      "INSERT INTO strategy_versions (strategy_name, version, content, change_reason, changed_by, created) VALUES (?, ?, ?, ?, ?, datetime('now'))"
-    ).run(strategyName, newVersion, content, reason, 'learning2');
-  } catch (err) {
-    log.error('策略版本记录失败:', (err as Error).message);
-  }
+      // loader 只接受十进制数字字面量，不接受科学计数法。
+      const formatted = value.toLocaleString('en-US', { useGrouping: false, maximumSignificantDigits: 17 });
+      const content = original.replace(pattern, (_row, head, _old, tail) => head + formatted + tail);
+      const name = variant === 'params' ? `${strategy}.params` : strategy;
+      recordAdjustment();
+      db.prepare(`
+        INSERT INTO strategy_versions (strategy_name, version, content, change_reason, changed_by, created)
+        SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, 'learning2', datetime('now')
+        FROM strategy_versions WHERE strategy_name = ?
+      `).run(name, content, reason, name);
+      atomicWriteFileSync(fs.realpathSync(file), content);
+      return true;
+    }
+    log.warn(`参数 ${param} 在策略 ${strategy} 中未找到`);
+    return false;
+  }).immediate();
 }
 
 // ── 旧 A/B 测试清理 ──────────────────────────────────────────
@@ -568,13 +530,15 @@ function cleanupLegacyABTest(db: Database.Database, strategiesDir: string): void
 
   if (cleaned) return;
 
-  // 删除 learning2:variant:* metadata 键
-  db.prepare("DELETE FROM metadata WHERE key LIKE 'learning2:variant:%'").run();
+  const legacyStrategies = new Set(db.prepare(
+    "SELECT substr(key, length('learning2:variant:') + 1) FROM metadata WHERE key LIKE 'learning2:variant:%'"
+  ).pluck().all());
 
   // 删除 .variant-*.md 和 .backup-*.md 文件
   if (fs.existsSync(strategiesDir)) {
     for (const file of fs.readdirSync(strategiesDir)) {
-      if (file.includes('.variant-') || file.includes('.backup-')) {
+      const match = /^(.+)\.(?:variant|backup)-[\w-]+(?:\.system)?\.md$/.exec(file);
+      if (match && legacyStrategies.has(match[1])) {
         try {
           fs.unlinkSync(path.join(strategiesDir, file));
           log.info(`清理旧文件: ${file}`);
@@ -583,6 +547,7 @@ function cleanupLegacyABTest(db: Database.Database, strategiesDir: string): void
     }
   }
 
+  db.prepare("DELETE FROM metadata WHERE key LIKE 'learning2:variant:%'").run();
   db.prepare(
     "INSERT OR REPLACE INTO metadata (key, value) VALUES ('learning2_legacy_cleaned', ?)"
   ).run(now());

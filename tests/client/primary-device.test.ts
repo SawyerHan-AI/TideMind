@@ -56,6 +56,33 @@ describe('local role evaluation', () => {
     expect(readLocalRoleRecord(db)).toEqual({ organizer: true, revision: 2, source: 'server' });
   });
 
+  it('a new sign-in drops the prior account’s larger role revision before registering', async () => {
+    const { role } = await load();
+    writeLocalRole(db, { organizer: true, revision: 50, source: 'server' });
+    role.evaluateLocalRole(db, { reset: true });
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: false, revision: null, source: 'local' });
+    fetchSpy.mockResolvedValueOnce(json({ id: 'new', is_primary: false, primary_device_id: 'other', primary_device_revision: 1 }));
+    await role.syncRoleWithServer(db);
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: false, revision: 1, source: 'server' });
+  });
+
+  it.each(['GET', 'PUT'])('a late %s primary-device response cannot overwrite a new session', async method => {
+    const { role, device } = await load();
+    let finish!: (value: Response) => void;
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    fetchSpy.mockResolvedValueOnce(json({ id: 'old', is_primary: false, primary_device_id: 'other', primary_device_revision: 2 }))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; entered(); }))
+      .mockResolvedValueOnce(json({ id: 'new', is_primary: true, primary_device_id: 'new', primary_device_revision: 3 }));
+    const pending = method === 'GET' ? role.fetchDeviceList(db) : role.setPrimaryDevice(db, 'old');
+    await started;
+    device.resetDeviceRegistration();
+    await role.syncRoleWithServer(db);
+    finish(json({ devices: [], primary_device_id: 'old', primary_device_revision: 99 }));
+    await expect(pending).rejects.toThrow('not_logged_in');
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: true, revision: 3, source: 'server' });
+  });
+
   it('registration decides the role and notifies only on change', async () => {
     const { role } = await load();
     const changed = vi.fn();
@@ -77,16 +104,16 @@ describe('local role evaluation', () => {
   });
 
   it('sends the installation id, and claims_primary=false only when the legacy switch was off', async () => {
-    let { role, device } = await load();
+    const { role, device } = await load();
     fetchSpy.mockResolvedValueOnce(json({ id: 'dev-1', is_primary: true, primary_device_id: 'dev-1', primary_device_revision: 1 }));
     await role.syncRoleWithServer(db);
     const first = JSON.parse((fetchSpy.mock.calls[0][1] as RequestInit).body as string);
     expect(first.installation_id).toBe(device.getInstallationId(db));
     expect('claims_primary' in first).toBe(false);
     env.legacyOff = true;
-    ({ role, device } = await load());
+    const { role: migrated } = await load();
     fetchSpy.mockResolvedValueOnce(json({ id: 'dev-1', is_primary: false, primary_device_id: null, primary_device_revision: 0 }));
-    await role.syncRoleWithServer(db);
+    await migrated.syncRoleWithServer(db);
     const second = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
     expect(second.claims_primary).toBe(false);
     expect(second.installation_id).toBe(first.installation_id);
@@ -162,6 +189,110 @@ describe('registration outcomes', () => {
   const limit = () => json({ error: 'quota_exceeded', resource: 'device', limit: 2, current: 2 }, 403);
   const registered = () => json({ id: 'dev-9', is_primary: false, primary_device_id: 'dev-1', primary_device_revision: 4 });
 
+  it('does not reuse a previous session’s pending registration or accept its late result', async () => {
+    const { role, device } = await load();
+    let finish!: (response: Response) => void;
+    fetchSpy.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(registered());
+    const stale = role.syncRoleOutcome(db, { force: true });
+    await Promise.resolve();
+    device.resetDeviceRegistration();
+    const fresh = role.syncRoleOutcome(db, { force: true });
+    await Promise.resolve();
+    finish(json({ id: 'old-device', is_primary: true, primary_device_id: 'old-device', primary_device_revision: 99 }));
+    expect((await fresh).status).toBe('registered');
+    expect((await stale).status).not.toBe('registered');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(device.getDeviceId()).toBe('dev-9');
+    expect(device.getLastRegistration()?.id).toBe('dev-9');
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: false, revision: 4, source: 'server' });
+  });
+
+  it('does not restore first-registration metadata after signing out', async () => {
+    const { role, device } = await load();
+    let finish!: (response: Response) => void;
+    fetchSpy.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    const pending = role.syncRoleOutcome(db, { force: true });
+    await Promise.resolve();
+    env.loggedIn = false;
+    role.evaluateLocalRole(db);
+    finish(registered());
+    await pending;
+    expect(device.getLastRegistration()).toBeNull();
+    expect(device.getLastRegistrationOutcome()).toBeNull();
+    expect(device.getFirstRegisteredAt(db)).toBeNull();
+  });
+
+  it.each([
+    {},
+    { id: 'dev-1', primary_device_revision: 2 },
+    { id: 'dev-1', is_primary: false, primary_device_id: 'dev-1', primary_device_revision: 2 },
+    { id: 'dev-1', is_primary: false, primary_device_id: null, primary_device_revision: -1 },
+  ])('keeps the existing role and parked uploads on an incomplete or inconsistent registration %j', async body => {
+    const { role, device } = await load();
+    writeLocalRole(db, { organizer: true, revision: 1, source: 'server' });
+    db.prepare("INSERT INTO cloud_sync_excluded (tbl, id, reason, created) VALUES ('nodes', 'n1', 'device_not_registered', 't')").run();
+    fetchSpy.mockResolvedValueOnce(json(body));
+    expect((await role.syncRoleOutcome(db, { force: true })).status).toBe('transient');
+    expect(device.getLastRegistration()).toBeNull();
+    expect(device.getFirstRegisteredAt(db)).toBeNull();
+    expect(readLocalRoleRecord(db)).toEqual({ organizer: true, revision: 1, source: 'server' });
+    expect(db.prepare('SELECT id FROM cloud_sync_excluded').all()).toEqual([{ id: 'n1' }]);
+  });
+
+  it('retries a standalone result with its initial flag when registration first succeeds during a rejection check', async () => {
+    await load();
+    const { pumpUplink } = await import('../../client/electron/cloud/uplink.js');
+    const crystal = { id: 'standalone' };
+    db.prepare(`INSERT INTO nodes (id, type, source_tool, is_crystal, content, created)
+      VALUES (?, 'crystal', 'temporal-crystal', 1, 'sample', '2026-01-01')`).run(crystal.id);
+    const flags: boolean[] = [];
+    fetchSpy.mockImplementation(async (input: unknown, init?: RequestInit) => {
+      if (String(input).endsWith('/devices')) return registered();
+      const payload = JSON.parse(init!.body as string);
+      flags.push(payload.is_initial_reconcile);
+      return payload.is_initial_reconcile
+        ? json({ processed: 1 })
+        : json({ processed: 0, skipped: [{ id: crystal.id, reason: 'not_primary_device' }] });
+    });
+    await pumpUplink(db);
+    expect(db.prepare('SELECT archived FROM nodes WHERE id = ?').get(crystal.id)).toEqual({ archived: 0 });
+    expect(db.prepare('SELECT id FROM cloud_dirty').all()).toEqual([{ id: crystal.id }]);
+    await pumpUplink(db);
+    expect(flags).toEqual([false, true]);
+    expect(db.prepare('SELECT id FROM cloud_dirty').all()).toEqual([]);
+    expect(db.prepare('SELECT id FROM cloud_sync_excluded').all()).toEqual([]);
+  });
+
+  it.each([false, true])('cancelling an upload suppresses role writes unless an active caller shares the check (shared=%s)', async shared => {
+    const { role, device } = await load();
+    const { pumpUplink, cancelActiveUplink } = await import('../../client/electron/cloud/uplink.js');
+    db.exec(`INSERT INTO nodes (id, type, source_tool, is_crystal, content, created)
+      VALUES ('pending', 'crystal', 'temporal-crystal', 1, 'sample', '2026-01-01')`);
+    let finish!: (response: Response) => void;
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    fetchSpy.mockResolvedValueOnce(json({ processed: 0, skipped: [{ id: 'pending', reason: 'not_primary_device' }] }))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; entered(); }));
+    const pending = pumpUplink(db);
+    await started;
+    const active = shared ? role.syncRoleOutcome(db, { force: true }) : null;
+    cancelActiveUplink(db);
+    const prepare = vi.spyOn(db, 'prepare');
+    finish(registered());
+    expect(await pending).toBe(0);
+    if (active) {
+      expect((await active).status).toBe('registered');
+      expect(device.getDeviceId()).toBe('dev-9');
+    } else {
+      expect(prepare).not.toHaveBeenCalled();
+      expect(device.getDeviceId()).toBeNull();
+    }
+    prepare.mockRestore();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(db.prepare('SELECT id FROM cloud_dirty').all()).toEqual([{ id: 'pending' }]);
+  });
+
   it('classifies every way a registration can end', async () => {
     const { role } = await load();
     env.token = null;
@@ -177,6 +308,17 @@ describe('registration outcomes', () => {
     expect((await role.syncRoleOutcome(db, { force: true })).status).toBe('transient');
     fetchSpy.mockResolvedValueOnce(limit());
     expect(await role.syncRoleOutcome(db, { force: true })).toEqual({ status: 'device_limit', limit: 2 });
+  });
+
+  it('a device-limit response invalidates a prior registration across a plan retry', async () => {
+    const { role, device } = await load();
+    fetchSpy.mockResolvedValueOnce(registered()).mockResolvedValueOnce(limit()).mockResolvedValueOnce(registered());
+    expect((await role.syncRoleOutcome(db)).status).toBe('registered');
+    expect((await role.syncRoleOutcome(db, { force: true })).status).toBe('device_limit');
+    expect(device.getDeviceId()).toBeNull();
+    device.clearDeviceLimit();
+    expect((await role.syncRoleOutcome(db)).status).toBe('registered');
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 
   it('device limit: this device stands by and stops re-registering in the background', async () => {
@@ -236,8 +378,8 @@ describe('registration outcomes', () => {
 
 describe('fetchDeviceList', () => {
   const devices = { devices: [{ id: 'dev-1', name: 'starsea-mac', is_primary: true, online: true }], primary_device_id: 'dev-1', primary_device_revision: 2 };
-  const route = (register: () => Response) => fetchSpy.mockImplementation(async (_url, init) =>
-    (init as RequestInit).method === 'POST' ? register() : json(devices));
+  const route = (register: () => Response) => fetchSpy.mockImplementation(async (_url: unknown, init?: RequestInit) =>
+    init?.method === 'POST' ? register() : json(devices));
 
   it('registered: marks this device', async () => {
     const { role } = await load();

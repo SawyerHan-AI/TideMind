@@ -56,6 +56,7 @@ import type Database from 'better-sqlite3';
 import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js';
 import { runProfileSynthesize } from '../../src/evolution/profile-synthesize.js';
 import { callLLM } from '../../src/llm/client.js';
+import { updateNode } from '../../src/db/nodes.js';
 
 let db: Database.Database;
 
@@ -147,6 +148,52 @@ describe('profile-synthesize - 触发条件', () => {
 });
 
 describe('profile-synthesize - 存储', () => {
+  it('首次生成并发完成时只保留一个有效画像和一条事件', async () => {
+    await Promise.all([runProfileSynthesize(db), runProfileSynthesize(db)]);
+    expect(callLLM).toHaveBeenCalledTimes(2);
+    expect(db.prepare("SELECT id FROM nodes WHERE title='user-profile'").all()).toHaveLength(1);
+    expect(db.prepare("SELECT id FROM timeline_events WHERE subtype='profile_synthesize'").all()).toHaveLength(1);
+  });
+
+  it.each(['baseline', 'preference', 'crystal', 'tag'])('等待期间输入 %s 被手动修订，放弃旧推断', async (target) => {
+    const old = seedNode(db, { type: 'meta', title: 'user-profile', content: '之前的画像' });
+    db.prepare("UPDATE nodes SET created=datetime('now','-10 days') WHERE id=?").run(old.id);
+    const pref = seedNode(db, { type: 'preference', content: '旧意愿' });
+    const crystal = seedNode(db, { type: 'crystal', content: '旧结晶' });
+    const tag = seedNode(db, { title: '标签', content: '词条' });
+    db.prepare('UPDATE nodes SET is_tag=1 WHERE id=?').run(tag.id);
+    vi.mocked(callLLM).mockImplementationOnce(async () => {
+      expect(db.inTransaction).toBe(false);
+      if (target === 'baseline') updateNode(db, old.id, { content: '手动改写' });
+      if (target === 'preference') updateNode(db, pref.id, { archived: 1 });
+      if (target === 'crystal') updateNode(db, crystal.id, { content: '修订结晶' });
+      if (target === 'tag') updateNode(db, tag.id, { title: '新标签' });
+      return '{"profile_text":"过时的结果"}';
+    });
+    await runProfileSynthesize(db);
+    expect(callLLM).toHaveBeenCalledTimes(1);
+    expect(getProfileNode(db)?.id).toBe(old.id);
+    expect(db.prepare("SELECT id FROM timeline_events WHERE subtype='profile_synthesize'").all()).toEqual([]);
+  });
+
+  it('迁移旧画像关联失败时一并撤销新画像', async () => {
+    const old = seedNode(db, { type: 'meta', title: 'user-profile', content: '旧画像' });
+    db.prepare("UPDATE nodes SET created=datetime('now','-10 days') WHERE id=?").run(old.id);
+    db.exec("CREATE TRIGGER fail_link BEFORE INSERT ON links BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+    await expect(runProfileSynthesize(db)).rejects.toThrow('fixture');
+    expect(db.prepare("SELECT id FROM nodes WHERE title='user-profile'").all()).toEqual([{ id: old.id }]);
+  });
+
+  it('按成熟度取预算内的连续前缀，不能跳过超出预算的高分条目再填入低分条目', async () => {
+    const contents = ['高分', 'x'.repeat(60000), '低分'];
+    contents.forEach((content, i) => {
+      const n = seedNode(db, { type: 'crystal', content });
+      db.prepare('UPDATE nodes SET maturity_score=? WHERE id=?').run(1 - i / 4, n.id);
+    });
+    await runProfileSynthesize(db);
+    expect(vi.mocked(callLLM).mock.calls[0][0].prompt).toBe('1. 高分');
+  });
+
   it('新画像 supersede 旧画像', async () => {
     // 旧画像
     db.prepare(`
@@ -196,6 +243,14 @@ describe('profile-synthesize - 存储', () => {
 });
 
 describe('profile-synthesize - preference 去重', () => {
+  it('用户明确拒绝的关联不能排除其原始意愿', async () => {
+    const crystal = seedNode(db, { type: 'crystal', content: '结晶' });
+    const pref = seedNode(db, { type: 'preference', content: '保留意愿' });
+    seedLink(db, crystal.id, pref.id, { status: 'rejected_by_user' });
+    await runProfileSynthesize(db);
+    expect(vi.mocked(callLLM).mock.calls[0][0].prompt).toContain('保留意愿');
+  });
+
   it('与 crystal 有链接的 preference 不出现在 LLM 输入中', async () => {
     const crystal = seedNode(db, { type: 'crystal', content: 'user prefers concise code' });
     const prefLinked = seedNode(db, { type: 'preference', content: 'prefer concise', heat: 0.7 });

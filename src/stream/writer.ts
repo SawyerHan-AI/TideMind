@@ -34,14 +34,15 @@ async function acquireLock(lockPath: string): Promise<number> {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST') throw err;
-      // stale lock 检测
+      // A failed unlink must not jump over the timeout/backoff path.
       try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          try { fs.unlinkSync(lockPath); } catch { /* ignore — 另一进程已抢 */ }
-          continue; // 立刻重试
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          if (Date.now() < deadline) continue;
         }
-      } catch { /* lock 已被释放，下轮重试即可 */ }
+      } catch (staleError) {
+        if ((staleError as NodeJS.ErrnoException).code !== 'ENOENT') throw staleError;
+      }
       if (Date.now() >= deadline) {
         throw new Error(`appendToStream: 获取文件锁超时 (${lockPath})`, { cause: err });
       }
@@ -57,11 +58,22 @@ function releaseLock(fd: number, lockPath: string): void {
   try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
 }
 
+/** write(2) reports bytes. A short write can end inside a UTF-8 character. */
+function writeFully(fd: number, value: string): void {
+  const bytes = Buffer.from(value);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+    if (written <= 0) throw new Error('stream write made no progress');
+    offset += written;
+  }
+}
+
 /**
  * 追加一条记录到当日 stream/<YYYY-MM-DD>.md。
  *
  * 持久性 / 并发安全保证：
- * 1. 用 openSync('a') + writeSync + fsyncSync 写入，保证内核 write 完成后立刻刷盘——
+ * 1. 用 O_APPEND + writeSync + fsyncSync 写入，保证内核 write 完成后立刻刷盘——
  *    避免 appendFileSync 仅 write(2) 不 fsync，OS crash 丢最后一批的问题。
  * 2. 用 <path>.lock 排他创建做跨进程串行化，避免 importer + daemon 同时写交错。
  *    POSIX 对 >PIPE_BUF (4KB) 的 append 不保证原子；锁兜底两边竞争，与 entry 大小无关。
@@ -76,7 +88,8 @@ export async function appendToStream(entry: {
   files?: string[];
 }): Promise<string> {
   const streamDir = path.join(getDataDir(), 'stream');
-  const fileName = `${today()}.md`;
+  const date = today();
+  const fileName = `${date}.md`;
   const filePath = path.join(streamDir, fileName);
   const lockPath = `${filePath}.lock`;
 
@@ -107,23 +120,13 @@ export async function appendToStream(entry: {
   // 锁失败（含超时）让异常冒泡，绝不静默丢数据
   const lockFd = await acquireLock(lockPath);
   try {
-    // 文件不存在时先写头部
-    let fileExists = true;
-    try { fs.accessSync(filePath); } catch { fileExists = false; }
-    if (!fileExists) {
-      const headerFd = fs.openSync(filePath, 'a');
-      try {
-        fs.writeSync(headerFd, `# ${today()}\n\n`);
-        fs.fsyncSync(headerFd);
-      } finally {
-        try { fs.closeSync(headerFd); } catch (err) { log.warn('header fd close 失败', err); }
-      }
-    }
-
-    // 追加 block：write -> fsync -> close。fsync 抛错也要先尝试关闭 fd 再传播。
-    const fd = fs.openSync(filePath, 'a');
+    const fd = fs.openSync(filePath, fs.constants.O_CREAT | fs.constants.O_WRONLY | fs.constants.O_APPEND
+      | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
     try {
-      fs.writeSync(fd, block);
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw new Error('stream destination is not a regular file');
+      if (stat.size === 0) writeFully(fd, `# ${date}\n\n`);
+      writeFully(fd, block);
       fs.fsyncSync(fd);
     } finally {
       try { fs.closeSync(fd); } catch (err) { log.warn('append fd close 失败', err); }

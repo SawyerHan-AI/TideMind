@@ -14,7 +14,7 @@ import { getRecallCount } from '../db/log.js';
 import { logTimelineEvent } from '../db/log.js';
 import { LLMServiceError } from '../llm/client.js';
 import { LLMRouteError, resolveLLMRoute } from '../llm/route.js';
-import { readLocalOrganizerRole } from './local-role.js';
+import { readLocalRoleRecord } from './local-role.js';
 import {
   clearActiveLLMTask,
   runWithLLMInvocationContext,
@@ -186,95 +186,49 @@ export interface ClaimResult {
  */
 const MIN_VALID_TIMESTAMP_MS = 1577836800000;
 
-/**
- * 严格校验 value 是否为合法的毫秒时间戳字符串。
- * 要求：非空、纯数字（避免被 CAST 截断的 ISO 字符串）、数值 >= 下界。
- */
 function isValidTimestampString(value: string): boolean {
-  const trimmed = value.trim();
-  if (!/^\d+$/.test(trimmed)) return false;
-  const n = Number(trimmed);
+  if (typeof value !== 'string' || !/^\d+$/.test(value)) return false;
+  const n = Number(value);
   return Number.isFinite(n) && n >= MIN_VALID_TIMESTAMP_MS;
 }
 
-/**
- * 原子声明某个任务的执行权。
- *
- * 用 SQLite 的 `INSERT ... ON CONFLICT DO UPDATE` 单语句完成 compare-and-swap:
- *   - 行不存在 → INSERT 新行(首次运行)
- *   - 行存在且 value 是合法毫秒时间戳、且早于 threshold → UPDATE 为 now
- *   - 行存在但 value 格式不合法(ISO 字符串等)或未到 interval → WHERE 不匹配,
- *     不改写原值
- * 然后用 RETURNING 拿到"声明前的旧值",用于失败回滚;用 `changes()` 判断是否
- * 真的改写了 metadata。
- *
- * 相比旧实现(先 SELECT、再 UPDATE、UPDATE changes=0 且行不存在时 INSERT,
- * 用 try/catch 吞 UNIQUE 冲突):
- *   - 消除 TOCTOU 竞态: 多进程并发 claim 同一任务时不再有"输家 DELETE
- *     掉赢家刚插入记录"的风险(旧代码 rollbackClaim 对 priorValue=null 会
- *     DELETE FROM metadata WHERE key = ?,会连带把赢家的 claim 抹掉)。
- *   - 原子性由单条 SQL 语句保证。
- *
- * 格式校验仍然保留: 若 value 已存在但不是合法毫秒时间戳字符串,
- * ON CONFLICT 的 WHERE 子句不匹配 → UPDATE 失败,此时 RETURNING 返回 0 行,
- * `changes() === 0`,claim 失败;原值不变,由调用方在下一 tick 重新评估
- * (写入方负责把格式修正回来)。
- */
 export function tryClaimTask(
   db: Database.Database,
   taskId: string,
   intervalMinutes: number,
 ): ClaimResult {
-  const key = `last_task_${taskId}`;
-  const nowMs = Date.now();
-  const intervalMs = intervalMinutes * 60 * 1000;
-  const threshold = nowMs - intervalMs;
-  const nowStr = nowMs.toString();
-  const thresholdStr = threshold.toString();
+  return claimWhenDue(db, taskId, intervalMinutes);
+}
 
-  // 先查旧值,用于: (a) 回滚时恢复; (b) 失败时返回给调用方记录/告警。
-  // 注意: 这里读到的 priorValue 仅用于"失败回滚/日志",不参与 claim 决策;
-  // 决策完全由下面的 ON CONFLICT DO UPDATE WHERE 子句做,无 TOCTOU 风险。
+/**
+ * 先只读检查间隔，再执行可能扫描图谱的门控。未到期的任务不争夺 SQLite 写锁。
+ * 真正认领时只接受刚才读到的原值（首次必须仍不存在），因此门控期间别的写入
+ * 不会被覆盖，失败回滚使用的 priorValue 也一定对应被本次认领替换的那一版。
+ */
+function claimWhenDue(
+  db: Database.Database,
+  taskId: string,
+  intervalMinutes: number,
+  isAllowed?: () => boolean,
+): ClaimResult {
+  const key = `last_task_${taskId}`;
   const row = db.prepare('SELECT value FROM metadata WHERE key = ?').get(key) as
     | { value: string }
     | undefined;
   const priorValue = row?.value ?? null;
-
-  // 行存在但格式不合法 → 记一次 warn,然后让 SQL 自己处理(WHERE 会拒绝更新)。
-  // 单独打 log 保留向后观察性;不走任何 JS 侧分支决策。
+  const skipped = { claimed: false, priorValue, claimedValue: null };
   if (row && !isValidTimestampString(row.value)) {
-    log.warn(
-      `tryClaimTask: metadata[${key}] 的 value 不是合法毫秒时间戳 ("${row.value}"),跳过本次 claim 以避免重复执行`,
-    );
-    return { claimed: false, priorValue, claimedValue: null };
+    log.warn(`tryClaimTask: metadata[${key}] 的 value 不是合法毫秒时间戳，跳过本次 claim`);
+    return skipped;
   }
+  if (row && !(Number(row.value) < Date.now() - intervalMinutes * 60_000)) return skipped;
+  if (isAllowed && !isAllowed()) return skipped;
 
-  // 原子 CAS:
-  //   - 首次运行(无冲突) → INSERT
-  //   - 已有行且 value 是纯数字(glob '[0-9]*' 且 NOT glob '*[^0-9]*')且早于
-  //     threshold → UPDATE
-  //   - 其他情况 → WHERE 不匹配,不改写
-  // 用 typeof(value)='text' + GLOB 两层校验排除 ISO 字符串: CAST('2025-...'
-  // AS REAL) 会截断得到 2025,若只靠数值比较会恒满足 `< threshold`。GLOB
-  // 过滤掉任何含非数字字符的 value。
-  const result = db
-    .prepare(
-      `INSERT INTO metadata (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value
-       WHERE metadata.value GLOB '[0-9]*'
-         AND metadata.value NOT GLOB '*[^0-9]*'
-         AND CAST(metadata.value AS INTEGER) < ?`,
-    )
-    .run(key, nowStr, thresholdStr);
-
-  // changes() = 1 表示 INSERT 了新行 或 UPDATE 命中了 WHERE → claim 成功。
-  // changes() = 0 表示冲突时 WHERE 不匹配(未到 interval / 格式不合法 / 并发
-  // 落败) → claim 失败,不改写原值。
-  if (result.changes === 1) {
-    return { claimed: true, priorValue, claimedValue: nowStr };
-  }
-
-  return { claimed: false, priorValue, claimedValue: null };
+  const claimedValue = String(Date.now());
+  const result = row
+    ? db.prepare('UPDATE metadata SET value = ? WHERE key = ? AND value = ?').run(claimedValue, key, priorValue)
+    : db.prepare('INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING').run(key, claimedValue);
+  return result.changes === 1 ? { claimed: true, priorValue, claimedValue } : skipped;
 }
 
 /**
@@ -385,15 +339,17 @@ export function getCircuitState(db: Database.Database): {
  * 这里清——如果是凭据变更场景,调用方应同时调 clearClientCache()(`src/llm/client.ts`)。
  */
 export function resetCircuitBreaker(db: Database.Database): void {
-  db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, '0')").run(CB_FAILURES_KEY);
-  db.prepare('DELETE FROM metadata WHERE key IN (?, ?)').run(CB_OPENED_AT_KEY, CB_COOLDOWN_KEY);
+  db.transaction(() => {
+    db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, '0')").run(CB_FAILURES_KEY);
+    db.prepare('DELETE FROM metadata WHERE key IN (?, ?)').run(CB_OPENED_AT_KEY, CB_COOLDOWN_KEY);
+    logTimelineEvent(db, {
+      type: 'config',
+      subtype: 'settings_change',
+      title: JSON.stringify({ key: 'circuit_breaker_manual_reset' }),
+      important: 0,
+    });
+  }).immediate();
   log.info('LLM 熔断器已手动重置');
-  logTimelineEvent(db, {
-    type: 'config',
-    subtype: 'settings_change',
-    title: JSON.stringify({ key: 'circuit_breaker_manual_reset' }),
-    important: 0,
-  });
   emitHealthChange();
 }
 
@@ -421,7 +377,6 @@ function recordLLMSuccess(db: Database.Database): void {
   db.prepare('DELETE FROM metadata WHERE key IN (?, ?)').run(CB_OPENED_AT_KEY, CB_COOLDOWN_KEY);
   db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
     .run(LLM_LAST_SUCCESS_KEY, String(Date.now()));
-  emitHealthChange();
 }
 
 /**
@@ -488,7 +443,8 @@ export function noteSuccessfulLLMCall(db: Database.Database): void {
         important: 1,
       });
     }
-  })();
+  }).immediate();
+  emitHealthChange();
 }
 
 /**
@@ -519,45 +475,11 @@ export function notifyLLMFailure(err: LLMServiceError): void {
 }
 
 /**
- * 把 recordLLMFailure 导出给 hook 注入使用。
+ * 仅 legacy 路由通过注入的失败 hook 累计全局熔断。
  * 仅供 daemon 启动时 setLLMFailureHook 注入。
  */
 export function recordLLMFailureForHook(db: Database.Database, errMessage?: string): void {
-  recordLLMFailure(db, errMessage);
-}
-
-function recordLLMFailure(db: Database.Database, errMessage?: string): void {
-  const { failures, cooldownMs } = getCircuitState(db);
-  const newFailures = failures + 1;
-  db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(CB_FAILURES_KEY, String(newFailures));
-
-  if (errMessage) {
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-      .run(LLM_LAST_ERROR_KEY, errMessage.slice(0, 500));
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-      .run(LLM_LAST_ERROR_AT_KEY, String(Date.now()));
-  }
-
-  if (newFailures >= CIRCUIT_FAILURE_THRESHOLD) {
-    // 打开熔断器
-    const newCooldown = failures >= CIRCUIT_FAILURE_THRESHOLD
-      ? Math.min(cooldownMs * 2, CIRCUIT_COOLDOWN_MAX) // 已经开过，翻倍
-      : CIRCUIT_COOLDOWN_INITIAL;                       // 首次开启
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(CB_OPENED_AT_KEY, String(Date.now()));
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(CB_COOLDOWN_KEY, String(newCooldown));
-
-    const cooldownMin = Math.round(newCooldown / 60_000);
-    log.warn(`LLM 熔断器开启: 连续 ${newFailures} 次失败，冷却 ${cooldownMin} 分钟`);
-
-    logTimelineEvent(db, {
-      type: 'config',
-      subtype: 'settings_change',
-      title: JSON.stringify({ key: 'circuit_breaker_on', params: { minutes: cooldownMin } }),
-      detail: { failures: newFailures, cooldownMinutes: cooldownMin },
-      important: 1,
-    });
-  }
-  emitHealthChange();
+  recordCircuitFailure(db, 'LLM', errMessage);
 }
 
 // ============================================================
@@ -640,7 +562,7 @@ export function recordEmbeddingSuccess(db: Database.Database): void {
         important: 1,
       });
     }
-  })();
+  }).immediate();
   emitHealthChange();
 }
 
@@ -649,35 +571,41 @@ export function recordEmbeddingSuccess(db: Database.Database): void {
  * 由 daemon.ts setEmbeddingFailureHook 注入 db handle。
  */
 export function recordEmbeddingFailure(db: Database.Database, errMessage?: string): void {
-  const { failures, cooldownMs } = getEmbeddingCircuitState(db);
-  const newFailures = failures + 1;
-  db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(EB_FAILURES_KEY, String(newFailures));
+  recordCircuitFailure(db, 'Embedding', errMessage);
+}
 
-  if (errMessage) {
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-      .run(EMBEDDING_LAST_ERROR_KEY, errMessage.slice(0, 500));
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-      .run(EMBEDDING_LAST_ERROR_AT_KEY, String(Date.now()));
-  }
+/** 读旧计数、更新所有熔断字段和记录事件必须同一事务提交，防止丢计数或读到半套冷却状态。 */
+function recordCircuitFailure(db: Database.Database, kind: 'LLM' | 'Embedding', errMessage?: string): void {
+  const llm = kind === 'LLM';
+  const opened = db.transaction(() => {
+    const { failures, cooldownMs } = llm ? getCircuitState(db) : getEmbeddingCircuitState(db);
+    const newFailures = failures + 1;
+    const put = db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)');
+    const ts = String(Date.now());
+    put.run(llm ? CB_FAILURES_KEY : EB_FAILURES_KEY, String(newFailures));
+    if (errMessage) {
+      put.run(llm ? LLM_LAST_ERROR_KEY : EMBEDDING_LAST_ERROR_KEY, errMessage.slice(0, 500));
+      put.run(llm ? LLM_LAST_ERROR_AT_KEY : EMBEDDING_LAST_ERROR_AT_KEY, ts);
+    }
+    if (newFailures < CIRCUIT_FAILURE_THRESHOLD) return null;
 
-  if (newFailures >= CIRCUIT_FAILURE_THRESHOLD) {
     const newCooldown = failures >= CIRCUIT_FAILURE_THRESHOLD
       ? Math.min(cooldownMs * 2, CIRCUIT_COOLDOWN_MAX)
       : CIRCUIT_COOLDOWN_INITIAL;
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(EB_OPENED_AT_KEY, String(Date.now()));
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(EB_COOLDOWN_KEY, String(newCooldown));
-
-    const cooldownMin = Math.round(newCooldown / 60_000);
-    log.warn(`Embedding 熔断器开启: 连续 ${newFailures} 次失败,冷却 ${cooldownMin} 分钟`);
-
+    put.run(llm ? CB_OPENED_AT_KEY : EB_OPENED_AT_KEY, ts);
+    put.run(llm ? CB_COOLDOWN_KEY : EB_COOLDOWN_KEY, String(newCooldown));
+    const cooldownMinutes = Math.round(newCooldown / 60_000);
+    const key = llm ? 'circuit_breaker_on' : 'embedding_circuit_breaker_on';
     logTimelineEvent(db, {
       type: 'config',
       subtype: 'settings_change',
-      title: JSON.stringify({ key: 'embedding_circuit_breaker_on', params: { minutes: cooldownMin } }),
-      detail: { failures: newFailures, cooldownMinutes: cooldownMin },
+      title: JSON.stringify({ key, params: { minutes: cooldownMinutes } }),
+      detail: { failures: newFailures, cooldownMinutes },
       important: 1,
     });
-  }
+    return { failures: newFailures, cooldownMinutes };
+  }).immediate();
+  if (opened) log.warn(`${kind} 熔断器开启: 连续 ${opened.failures} 次失败，冷却 ${opened.cooldownMinutes} 分钟`);
   emitHealthChange();
 }
 
@@ -699,7 +627,7 @@ export function getTaskInterval(task: TaskDefinition): number {
  * LLM 保护机制：
  * - 熔断器打开时跳过所有 requiresLLM 任务
  * - 半开状态只放行第一个 LLM 任务作为探测
- * - 任何 LLM 服务错误立即标记本 tick 剩余 LLM 任务为跳过
+ * - 仅有 legacy 路由时遇到服务错误就停止本轮后续 LLM 任务，显式连接各自独立判断
  */
 export async function runSchedulerTick(
   db: Database.Database,
@@ -732,55 +660,50 @@ export async function runSchedulerTick(
   emitSchedulerObservation(options.observer, { type: 'tick_started', at: tickStartedAt });
   let tickFinishedAt = tickStartedAt;
   let legacyOnlyRoutes = true;
-  let backgroundOrganizationEnabled: boolean;
   let attemptedTasks = 0;
   let unsettledClaimTaskId: string | null = null;
 
   try {
 
-  // 本机是否承担后台整理：桌面端按账号主设备写入 metadata，每次调度时读取最新值；
-  // 桌面端从未写入过时沿用旧的本地开关。
+  const { getConfig } = await import('../config.js');
   try {
-    const { getConfig } = await import('../config.js');
-    const config = getConfig(true);
-    backgroundOrganizationEnabled = readLocalOrganizerRole(db, config.metabolism?.background_enabled !== false);
-    legacyOnlyRoutes = !(
-      config.llm.light_connection
-      || config.llm.standard_connection
-      || config.llm.heavy_connection
-    );
+    const { llm } = getConfig();
+    legacyOnlyRoutes = !(llm.light_connection || llm.standard_connection || llm.heavy_connection);
+  } catch { /* 无法确定路由时沿用全局熔断保护 */ }
 
-  } catch { /* 配置读取失败 → 保持本地代谢行为,安全兜底 */ }
+  // 每个任务开始前重读角色。仅在桌面端未写入角色时，才需要重新读取旧配置文件。
+  const canOrganize = (): boolean => {
+    const role = readLocalRoleRecord(db);
+    if (role) return role.organizer;
+    try { return getConfig(true).metabolism?.background_enabled !== false; }
+    catch { return false; }
+  };
 
   // 修复 F8(2026-05-21): tick 开始时清零"是否观察到真实 LLM 调用"flag。
   // noteSuccessfulLLMCall / notifyLLMFailure 触发时会把它置 true。
   // 只有真的发生过 LLM 调用,halfOpenProbed 才设 true。
   __resetLLMCallObservedFlag();
-  let circuit = getCircuitState(db);
+  const initialCircuit = getCircuitState(db);
   let halfOpenProbed = false;
+  let legacyServiceFailed = false;
   const deferLLMTasks = options.deferAccountCliLLMTasks === true && hasAccountCliRoute(db);
 
-  if (legacyOnlyRoutes && circuit.state === 'open') {
-    const openedAt = db.prepare('SELECT value FROM metadata WHERE key = ?')
-      .get(CB_OPENED_AT_KEY) as { value: string } | undefined;
-    const remaining = Math.round(
-      (parseInt(openedAt?.value ?? '0', 10) + circuit.cooldownMs - Date.now()) / 60_000,
-    );
+  if (legacyOnlyRoutes && initialCircuit.state === 'open') {
+    const remaining = Math.round((initialCircuit.openedAt + initialCircuit.cooldownMs - Date.now()) / 60_000);
     log.debug(`legacy LLM 熔断器开启中，跳过 LLM 任务（剩余 ~${Math.max(0, remaining)} 分钟）`);
   }
 
-  for (const task of tasks) {
-    try { const {getConfig} = await import('../config.js'); backgroundOrganizationEnabled = readLocalOrganizerRole(db, getConfig(true).metabolism?.background_enabled !== false); }
-    catch { backgroundOrganizationEnabled = false; }
-    if (!backgroundOrganizationEnabled && !['digest-retry', 'structure-holes-precompute'].includes(task.id)) continue;
+  const canAttempt = (task: TaskDefinition): boolean => {
+    if (task.id !== 'digest-retry' && task.id !== 'structure-holes-precompute' && !canOrganize()) return false;
     // digest-retry 属于记忆写入主路径，保留；其余需要模型的任务等长驻进程补做。
-    if (deferLLMTasks && task.requiresLLM && task.id !== 'digest-retry') continue;
+    if (deferLLMTasks && task.requiresLLM && task.id !== 'digest-retry') return false;
     // 纯 legacy 配置继续复用历史全局 circuit；只要任一档位使用显式连接，就把
     // circuit 判断下沉到 callLLM 的真实 route，避免一个账号误伤其他连接。
     if (task.requiresLLM && legacyOnlyRoutes) {
-      circuit = getCircuitState(db);
-      if (circuit.state === 'open') continue;
-      if (circuit.state === 'half-open' && halfOpenProbed) continue;
+      if (legacyServiceFailed) return false;
+      const circuit = getCircuitState(db);
+      if (circuit.state === 'open') return false;
+      if (circuit.state === 'half-open' && halfOpenProbed) return false;
     }
 
     // B-3 (2026-05-21): Embedding 任务保护 — 独立判定,跟 LLM 互不影响。
@@ -791,15 +714,15 @@ export async function runSchedulerTick(
       const embCircuit = getEmbeddingCircuitState(db);
       if (embCircuit.state === 'open') {
         log.debug(`embedding 熔断器 open,跳过任务: ${task.id}`);
-        continue;
+        return false;
       }
     }
 
-    // 门控检查（便宜操作先做）
-    if (task.gateCheck && !task.gateCheck(db)) continue;
+    return !task.gateCheck || task.gateCheck(db);
+  };
 
-    const interval = getTaskInterval(task);
-    const claim = tryClaimTask(db, task.id, interval);
+  for (const task of tasks) {
+    const claim = claimWhenDue(db, task.id, getTaskInterval(task), () => canAttempt(task));
     if (!claim.claimed) continue;
     attemptedTasks += 1;
     unsettledClaimTaskId = task.id;
@@ -846,7 +769,8 @@ export async function runSchedulerTick(
         halfOpenProbed = true;
       }
     } catch (err) {
-      const sqliteCode = (err as { code?: unknown } | null)?.code;
+      const failure = err as { code?: unknown; kind?: unknown; message?: string } | null;
+      const sqliteCode = failure?.code;
       if (typeof sqliteCode === 'string' && sqliteCode.startsWith('SQLITE_BUSY')) {
         emitSchedulerObservation(options.observer, {
           type: 'sqlite_contention',
@@ -860,12 +784,8 @@ export async function runSchedulerTick(
           reason: 'locked_task_failure',
         });
       }
-      const ambiguous = (
-        (err as { kind?: string }).kind === 'ambiguous_outcome'
-        || (err as { code?: string }).code === 'ambiguous_outcome'
-      );
-      const partialEffect = (err as { code?: string }).code === 'partial_task_effect';
-      const retainClaim = ambiguous || partialEffect;
+      const ambiguous = failure?.kind === 'ambiguous_outcome' || failure?.code === 'ambiguous_outcome';
+      const retainClaim = ambiguous || failure?.code === 'partial_task_effect';
       const taskFailedAt = now();
       const programmer = (
         err instanceof TypeError
@@ -909,7 +829,7 @@ export async function runSchedulerTick(
           retainClaim
             ? `任务 ${task.id} 失败（保留claim以阻止不安全重放）:`
             : `任务 ${task.id} 失败（已回滚）:`,
-          (err as Error).message,
+          failure?.message ?? String(err),
         );
       }
 
@@ -919,9 +839,9 @@ export async function runSchedulerTick(
         && err instanceof LLMServiceError
         && err.connectionId == null
       ) {
-        recordLLMFailure(db, (err as Error).message);
+        recordCircuitFailure(db, 'LLM', err.message);
         if (legacyOnlyRoutes) {
-          halfOpenProbed = true;
+          legacyServiceFailed = true;
           log.warn('legacy LLM 服务错误，跳过本 tick 剩余 LLM 任务');
         } else {
           log.warn('legacy LLM 服务错误已记录；显式连接继续按各自 circuit 判断');
@@ -1000,11 +920,20 @@ export async function runSchedulerTick(
 // 门控辅助函数
 // ============================================================
 
-/** 节点数量门控 */
+/** 只需确认第 N 个活跃节点是否存在，无需在每个门控中重复统计整张表。 */
+function hasMinimumNodes(db: Database.Database, minimum: number): boolean {
+  if (minimum <= 0) return true;
+  const count = Math.ceil(minimum);
+  if (!Number.isSafeInteger(count)) return getNodeCount(db, false) >= minimum;
+  return db.prepare(
+    'SELECT 1 FROM nodes WHERE archived = 0 AND is_superseded = 0 LIMIT 1 OFFSET ?',
+  ).get(count - 1) !== undefined;
+}
+
 export function makeNodeCountGate(strategyName: string, defaultMin: number) {
   return (db: Database.Database): boolean => {
     const minNodes = getParam(strategyName, 'gate_min_nodes', defaultMin);
-    return getNodeCount(db, false) >= minNodes;
+    return hasMinimumNodes(db, minNodes);
   };
 }
 
@@ -1017,7 +946,7 @@ export function makeNodeAndLinkGate(
   return (db: Database.Database): boolean => {
     const minNodes = getParam(strategyName, 'gate_min_nodes', defaultMinNodes);
     const minLinks = getParam(strategyName, 'gate_min_links', defaultMinLinks);
-    return getNodeCount(db, false) >= minNodes && getLinkCount(db) >= minLinks;
+    return hasMinimumNodes(db, minNodes) && getLinkCount(db) >= minLinks;
   };
 }
 
@@ -1030,7 +959,7 @@ export function makeNodeAndRecallGate(
   return (db: Database.Database): boolean => {
     const minNodes = getParam(strategyName, 'gate_min_nodes', defaultMinNodes);
     const minRecalls = getParam(strategyName, 'gate_min_recall_ops', defaultMinRecalls);
-    return getNodeCount(db, false) >= minNodes && getRecallCount(db) >= minRecalls;
+    return hasMinimumNodes(db, minNodes) && getRecallCount(db) >= minRecalls;
   };
 }
 

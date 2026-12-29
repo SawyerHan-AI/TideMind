@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {
-  getAuthBinding,
+  authBindingMatches,
   getCatalogSnapshot,
   recordCatalogRefreshFailure,
   reconcileAuthBinding,
@@ -49,6 +49,10 @@ export async function refreshCliModelCatalog(
   },
 ): Promise<CatalogRefreshResult> {
   const { environment } = params;
+  const discarded = (): CatalogRefreshResult => ({
+    status: 'discarded', snapshot: getCatalogSnapshot(db, params.connectionId),
+  });
+  if (params.signal?.aborted) return discarded();
   const reconciled = reconcileAuthBinding(db, {
     connectionId: params.connectionId,
     auth: environment.auth,
@@ -56,16 +60,20 @@ export async function refreshCliModelCatalog(
     authStoreSignal: environment.authStoreSignal,
     identityProbe: environment.identityProbe,
   });
+  const { binding } = reconciled;
+  const isCurrent = () => !params.signal?.aborted
+    && authBindingMatches(db, params.connectionId, binding.scopeKey, binding.authEpoch);
+  const failure = (errorKind: string, message: string): CatalogRefreshResult =>
+    db.transaction((): CatalogRefreshResult => {
+      // A late failed attempt must not mark a newer account's catalog as broken.
+      if (!isCurrent()) return discarded();
+      recordCatalogRefreshFailure(db, params.connectionId, errorKind, message);
+      return { status: 'failed', snapshot: getCatalogSnapshot(db, params.connectionId), errorKind };
+    }).immediate();
   if (reconciled.unobserved) {
     // The account was not read this time: keep the binding and the last catalog.
-    recordCatalogRefreshFailure(db, params.connectionId, IDENTITY_UNOBSERVED, '暂时无法读取账号信息，目录未刷新');
-    return {
-      status: 'failed',
-      snapshot: getCatalogSnapshot(db, params.connectionId),
-      errorKind: IDENTITY_UNOBSERVED,
-    };
+    return failure(IDENTITY_UNOBSERVED, '暂时无法读取账号信息，目录未刷新');
   }
-  const { binding } = reconciled;
 
   if (environment.providerType === 'claude-cli') {
     const saved = saveCatalogSnapshot(db, {
@@ -89,6 +97,7 @@ export async function refreshCliModelCatalog(
       includeModels: true,
       signal: params.signal,
     });
+    if (!isCurrent()) return discarded();
     if (metadata.models === null) {
       // "method not found" on a CLI generation that previously listed models is an
       // anomaly, not proof the catalog is gone: never replace a complete snapshot of
@@ -99,8 +108,7 @@ export async function refreshCliModelCatalog(
         && previous.source === 'codex_app_server'
         && previous.cliGeneration === environment.cliGeneration
       ) {
-        recordCatalogRefreshFailure(db, params.connectionId, 'protocol', 'model/list unexpectedly unavailable');
-        return { status: 'failed', snapshot: getCatalogSnapshot(db, params.connectionId), errorKind: 'protocol' };
+        return failure('protocol', 'model/list unexpectedly unavailable');
       }
       const saved = saveCatalogSnapshot(db, {
         connectionId: params.connectionId,
@@ -117,6 +125,9 @@ export async function refreshCliModelCatalog(
     }
     // The catalog must belong to the bound account both before and after listing.
     for (const account of [metadata.account, metadata.accountAfter]) {
+      if (!account && binding.scopeState === 'known') {
+        return failure(IDENTITY_UNOBSERVED, '暂时无法读取账号信息，目录未刷新');
+      }
       if (!account) continue;
       const observed = codexIdentityFromAccount(account);
       if (observed.scopeKey !== binding.scopeKey) {
@@ -124,10 +135,6 @@ export async function refreshCliModelCatalog(
           needsUserAction: false,
         });
       }
-    }
-    const current = getAuthBinding(db, params.connectionId);
-    if (!current || current.authEpoch !== binding.authEpoch || current.scopeKey !== binding.scopeKey) {
-      return { status: 'discarded', snapshot: getCatalogSnapshot(db, params.connectionId) };
     }
     const saved = saveCatalogSnapshot(db, {
       connectionId: params.connectionId,
@@ -146,7 +153,6 @@ export async function refreshCliModelCatalog(
     const message = error instanceof Error ? error.message : String(error);
     // A failed refresh never produces a "successful empty catalog" and never replaces
     // the last complete snapshot; it is recorded as an attempt only.
-    recordCatalogRefreshFailure(db, params.connectionId, kind, message);
-    return { status: 'failed', snapshot: getCatalogSnapshot(db, params.connectionId), errorKind: kind };
+    return failure(kind, message);
   }
 }

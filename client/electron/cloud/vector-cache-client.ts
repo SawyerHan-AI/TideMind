@@ -3,6 +3,8 @@ import { cloudEndpointIdentity } from '@server/utils/cloud-endpoint.js'
 import { getConfig } from '@server/config.js'
 import { VECTOR_CACHE_LIMITS, validateVectorBundle, type VectorBundle } from '@server/embedding/bundle-contract.js'
 import { nodeEmbeddingInputHash } from '@server/embedding/input-contract.js'
+import { isExcludedFromCloudSync } from '@server/db/cloud-sync-exclusions.js'
+import { vectorParentWaitUntil } from '@server/db/vector-parent-sync.js'
 import { acknowledgeVectorUpload, commitVectorBundle, readVectorRuntime, type QueuedVectorIdentity, type VectorRuntimeState } from '@server/db/vector-cache-store.js'
 import { getCloudAuth, getCloudBaseUrl, refreshTokenIfNeeded } from './auth-client.js'
 import { noteUnauthorized } from './unauthorized.js'
@@ -18,7 +20,13 @@ export interface VectorCacheBindings {
   fetch?: typeof fetch
 }
 export class VectorCacheTransportError extends Error {
-  constructor(public readonly kind: 'stale' | 'protocol' | 'http', public readonly status?: number) { super(`vector cache ${kind}${status ? ` (${status})` : ''}`) }
+  constructor(public readonly kind: 'stale' | 'protocol' | 'http', public readonly status?: number, public readonly retryAfter?: number) { super(`vector cache ${kind}${status ? ` (${status})` : ''}`) }
+}
+function retryAfter(response: Response): number | undefined {
+  const raw=response.headers.get('Retry-After')?.trim()
+  if(!raw)return
+  const time=/^\d+$/.test(raw)?Date.now()+Number(raw)*1000:Date.parse(raw)
+  return Number.isSafeInteger(time)&&time>Date.now()?time:undefined
 }
 const HASH = /^[a-f0-9]{64}$/
 function cleanKey(key: VectorCacheKey): VectorCacheKey {
@@ -67,7 +75,7 @@ export class VectorCacheClient {
   dispose(): void { this.stopped = true; for (const controller of this.controllers) controller.abort(); this.controllers.clear() }
   private assertCurrent(expected: VectorRuntimeState): void {
     // Shutdown may close SQLite while token/body promises are still settling.
-    if (this.stopped) throw new VectorCacheTransportError('stale')
+    if (this.stopped || !this.db.open) throw new VectorCacheTransportError('stale')
     const current = readVectorRuntime(this.db)
     if (this.stopped || cloudEndpointIdentity(this.bindings.baseUrl()).url !== this.baseUrl || !expected.syncEnabled || !expected.accountId || !expected.selection.shareable || !current?.selection.shareable || !this.bindings.enabled()
       || this.bindings.accountId() !== expected.accountId || current?.epoch !== expected.epoch
@@ -90,7 +98,11 @@ export class VectorCacheClient {
         signal:AbortSignal.any([controller.signal,AbortSignal.timeout(15_000),...(signal?[signal]:[])]),
       })
       this.assertCurrent(expected)
-      if (response.status !== 200) { noteUnauthorized(response.status); await response.body?.cancel(); throw new VectorCacheTransportError('http',response.status) }
+      if (response.status !== 200) {
+        noteUnauthorized(response.status)
+        await response.body?.cancel()
+        throw new VectorCacheTransportError('http',response.status,retryAfter(response))
+      }
       const decoded = await readBoundedJson(response)
       this.assertCurrent(expected)
       if (signal?.aborted || !decoded || typeof decoded !== 'object' || Array.isArray(decoded)
@@ -115,9 +127,26 @@ export class VectorCacheClient {
     }
     return result
   }
+  /** Scheduling hints only. An old server has no parents route. */
+  async parents(keys: VectorCacheKey[], expected: VectorRuntimeState, signal?: AbortSignal, replacementsOnly = false): Promise<(boolean | null)[] | null> {
+    if (keys.length > VECTOR_CACHE_LIMITS.lookupKeys || keys.some(key => key.profileId !== expected.selection.id)) {
+      throw new VectorCacheTransportError('protocol')
+    }
+    let result: unknown
+    try { result = await this.request(replacementsOnly ? 'parents?existing=1' : 'parents', keys.map(cleanKey), expected, signal) }
+    catch (error) {
+      if (error instanceof VectorCacheTransportError && error.kind === 'http'
+        && (error.status === 404 || error.status === 405)) return null
+      throw error
+    }
+    if (!Array.isArray(result) || result.length !== keys.length
+      || result.some(item => item !== null && typeof item !== 'boolean')) throw new VectorCacheTransportError('protocol')
+    return result
+  }
   async download(key: VectorCacheKey, expected: VectorRuntimeState, signal?: AbortSignal): Promise<VectorBundle | null> {
     if (key.profileId !== expected.selection.id) throw new VectorCacheTransportError('protocol')
     const result = await this.request('download',cleanKey(key),expected,signal,()=>this.nodeMatches(key))
+    this.assertCurrent(expected)
     if (result === null) return null
     const node = this.db.prepare('SELECT id,content,title,archived,is_superseded FROM nodes WHERE id=?').get(key.nodeId) as
       { id:string;content:string;title:string|null;archived:number;is_superseded:number } | undefined
@@ -139,6 +168,8 @@ export class VectorCacheClient {
     catch { throw new VectorCacheTransportError('protocol') }
     if (!sameKey(bundle,sent) || bundle.checksum !== sent.checksum) throw new VectorCacheTransportError('protocol')
     const receipt = parseReceipt(await this.request('upload',bundle,expected,signal,()=>this.nodeMatches(sent)
+      && !isExcludedFromCloudSync(this.db,'nodes',sent.nodeId)
+      && vectorParentWaitUntil(this.db,expected,sent.nodeId,sent.inputHash,sent.checksum)<=Date.now()
       && !!this.db.prepare(`SELECT 1 FROM vector_upload_queue WHERE account_id=? AND endpoint_id=? AND node_id=? AND profile_id=? AND input_hash=? AND checksum=?`)
         .get(sent.accountId,sent.endpointId??'',sent.nodeId,sent.profileId,sent.inputHash,sent.checksum)))
     if (!sameKey(receipt,sent)) throw new VectorCacheTransportError('protocol')
@@ -147,6 +178,7 @@ export class VectorCacheClient {
       try { this.assertCurrent(expected); return !signal?.aborted } catch { return false }
     })
     const authority = await this.download(receipt,expected,signal)
+    this.assertCurrent(expected)
     if (!authority || authority.checksum !== receipt.checksum) throw new VectorCacheTransportError('protocol')
     return commitVectorBundle(this.db,authority,expected,false,sent,()=>{
       try { this.assertCurrent(expected); return !signal?.aborted } catch { return false }

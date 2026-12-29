@@ -19,11 +19,11 @@ export async function refreshMacDmgUpdateMetadata({ releaseDir, arch, version })
   if (!fs.lstatSync(dmg).isFile() || !fs.lstatSync(metadata).isFile()) throw new Error('release DMG or metadata must be regular files')
 
   const blockmap = `${dmg}.blockmap`
-  const updateInfo = await buildBlockMap(dmg, 'gzip', blockmap)
   const document = yaml.load(fs.readFileSync(metadata, 'utf8'))
   if (!document || document.version !== version || !Array.isArray(document.files)) throw new Error('invalid mac update metadata')
   const entries = document.files.filter(entry => String(entry?.url ?? '') === dmgName)
   if (entries.length !== 1) throw new Error(`expected exactly one ${dmgName} metadata entry`)
+  const updateInfo = await buildBlockMap(dmg, 'gzip', blockmap)
   entries[0].size = updateInfo.size
   entries[0].sha512 = updateInfo.sha512
   if (path.basename(String(document.path ?? '')) === dmgName) {

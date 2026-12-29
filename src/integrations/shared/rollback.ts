@@ -8,6 +8,7 @@
 import type Database from 'better-sqlite3';
 import { deleteNodeDependentsBatch } from '../../db/node-lifecycle.js';
 import { createLogger } from '../../utils/logger.js';
+import { noteSourceRuntime } from './note-sources.js';
 
 const log = createLogger('rollback');
 
@@ -20,43 +21,38 @@ export function rollbackNoteSource(
   sourceId: string,
   toolType: string,
 ): void {
-  const syncTable = toolType === 'logseq'
-    ? 'logseq_sync'
-    : toolType === 'obsidian'
-      ? 'obsidian_sync'
-      : toolType === 'notion'
-        ? 'notion_sync'
-        : 'apple_notes_sync';
+  const { syncTable } = noteSourceRuntime.adapter(toolType);
+  // 读取映射与删除必须基于同一份数据。首次向导还未运行时，同步表可能尚未创建。
+  const removed = db.transaction(() => {
+    const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+    const hasSyncTable = hasTable.get(syncTable);
+    const rows = hasSyncTable ? db.prepare(
+      `SELECT node_ids FROM ${syncTable} WHERE source_id = ? AND node_ids IS NOT NULL`,
+    ).all(sourceId) as Array<{ node_ids: string }> : [];
 
-  // 1. 收集所有 node_ids
-  const hasSyncTable = toolType !== 'obsidian' || !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(syncTable);
-  const rows = hasSyncTable ? db.prepare(
-    `SELECT node_ids FROM ${syncTable} WHERE source_id = ? AND node_ids IS NOT NULL`,
-  ).all(sourceId) as Array<{ node_ids: string }> : [];
+    const allNodeIds = new Set<string>();
+    for (const row of rows) {
+      try {
+        const ids = JSON.parse(row.node_ids);
+        if (Array.isArray(ids)) {
+          for (const id of ids) allNodeIds.add(id);
+        }
+      } catch { /* ignore malformed */ }
+    }
 
-  const allNodeIds = new Set<string>();
-  for (const row of rows) {
-    try {
-      const ids = JSON.parse(row.node_ids);
-      if (Array.isArray(ids)) {
-        for (const id of ids) allNodeIds.add(id);
-      }
-    } catch { /* ignore malformed */ }
-  }
+    const reportPrefix = `${toolType}_init_report:${sourceId}:`;
+    const hasReports = toolType === 'obsidian' || toolType === 'logseq';
+    if (hasReports) {
+      const reportIds = db.prepare('SELECT value FROM metadata WHERE substr(key, 1, ?) = ?').pluck().all(reportPrefix.length, reportPrefix);
+      for (const id of reportIds) if (typeof id === 'string') allNodeIds.add(id);
+    }
 
-  const reportPrefix = `obsidian_init_report:${sourceId}:`;
-  if (toolType === 'obsidian') {
-    const reportIds = db.prepare('SELECT value FROM metadata WHERE substr(key, 1, ?) = ?').pluck().all(reportPrefix.length, reportPrefix);
-    for (const id of reportIds) if (typeof id === 'string') allNodeIds.add(id);
-  }
+    log.info(`回退笔记源 ${sourceId}: 找到 ${allNodeIds.size} 个节点, ${rows.length} 个文件记录`);
 
-  log.info(`回退笔记源 ${sourceId}: 找到 ${allNodeIds.size} 个节点, ${rows.length} 个文件记录`);
+    // 批量删除（SQLite 的 IN 子句有变量数限制，分批处理）
+    const BATCH_SIZE = 500;
+    const nodeIdArray = Array.from(allNodeIds);
 
-  // 2. 批量删除（SQLite 的 IN 子句有变量数限制，分批处理）
-  const BATCH_SIZE = 500;
-  const nodeIdArray = Array.from(allNodeIds);
-
-  db.transaction(() => {
     for (let i = 0; i < nodeIdArray.length; i += BATCH_SIZE) {
       const batch = nodeIdArray.slice(i, i + BATCH_SIZE);
       const placeholders = batch.map(() => '?').join(',');
@@ -65,9 +61,6 @@ export function rollbackNoteSource(
 
       // 删除节点本身
       db.prepare(`DELETE FROM nodes WHERE id IN (${placeholders})`).run(...batch);
-
-      // 删除 FTS 索引条目（通过 trigger 自动处理，但 rebuild 更保险）
-      // nodes 的 DELETE trigger 会自动清理 FTS
     }
 
     // 删除 sync state
@@ -75,24 +68,24 @@ export function rollbackNoteSource(
 
     // 清理 Notion pending relations / pending_retry（如果存在）
     if (toolType === 'notion') {
-      try {
-        db.prepare('DELETE FROM notion_pending_relations WHERE source_id = ?').run(sourceId);
-      } catch { /* table may not exist */ }
-      try {
-        db.prepare('DELETE FROM notion_pending_retry WHERE source_id = ?').run(sourceId);
-      } catch { /* table may not exist */ }
+      for (const table of ['notion_pending_relations', 'notion_pending_retry']) {
+        if (hasTable.get(table)) db.prepare(`DELETE FROM ${table} WHERE source_id = ?`).run(sourceId);
+      }
     }
 
     // 删除 note_sources 记录
     db.prepare('DELETE FROM note_sources WHERE id = ?').run(sourceId);
+    if (hasReports) {
+      db.prepare('DELETE FROM metadata WHERE substr(key, 1, ?) = ?').run(reportPrefix.length, reportPrefix);
+    }
     if (toolType === 'obsidian') {
-      db.prepare('DELETE FROM metadata WHERE key = ? OR substr(key, 1, ?) = ?')
-        .run(`obsidian_explicit_links_v1_${sourceId}`, reportPrefix.length, reportPrefix);
+      db.prepare('DELETE FROM metadata WHERE key = ?').run(`obsidian_explicit_links_v1_${sourceId}`);
     }
 
     // 清理 metadata 中的 full_scan 标记
     db.prepare(`DELETE FROM metadata WHERE key = ?`).run(`${toolType}_full_scan_completed_${sourceId}`);
-  })();
+    return allNodeIds.size;
+  }).immediate();
 
-  log.info(`回退完成: 删除 ${allNodeIds.size} 个节点及相关链接`);
+  log.info(`回退完成: 删除 ${removed} 个节点及相关链接`);
 }

@@ -1,6 +1,8 @@
 import { ipcMain, BrowserWindow } from 'electron'
 import crypto from 'node:crypto'
 import type Database from 'better-sqlite3'
+import { deleteLink, parseRelations } from '@server/db/links.js'
+import { parseTags } from '@server/db/nodes.js'
 import { archiveNodeWithVectors } from '@server/db/node-lifecycle.js'
 import {
   readStructureHolesCache,
@@ -8,10 +10,12 @@ import {
 } from '@server/graph/structure-holes.js'
 import { runStructureHolesInWorker } from '../workers/structure-holes-runner.js'
 import { createLogger } from '@server/utils/logger.js'
+import { now } from '@server/utils/time.js'
 import { safeParseJsonArray } from '@server/utils/json-safe.js'
 import { tokenizeQuery, buildFts5Query } from '@server/db/fts.js'
 import { getLocalGeneration } from '@server/metabolism/generation-decay.js'
 import {
+  type NodesListFilterInput,
   parseNodeId,
   parseNodesListFilter,
   parsePathArgs,
@@ -33,9 +37,14 @@ const log = createLogger('ipc-nodes')
  * 不再需要本地 inflight flag。算完主线程做轻量单行 UPSERT 写缓存 + emit 'data-changed'。
  * worker 失败只 log + skip(IPC 这轮返回空,下次访问读旧缓存或再触发),不崩溃。
  */
+const preheating = new WeakSet<Database.Database>()
+
 function schedulePreheatStructureHoles(db: Database.Database): void {
+  if (preheating.has(db)) return
+  preheating.add(db)
   runStructureHolesInWorker(db)
     .then(holes => {
+      if (!db.open) return
       writeStructureHolesCache(db, holes)
       log.info(`structure holes preheat done (${holes.length} holes)`)
       for (const win of BrowserWindow.getAllWindows()) {
@@ -47,6 +56,7 @@ function schedulePreheatStructureHoles(db: Database.Database): void {
     .catch(err => {
       log.warn(`structure holes preheat failed: ${(err as Error).message}`)
     })
+    .finally(() => preheating.delete(db))
 }
 
 /** 派生分类 → 维度条件 SQL（维度化迁移后前端发送派生分类名） */
@@ -69,73 +79,108 @@ function applyTypeFilter(type: string, conditions: string[], params: unknown[]):
   }
 }
 
+/** 转义 LIKE 的转义符和通配符。标签先按库内 JSON 字面量编码。 */
+function likeContains(value: string): string {
+  return `%${value.replace(/[\\%_]/g, '\\$&')}%`
+}
+
+/** 列表和图谱种子使用完全相同的筛选条件。 */
+function nodeFilter(filter: NodesListFilterInput) {
+  const conditions = filter.archived ? ['archived = 1'] : ['archived = 0', 'is_superseded = 0']
+  const params: unknown[] = []
+  if (filter.type) applyTypeFilter(filter.type, conditions, params)
+  if (filter.search) {
+    conditions.push("content LIKE ? ESCAPE '\\'")
+    params.push(likeContains(filter.search))
+  }
+  if (filter.heatMin !== undefined) {
+    conditions.push('heat >= ?')
+    params.push(filter.heatMin)
+  }
+  if (filter.heatMax !== undefined) {
+    conditions.push('heat <= ?')
+    params.push(filter.heatMax)
+  }
+  if (filter.createdAfter) {
+    conditions.push('created > ?')
+    params.push(filter.createdAfter)
+  }
+  if (filter.createdBefore) {
+    conditions.push('created < ?')
+    params.push(filter.createdBefore)
+  }
+  for (const tag of filter.tags ?? []) {
+    conditions.push("tags LIKE ? ESCAPE '\\'")
+    params.push(likeContains(JSON.stringify(tag)))
+  }
+  return { where: `WHERE ${conditions.join(' AND ')}`, params }
+}
+
+// 图谱的一次查询可返回数万行。按同一模板将 SQLite 的数组还原成普通对象，
+// 减少 V8 堆占用和 IPC 序列化开销。列名及顺序以查询为准，保留旧库的附加列。
+function readGraphRows<Row extends object>(db: Database.Database, sql: string, ...params: unknown[]): Row[] {
+  const stmt = db.prepare(sql).raw()
+  const rows = stmt.all(...params) as unknown[][]
+  if (!rows.length) return []
+  const columns = stmt.columns().map(column => column.name)
+  const template = Object.fromEntries(columns.map(name => [name, null]))
+  return rows.map(values => {
+    const row: Record<string, unknown> = { ...template }
+    for (let i = 0; i < columns.length; i++) row[columns[i]] = values[i]
+    return row as Row
+  })
+}
+
+// 大量标签边的关系完全相同。每次 IPC 只缓存少量可浅拷贝的单条关系，
+// 每条边仍有独立的数组和对象，扩展字段及旧记录沿用原解析方式。
+function createRelationParser() {
+  const singles = new Map<string, { type: string; confidence: number }>()
+  return (raw: unknown): unknown => {
+    if (typeof raw !== 'string') return raw
+    const cached = singles.get(raw)
+    if (cached) return [{ ...cached }]
+    let value: unknown
+    try { value = JSON.parse(raw) } catch { return raw }
+    if (singles.size < 128 && Array.isArray(value) && value.length === 1) {
+      const item = value[0]
+      if (typeof item?.type === 'string' && typeof item.confidence === 'number' && Object.keys(item).length === 2) {
+        singles.set(raw, item)
+      }
+    }
+    return value
+  }
+}
+
 export function registerNodeHandlers(db: Database.Database): void {
-  ipcMain.handle('nodes:list', (_e, rawFilter: unknown) => {
+  ipcMain.handle('nodes:list', db.transaction((_e, rawFilter: unknown) => {
     const parsedFilter = parseNodesListFilter(rawFilter)
     if (!parsedFilter.ok) return parsedFilter.error
     const filter = parsedFilter.data
-    const conditions: string[] = []
-    const params: unknown[] = []
-
-    if (filter.type) {
-      applyTypeFilter(filter.type, conditions, params)
-    }
-    // 默认只显示"当前活跃"的节点：未归档、未被 supersede。
-    // 调用方传 filter.archived=true 时，走"已归档节点"视图。
-    if (filter.archived === true) {
-      conditions.push('archived = 1')
-    } else {
-      conditions.push('archived = 0')
-      conditions.push('is_superseded = 0')
-    }
-    if (filter.search) {
-      // 转义 %/_ 并带 ESCAPE,与同文件 tags / nodes:search fallback 分支一致,
-      // 否则用户搜 "50%" / snake_case 标识符时 %/_ 被当成 LIKE 通配符,无声扩大匹配。
-      const escSearch = filter.search.replace(/%/g, '\\%').replace(/_/g, '\\_')
-      conditions.push("content LIKE ? ESCAPE '\\'")
-      params.push(`%${escSearch}%`)
-    }
-    if (filter.heatMin !== undefined) {
-      conditions.push('heat >= ?')
-      params.push(filter.heatMin)
-    }
-    if (filter.heatMax !== undefined) {
-      conditions.push('heat <= ?')
-      params.push(filter.heatMax)
-    }
-    if (filter.createdAfter) {
-      conditions.push('created > ?')
-      params.push(filter.createdAfter)
-    }
-    if (filter.createdBefore) {
-      conditions.push('created < ?')
-      params.push(filter.createdBefore)
-    }
-    if (filter.tags) {
-      const tagList = Array.isArray(filter.tags) ? filter.tags : [filter.tags]
-      for (const tag of tagList) {
-        if (tag) {
-          const escapedTag = tag.replace(/%/g, '\\%').replace(/_/g, '\\_')
-          conditions.push('tags LIKE ? ESCAPE \'\\\'')
-          params.push(`%"${escapedTag}"%`)
-        }
-      }
-    }
-
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+    const { where, params } = nodeFilter(filter)
     const VALID_SORT_COLS = new Set(['created', 'heat', 'refinement', 'connectivity', 'independence', 'maturity_score', 'id', 'type']);
     const VALID_SORT_DIRS = new Set(['ASC', 'DESC']);
     const safeSortBy = VALID_SORT_COLS.has(filter.sortBy!) ? filter.sortBy! : 'created';
     const safeSortDir = VALID_SORT_DIRS.has(filter.sortDir?.toUpperCase() ?? '') ? filter.sortDir!.toUpperCase() : 'DESC';
-    const order = `${safeSortBy} ${safeSortDir}`
+    // 默认列表若从热度索引取所有活跃节点再排序，每页都要读全库。按时间直接
+    // 定位页面，时间相同时保留原 active_heat 索引的热度及 rowid 顺序。
+    // 有日期边界或已做过 ANALYZE 的库走原计划，其同分顺序可能来自其他索引。
+    const recent = safeSortBy === 'created' && !filter.archived && !filter.type && !filter.tags
+      && !filter.search && !filter.createdAfter && !filter.createdBefore && db.prepare(`
+        SELECT 1 FROM sqlite_schema WHERE name='idx_nodes_created'
+          AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1')
+      `).get()
+    const index = recent ? 'INDEXED BY idx_nodes_created' : ''
+    const order = `${safeSortBy} ${safeSortDir}${recent ? ', heat DESC, rowid' : ''}`
     const limit = filter.limit ?? 30
     const offset = filter.offset ?? 0
 
     const total = (db.prepare(`SELECT COUNT(*) as cnt FROM nodes ${where}`).get(...params) as { cnt: number }).cnt
-    const nodes = db.prepare(`SELECT * FROM nodes ${where} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...params, limit, offset)
+    const nodes = offset >= total ? [] : db.prepare(
+      `SELECT * FROM nodes ${index} ${where} ORDER BY ${order} LIMIT ? OFFSET ?`
+    ).all(...params, limit, offset)
 
     return { nodes, total }
-  })
+  }))
 
   ipcMain.handle('nodes:get', (_e, id: unknown) => {
     const parsedId = parseNodeId(id)
@@ -145,31 +190,24 @@ export function registerNodeHandlers(db: Database.Database): void {
     if (!node) return null
 
     // 过滤掉用户已拒绝的 tagged 链接（rejected_by_user 状态保留在 DB 作反馈痕迹，但不再展示）
-    const links = db.prepare(
-      "SELECT * FROM links WHERE (from_id = ? OR to_id = ?) AND status != 'rejected_by_user' AND deleted = 0"
-    ).all(nodeId, nodeId)
+    const links = readGraphRows<Record<string, unknown> & { target_content_preview: string | null }>(db, `
+      SELECT l.*, substr(t.content, 1, 80) AS target_content_preview, t.title AS target_title,
+             COALESCE(t.type, '') AS target_type
+      FROM links l
+      LEFT JOIN nodes t ON t.id = CASE WHEN l.from_id = @id THEN l.to_id ELSE l.from_id END
+      WHERE (l.from_id = @id OR l.to_id = @id) AND l.status != 'rejected_by_user' AND l.deleted = 0
+    `, { id: nodeId })
     const versions = db.prepare('SELECT * FROM node_versions WHERE node_id = ? ORDER BY version DESC').all(nodeId)
 
-    // 获取链接目标节点的预览
-    const enrichedLinks = (links as Array<Record<string, unknown>>).map(link => {
-      const targetId = link.from_id === nodeId ? link.to_id : link.from_id
-      const target = db.prepare('SELECT id, content, title, type FROM nodes WHERE id = ?').get(targetId as string) as { id: string; content: string; title: string | null; type: string } | undefined
-      // 解析 relation JSON（DB 存储为 JSON 字符串）
-      let parsedRelation = link.relation
-      if (typeof link.relation === 'string') {
-        try { parsedRelation = JSON.parse(link.relation as string) } catch { /* keep as-is */ }
-      }
-      return {
-        ...link,
-        relation: parsedRelation,
-        target_content_preview: target?.content?.slice(0, 80) ?? '',
-        target_title: target?.title ?? null,
-        target_type: target?.type ?? '',
-        direction: link.from_id === nodeId ? 'outgoing' : 'incoming',
-      }
-    })
+    const parseRelation = createRelationParser()
+    for (const link of links) {
+      // SQLite substr 按码点，原 IPC 按 UTF-16 截取，保留后者的预览长度。
+      link.target_content_preview = (link.target_content_preview ?? '').slice(0, 80)
+      link.direction = link.from_id === nodeId ? 'outgoing' : 'incoming'
+      link.relation = parseRelation(link.relation)
+    }
 
-    return { node, links: enrichedLinks, versions }
+    return { node, links, versions }
   })
 
   ipcMain.handle('nodes:search', (_e, query: unknown, limit: unknown) => {
@@ -199,10 +237,9 @@ export function registerNodeHandlers(db: Database.Database): void {
       // 之前完全静默,UI 看到的搜索结果按 heat 排序(LIKE)和按 bm25 排序(FTS5)
       // 体验完全不同,但没有任何信号告诉运维"为什么排序怪",查起来全靠猜。
       log.warn(`nodes:search FTS5 失败,fallback LIKE: ${(err as Error).message}`)
-      const escapedQuery = parsedQuery.data.replace(/%/g, '\\%').replace(/_/g, '\\_')
       const nodes = db.prepare(
         "SELECT * FROM nodes WHERE content LIKE ? ESCAPE '\\' AND archived = 0 AND is_superseded = 0 ORDER BY heat DESC LIMIT ?"
-      ).all(`%${escapedQuery}%`, safeLimit)
+      ).all(likeContains(parsedQuery.data), safeLimit)
       return { nodes, total: nodes.length, searchMode: 'like-fallback' }
     }
   })
@@ -227,8 +264,11 @@ export function registerNodeHandlers(db: Database.Database): void {
 
     // 核心标签判定(is_tag=1 的节点):tag-promote 把标签名存 title,
     // content 是 LLM 生成的定义,兼容两种情况
-    const coreTagRows = db.prepare('SELECT title, content FROM nodes WHERE is_tag = 1 AND heat > 0.01').all() as Array<{ title: string | null; content: string }>
-    const coreTags = new Set(coreTagRows.map(r => (r.title ?? r.content).trim()))
+    const coreTagRows = db.prepare(`
+      SELECT COALESCE(NULLIF(title, ''), content) FROM nodes INDEXED BY idx_nodes_is_tag
+      WHERE is_tag=1 AND heat>0.01 AND archived=0 AND is_superseded=0
+    `).pluck().all() as string[]
+    const coreTags = new Set(coreTagRows.map(tag => tag.trim()))
 
     const result = tagRows
       .map(r => ({ tag: r.tag, count: r.node_count, isCore: coreTags.has(r.tag) }))
@@ -252,13 +292,19 @@ export function registerNodeHandlers(db: Database.Database): void {
     const genId = () => crypto.randomBytes(16).toString('hex')
 
     db.transaction(() => {
+      if (db.prepare(`
+        SELECT 1 FROM nodes INDEXED BY idx_nodes_is_tag
+        WHERE is_tag=1 AND archived=0 AND is_superseded=0 AND COALESCE(NULLIF(title,''),content)=?
+      `).get(tag)) return
       // 标签名存 title，content 留空（与 tag-promote.ts 一致）
       const tagNodeId = genId()
+      // 与其余笔记和时间线一致使用 ISO UTC，避免同一天的空格分隔时间总是排在 T 之前。
+      const timestamp = now()
       db.prepare(`
         INSERT INTO nodes (id, type, content, title, heat, refinement, connectivity, independence,
-          specificity, subjectivity, actuality, is_tag, created, version, archived, maturity_score, edit_seq, decay_gen)
-        VALUES (?, 'fact', '', ?, 1.0, 0, 0, 0, 0.1, 0.1, 0.9, 1, datetime('now'), 1, 0, 0, 1, ?)
-      `).run(tagNodeId, tag, getLocalGeneration(db))
+          specificity, subjectivity, actuality, is_tag, created, updated, version, archived, maturity_score, edit_seq, decay_gen)
+        VALUES (?, 'fact', '', ?, 1.0, 0, 0, 0, 0.1, 0.1, 0.9, 1, ?, ?, 1, 0, 0, 1, ?)
+      `).run(tagNodeId, tag, timestamp, timestamp, getLocalGeneration(db))
 
       // 链接方向：content_node → tag_node（与 tag-promote.ts 一致）
       // 修复(2026-05-20 Audit E-5):用 json_each(tags) 让 SQLite 在索引侧直接
@@ -272,23 +318,21 @@ export function registerNodeHandlers(db: Database.Database): void {
          FROM nodes n
          WHERE n.tags IS NOT NULL
            AND n.heat > 0.01
-           AND n.is_tag = 0
+           AND n.is_tag = 0 AND n.archived = 0 AND n.is_superseded = 0
            AND json_valid(n.tags)
            AND EXISTS (
              SELECT 1 FROM json_each(n.tags) je WHERE je.value = ?
            )`
       ).all(tag) as Array<{ id: string; content: string; tags: string }>
+      const insert = db.prepare(`
+        INSERT INTO links (id, from_id, to_id, relation, strength, auto, status, created, updated)
+        VALUES (?, ?, ?, ?, ?, 1, 'confirmed', ?, ?)
+      `)
+      const relation = JSON.stringify([{ type: 'tagged', confidence: 1.0 }])
       for (const row of rows) {
-        try {
-          const parsed = JSON.parse(row.tags) // 已通过 SQL 过滤,JSON 一定 valid,只为拿数组
-          if (!Array.isArray(parsed)) continue
-          const strength = computeTagLinkStrength(row.content, tag, parsed)
-          const linkId = genId()
-          db.prepare(`
-            INSERT INTO links (id, from_id, to_id, relation, strength, auto, status, created)
-            VALUES (?, ?, ?, ?, ?, 1, 'confirmed', datetime('now'))
-          `).run(linkId, row.id, tagNodeId, JSON.stringify([{ type: 'tagged', confidence: 1.0 }]), strength)
-        } catch { /* should not happen — json_valid passed */ }
+        const parsed = JSON.parse(row.tags)
+        if (!Array.isArray(parsed)) continue
+        insert.run(genId(), row.id, tagNodeId, relation, computeTagLinkStrength(row.content, tag, parsed), timestamp, timestamp)
       }
 
       // 从降级黑名单移除
@@ -308,24 +352,35 @@ export function registerNodeHandlers(db: Database.Database): void {
     if (!parsedTag.ok) return parsedTag.error
     const tag = parsedTag.data
     db.transaction(() => {
-      // 兼容新旧格式：新格式标签名在 title，旧格式在 content
-      const tagNode = db.prepare(
-        "SELECT id FROM nodes WHERE is_tag = 1 AND (title = ? OR content = ?) AND heat > 0.01 LIMIT 1"
-      ).get(tag, tag) as { id: string } | undefined
-      if (!tagNode) return
-
-      // 改为 archive 而非 hard delete:hard delete 不会通过 reconcile 同步到云端,
-      // 下次 reconcile 时云端会把节点反向推回本地复活。archived=1 配合 reconcile-policy
-      // 的 tombstone 优先规则,真正让"降级"在跨设备/云端持久生效。
-      // 配合下方 demoted 黑名单(line 254-263),前端拉回任何同名 tag 也会被挡住。
-      archiveNodeWithVectors(db, tagNode.id)
-
-      // 加入降级黑名单
-      const raw = db.prepare("SELECT value FROM metadata WHERE key = 'demoted_tags'").get() as { value: string } | undefined
-      let demoted: string[] = []
-      if (raw) {
-        try { demoted = JSON.parse(raw.value) } catch { /* reset if corrupted */ }
+      // 自动晋升会复用同名笔记。降级这些节点只去掉标签角色，保留正文、
+      // 笔记源身份、向量和非分类关系。只有独立生成且未被用户编辑的标签可归档。
+      const tags = db.prepare(`
+        SELECT id, content, source_tool, source_stream, edit_seq, is_meta, is_crystal
+        FROM nodes INDEXED BY idx_nodes_is_tag
+        WHERE is_tag=1 AND archived=0 AND is_superseded=0 AND COALESCE(NULLIF(title,''),content)=?
+      `).all(tag) as Array<{ id: string; content: string; source_tool: string | null; source_stream: string | null;
+        edit_seq: number; is_meta: number; is_crystal: number }>
+      if (!tags.length) return
+      const demote = db.prepare('UPDATE nodes SET is_tag=0, edit_seq=edit_seq+1, updated=? WHERE id=?')
+      const incoming = db.prepare(`
+        SELECT id, relation FROM links WHERE to_id=? AND auto=1 AND status!='rejected_by_user' AND deleted=0
+      `)
+      for (const node of tags) {
+        const standalone = !node.source_stream && !node.is_meta && !node.is_crystal && node.edit_seq <= 1
+          && (node.source_tool === 'tag-promote' || (!node.source_tool && !node.content.trim()))
+        if (standalone) {
+          archiveNodeWithVectors(db, node.id)
+          continue
+        }
+        demote.run(now(), node.id)
+        for (const link of incoming.all(node.id) as Array<{ id: string; relation: string }>) {
+          const relations = parseRelations(link.relation)
+          if (relations.length && relations.every(r => r.type === 'tagged')) deleteLink(db, link.id)
+        }
       }
+      const raw = db.prepare("SELECT value FROM metadata WHERE key = 'demoted_tags'").get() as { value: string } | undefined
+      const demoted = safeParseJsonArray<string>(raw?.value, log, 'demoted_tags')
+        .filter((t): t is string => typeof t === 'string')
       if (!demoted.includes(tag)) {
         demoted.push(tag)
         db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('demoted_tags', ?)").run(JSON.stringify(demoted))
@@ -333,77 +388,26 @@ export function registerNodeHandlers(db: Database.Database): void {
     })()
   })
 
-  ipcMain.handle('nodes:graph', (_e, rawFilter: unknown) => {
+  // 选种子、扩一跳和取边必须看到同一份快照。
+  ipcMain.handle('nodes:graph', db.transaction((_e, rawFilter: unknown) => {
     const parsedFilter = parseNodesListFilter(rawFilter)
     if (!parsedFilter.ok) return parsedFilter.error
     const filter = parsedFilter.data
-    const conditions: string[] = []
-    const params: unknown[] = []
-
-    if (filter.type) {
-      applyTypeFilter(filter.type, conditions, params)
-    }
-    // graph 视图也只展示"当前活跃"的节点
-    if (filter.archived === true) {
-      conditions.push('archived = 1')
-    } else {
-      conditions.push('archived = 0')
-      conditions.push('is_superseded = 0')
-    }
-    if (filter.search) {
-      // 转义 %/_ 并带 ESCAPE,与同文件 tags / nodes:search fallback 分支一致,
-      // 否则用户搜 "50%" / snake_case 标识符时 %/_ 被当成 LIKE 通配符,无声扩大匹配。
-      const escSearch = filter.search.replace(/%/g, '\\%').replace(/_/g, '\\_')
-      conditions.push("content LIKE ? ESCAPE '\\'")
-      params.push(`%${escSearch}%`)
-    }
-    if (filter.heatMin !== undefined) {
-      conditions.push('heat >= ?')
-      params.push(filter.heatMin)
-    }
-    if (filter.heatMax !== undefined) {
-      conditions.push('heat <= ?')
-      params.push(filter.heatMax)
-    }
-    if (filter.createdAfter) {
-      conditions.push('created > ?')
-      params.push(filter.createdAfter)
-    }
-    if (filter.createdBefore) {
-      conditions.push('created < ?')
-      params.push(filter.createdBefore)
-    }
-    if (filter.tags) {
-      const tagList = Array.isArray(filter.tags) ? filter.tags : [filter.tags]
-      for (const tag of tagList) {
-        if (tag) {
-          const escapedTag = tag.replace(/%/g, '\\%').replace(/_/g, '\\_')
-          conditions.push('tags LIKE ? ESCAPE \'\\\'')
-          params.push(`%"${escapedTag}"%`)
-        }
-      }
-    }
-
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
+    const { where, params } = nodeFilter(filter)
     // perf-optimization-2026-05-17 P2-2:graphLimit 由用户在 UI 选(默认 500),
     // 按 heat DESC 取 Top-N 而不是 PK 顺序。万节点 vault 防 d3 force O(n²) 锁死。
     const graphLimit = Math.min(filter.graphLimit ?? 500, 5000)
-    const filteredNodes = db.prepare(`SELECT * FROM nodes ${where} ORDER BY heat DESC LIMIT ?`).all(...params, graphLimit) as any[]
+    const filteredNodes = readGraphRows<{ id: string }>(
+      db, `SELECT * FROM nodes ${where} ORDER BY heat DESC LIMIT ?`, ...params, graphLimit,
+    )
 
     // Collect all node IDs, then expand with 1-hop neighbors
-    const nodeMap = new Map<string, any>()
+    const nodeMap = new Map<string, { id: string }>()
     for (const n of filteredNodes) {
       nodeMap.set(n.id, n)
     }
 
-    // Get 1-hop neighbors for each filtered node.
-    //
-    // P1-NEW-8: SQLite 默认 999 变量上限。单条 SQL 展开 3 × filteredIds，
-    // filteredIds 超过 ~333 必 crash。按 BATCH 分批查后 JS 侧合并 + 去重。
-    //
-    // P3-NEW-E: SQL 语义简化 —— 查询直接返回所有 neighbor_id（可能包含 filter-set
-    // 内自身节点 id），JS 侧统一用 `!nodeMap.has(id)` 过滤，避免 `DISTINCT CASE WHEN`
-    // 子查询的语义歧义。
+    // 分批查询一跳邻居，保持旧版双向索引遍历顺序。
     const filteredIds = filteredNodes.map(n => n.id)
     // 单条 SQL 展开 2 × ids + 常量，保守 BATCH=400（留余量给 status 等）
     const BATCH = 400
@@ -412,23 +416,26 @@ export function registerNodeHandlers(db: Database.Database): void {
       for (let i = 0; i < filteredIds.length; i += BATCH) {
         const slice = filteredIds.slice(i, i + BATCH)
         const placeholders = slice.map(() => '?').join(', ')
-        const rows = db.prepare(
-          `SELECT from_id, to_id FROM links
-           WHERE (from_id IN (${placeholders}) OR to_id IN (${placeholders}))
-             AND status != 'rejected_by_user' AND deleted = 0`
-        ).all(...slice, ...slice) as Array<{ from_id: string; to_id: string }>
-        for (const r of rows) {
-          neighborIdSet.add(r.from_id)
-          neighborIdSet.add(r.to_id)
-        }
+        // 同一批先取出边，再取入边。当前端点已在 nodeMap 中，只需读对端。
+        const ids = db.prepare(`
+          SELECT to_id FROM links
+          WHERE from_id IN (${placeholders}) AND status != 'rejected_by_user' AND deleted = 0
+          UNION ALL
+          SELECT from_id FROM links
+          WHERE to_id IN (${placeholders}) AND status != 'rejected_by_user' AND deleted = 0
+        `).pluck().all(...slice, ...slice) as string[]
+        for (const id of ids) if (!nodeMap.has(id)) neighborIdSet.add(id)
       }
-      // 去掉 filter-set 内节点（仅保留真正的 1-hop 外部邻居）
-      const neighborIds = Array.from(neighborIdSet).filter(id => !nodeMap.has(id))
+      const neighborIds = Array.from(neighborIdSet)
       if (neighborIds.length > 0) {
         for (let i = 0; i < neighborIds.length; i += BATCH) {
           const slice = neighborIds.slice(i, i + BATCH)
           const nPlaceholders = slice.map(() => '?').join(', ')
-          const neighbors = db.prepare(`SELECT * FROM nodes WHERE id IN (${nPlaceholders})`).all(...slice) as any[]
+          // 归档和被替代的节点仍保留链接，不能从一跳扩展回流进活跃图谱。
+          const visibility = filter.archived === true ? '' : 'AND archived = 0 AND is_superseded = 0'
+          const neighbors = readGraphRows<{ id: string }>(
+            db, `SELECT * FROM nodes INDEXED BY sqlite_autoindex_nodes_1 WHERE id IN (${nPlaceholders}) ${visibility}`, ...slice,
+          )
           for (const n of neighbors) {
             nodeMap.set(n.id, n)
           }
@@ -436,99 +443,83 @@ export function registerNodeHandlers(db: Database.Database): void {
       }
     }
 
-    // Get all links between the result set. 同样受 999-var 限制影响 —— 分批 + JS 去重。
-    const allIds = Array.from(nodeMap.keys())
-    let links: any[] = []
-    if (allIds.length > 0) {
-      const allIdsSet = new Set(allIds)
-      const seenLinkIds = new Set<string>()
-      for (let i = 0; i < allIds.length; i += BATCH) {
-        const slice = allIds.slice(i, i + BATCH)
-        const placeholders = slice.map(() => '?').join(', ')
-        // 对每批 slice：取该批节点作为端点之一的所有链接
-        // 再在 JS 侧过滤"另一端必须也在 allIds 内"，实现跨批 UNION 的等价语义
-        const rows = db.prepare(
-          `SELECT * FROM links
-           WHERE (from_id IN (${placeholders}) OR to_id IN (${placeholders}))
-             AND status != 'rejected_by_user' AND deleted = 0`
-        ).all(...slice, ...slice) as any[]
-        for (const r of rows) {
-          if (seenLinkIds.has(r.id)) continue
-          if (!allIdsSet.has(r.from_id) || !allIdsSet.has(r.to_id)) continue
-          seenLinkIds.add(r.id)
-          links.push(r)
-        }
-      }
+    // 只传回两端都在图中的边。原来每批先查任一端命中再过滤，热门标签的
+    // 数万条无关链接会被完整物化，跨批链接也会被重复读取。
+    const nodes = Array.from(nodeMap.values())
+    if (!nodes.length) return { nodes, links: [] }
+    const ids = JSON.stringify(Array.from(nodeMap.keys()))
+    // 按起点索引找边，再验证终点。热门标签有数千条入边，反过来查或用
+    // 组合索引枚举两组 id 的笛卡尔积都慢得多。
+    const rows = readGraphRows<{ from_id: string; to_id: string; relation: unknown }>(db, `
+      WITH visible AS MATERIALIZED (SELECT value FROM json_each(?))
+      SELECT * FROM links
+      WHERE from_id IN visible AND +to_id IN visible AND status != 'rejected_by_user' AND deleted = 0
+      ORDER BY rowid
+    `, ids)
+    if (!rows.length) return { nodes, links: [] }
+
+    // 保持原分批双向索引的遍历顺序，避免 D3 因连线次序改变而重排。
+    // 每批先读出边再读入边，两个端点都在图内时只取第一次出现。
+    // 由 SQLite 排序，JS 默认 UTF-16 顺序和 BINARY 对非 BMP 字符并不一致。
+    const ordered = db.prepare(`
+      SELECT value FROM json_each(?) ORDER BY CAST(key / ? AS INTEGER), value COLLATE BINARY
+    `).pluck().all(ids, BATCH) as string[]
+    const ranks = new Map<string, number>()
+    for (let i = 0; i < ordered.length; i++) ranks.set(ordered[i], i + Math.floor(i / BATCH) * BATCH)
+    const buckets: typeof rows[] = []
+    const parseRelation = createRelationParser()
+    for (const link of rows) {
+      link.relation = parseRelation(link.relation)
+      const rank = Math.min(ranks.get(link.from_id)!, ranks.get(link.to_id)! + BATCH)
+      ;(buckets[rank] ??= []).push(link)
     }
+    return { nodes, links: buckets.flat() }
+  }))
 
-    // 解析 relation JSON
-    const parsedLinks = links.map((link: any) => {
-      let parsedRelation = link.relation
-      if (typeof link.relation === 'string') {
-        try { parsedRelation = JSON.parse(link.relation) } catch { /* keep as-is */ }
-      }
-      return { ...link, relation: parsedRelation }
-    })
-
-    return { nodes: Array.from(nodeMap.values()), links: parsedLinks }
-  })
-
-  ipcMain.handle('nodes:path', (_e, rawFrom: unknown, rawTo: unknown) => {
+  ipcMain.handle('nodes:path', db.transaction((_e, rawFrom: unknown, rawTo: unknown) => {
     const parsed = parsePathArgs(rawFrom, rawTo)
     if (!parsed.ok) return parsed.error
     const { fromId, toId } = parsed.data
+    const active = db.prepare('SELECT 1 FROM nodes WHERE id = ? AND archived = 0 AND is_superseded = 0')
+    if (!active.get(fromId) || !active.get(toId)) return { path: [] }
     if (fromId === toId) return { path: [fromId] }
 
-    // BFS shortest path
-    const visited = new Set<string>()
-    const parent = new Map<string, string>()
-    const queue: string[] = [fromId]
-    visited.add(fromId)
-
-    let found = false
-    let depth = 0
+    // parent 同时记录已经访问过的节点，含起点。
+    const parent = new Map<string, string | undefined>([[fromId, undefined]])
+    let frontier: string[] = [fromId]
     const maxDepth = 10
 
-    // P2-NEW-K: prepare 一次，循环内仅 .all()，避免每节点重新编译 SQL
-    const neighborsStmt = db.prepare(
-      "SELECT from_id, to_id FROM links WHERE (from_id = ? OR to_id = ?) AND status != 'rejected_by_user' AND deleted = 0"
-    )
-
-    while (queue.length > 0 && depth < maxDepth && !found) {
-      const levelSize = queue.length
-      for (let i = 0; i < levelSize; i++) {
-        const current = queue.shift()!
-        const neighbors = neighborsStmt.all(current, current) as any[]
-
-        for (const link of neighbors) {
-          const neighbor = link.from_id === current ? link.to_id : link.from_id
-          if (visited.has(neighbor)) continue
-          visited.add(neighbor)
+    // 按层批量检查候选可见性，入队仍依原 BFS 的先后次序。终点在上面已确认活跃。
+    const visibleCandidates = db.prepare(`
+      SELECT id FROM nodes INDEXED BY sqlite_autoindex_nodes_1
+      WHERE id IN (SELECT value FROM json_each(?)) AND archived=0 AND is_superseded=0
+    `).pluck()
+    const neighborsStmt = db.prepare(`
+      SELECT CASE WHEN from_id=@id THEN to_id ELSE from_id END FROM links
+      WHERE (from_id=@id OR to_id=@id) AND status!='rejected_by_user' AND deleted=0
+    `).pluck()
+    for (let depth = 1; frontier.length && depth <= maxDepth; depth++) {
+      const next: string[] = []
+      for (const current of frontier) {
+        const neighbors = neighborsStmt.all({ id: current }) as string[]
+        for (const neighbor of neighbors) {
+          if (parent.has(neighbor)) continue
           parent.set(neighbor, current)
-
           if (neighbor === toId) {
-            found = true
-            break
+            const path: string[] = []
+            for (let id: string | undefined = toId; id !== undefined; id = parent.get(id)) path.unshift(id)
+            return { path }
           }
-          queue.push(neighbor)
+          next.push(neighbor)
         }
-        if (found) break
       }
-      depth++
+      if (!next.length || depth === maxDepth) break
+      const visible = new Set(visibleCandidates.all(JSON.stringify(next)) as string[])
+      frontier = next.filter(id => visible.has(id))
     }
 
-    if (!found) return { path: [] }
-
-    // Reconstruct path
-    const pathResult: string[] = []
-    let current: string | undefined = toId
-    while (current !== undefined) {
-      pathResult.unshift(current)
-      current = parent.get(current)
-    }
-
-    return { path: pathResult }
-  })
+    return { path: [] }
+  }))
 
   ipcMain.handle('nodes:structureHoles', (_e, limit: unknown) => {
     const parsedLimit = parseSearchLimit(limit)
@@ -542,13 +533,23 @@ export function registerNodeHandlers(db: Database.Database): void {
     //   级用户秒级到分钟级阻塞主线程 + 整个 UI 鼠标转圈)。改成"返回空 + 异步
     //   预热":fire-and-forget 触发后台计算,renderer 拿到空数组先渲染"暂无数据
     //   /计算中"状态,daemon 完成预计算后 emit 'data-changed' 让 renderer 刷新。
-    let cache = readStructureHolesCache(db)
+    const cache = readStructureHolesCache(db)
     if (!cache) {
       // 用全局 in-flight flag 避免短时间内多次 IPC 触发并发 compute
       void schedulePreheatStructureHoles(db)
       return []
     }
-    return cache.holes.slice(0, safeLimit)
+    // 缓存可能早于一次编辑或归档。列表使用现有排名，正文预览和可见性以当前值为准。
+    if (!cache.holes.length) return []
+    const ids = [...new Set(cache.holes.flatMap(h => [h.nodeA, h.nodeB]))]
+    const rows = db.prepare(`
+      SELECT id, substr(content, 1, 80) AS preview FROM nodes INDEXED BY sqlite_autoindex_nodes_1
+      WHERE id IN (SELECT value FROM json_each(?)) AND archived=0 AND is_superseded=0
+    `).all(JSON.stringify(ids)) as Array<{ id: string; preview: string }>
+    const previews = new Map(rows.map(r => [r.id, r.preview.slice(0, 80)]))
+    return cache.holes.filter(h => previews.has(h.nodeA) && previews.has(h.nodeB))
+      .slice(0, safeLimit)
+      .map(h => ({ ...h, nodeAPreview: previews.get(h.nodeA)!, nodeBPreview: previews.get(h.nodeB)! }))
   })
 
   // ────── 标签纠错（用户解除错误标签）──────
@@ -571,6 +572,8 @@ export function registerNodeHandlers(db: Database.Database): void {
       if (!link) return
       // 已是 rejected 状态就不重复处理（也不重复写 timeline）
       if (link.status === 'rejected_by_user') { ok = true; return }
+      // 详情显示后，后台可能已将同一链接重新分类。不能误拒绝新的语义关系。
+      if (!parseRelations(link.relation).some(r => r.type === 'tagged')) return
 
       // 取标签名（title 优先、fallback content），用于同步清理 node.tags 和撤销时回填
       const tag = db.prepare(
@@ -580,34 +583,31 @@ export function registerNodeHandlers(db: Database.Database): void {
       resolvedTagName = tagName
 
       // 1) UPDATE link 状态与强度
+      const timestamp = now()
       db.prepare(
-        "UPDATE links SET status = 'rejected_by_user', strength = 0, updated = datetime('now'), edit_seq = edit_seq + 1 WHERE id = ?",
-      ).run(linkId)
+        "UPDATE links SET status = 'rejected_by_user', strength = 0, updated = ?, edit_seq = edit_seq + 1 WHERE id = ?",
+      ).run(timestamp, linkId)
 
       // 2) 从 node.tags JSON 里移除标签名（若存在），保持 UI 元信息区一致
       let tagRemovedFromNode = false
       if (tagName.length > 0) {
         const node = db.prepare('SELECT tags FROM nodes WHERE id = ?').get(link.from_id) as { tags: string | null } | undefined
         if (node?.tags) {
-          try {
-            const tags: string[] = JSON.parse(node.tags)
-            if (Array.isArray(tags) && tags.includes(tagName)) {
-              const filtered = tags.filter(t => t !== tagName)
-              // 必须 bump updated 否则 cloud reconcile 看不见 tags 变化,
-              // 下次 reconcile 时云端旧 tags 会覆盖本地新值，被拒标签复活。
-              // M3:bump edit_seq(内容类 tags 编辑),使 reconcile 内容仲裁 (edit_seq, updated)
-              // 中本地拒标签赢过云端旧 tags——否则只 bump updated 在 updated 双角色下仍会被覆盖。
-              db.prepare("UPDATE nodes SET tags = ?, edit_seq = edit_seq + 1, updated = datetime('now') WHERE id = ?").run(JSON.stringify(filtered), link.from_id)
-              tagRemovedFromNode = true
-            }
-          } catch { /* 解析失败不阻塞主流程 */ }
+          const tags = parseTags(node.tags)
+          if (tags.includes(tagName)) {
+            const filtered = tags.filter(t => t !== tagName)
+            // edit_seq 和 updated 一起参与云端仲裁。仅容忍旧 JSON，写入失败必须回滚整笔事务。
+            db.prepare('UPDATE nodes SET tags = ?, edit_seq = edit_seq + 1, updated = ? WHERE id = ?')
+              .run(JSON.stringify(filtered), timestamp, link.from_id)
+            tagRemovedFromNode = true
+          }
         }
       }
 
       // 3) timeline 事件（type='memory' subtype='tag_rejected'），detail 里记录 prev_strength 供撤销使用
       db.prepare(`
         INSERT INTO timeline_events (type, subtype, title, detail, node_ids, important, actor, created)
-        VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         'memory',
         'tag_rejected',
@@ -617,12 +617,14 @@ export function registerNodeHandlers(db: Database.Database): void {
           from_id: link.from_id,
           to_id: link.to_id,
           prev_strength: link.strength,
+          prev_status: link.status,
           tag_name: tagName,
           tag_removed_from_node: tagRemovedFromNode,
         }),
         JSON.stringify([link.from_id, link.to_id]),
         0,
         'user',
+        timestamp,
       )
       ok = true
     })()
@@ -635,49 +637,39 @@ export function registerNodeHandlers(db: Database.Database): void {
     const linkId = parsed.data
     let changed = false
     db.transaction(() => {
-      // 读最新一条 tag_rejected 事件恢复 strength 和 tag_name
+      const link = db.prepare(`
+        SELECT from_id, to_id FROM links WHERE id=? AND status='rejected_by_user' AND deleted=0
+      `).get(linkId) as { from_id: string; to_id: string } | undefined
+      if (!link) return
+
+      // 历史事件可能损坏，且两次拒绝可落在同一秒。只读取这条关系最新的有效记录。
       const event = db.prepare(`
         SELECT detail FROM timeline_events
-        WHERE subtype = 'tag_rejected' AND json_extract(detail, '$.link_id') = ?
-        ORDER BY created DESC LIMIT 1
+        WHERE subtype='tag_rejected' AND json_valid(detail) AND json_extract(detail, '$.link_id')=?
+        ORDER BY created DESC, id DESC LIMIT 1
       `).get(linkId) as { detail: string } | undefined
-
-      let prevStrength = 0.5
-      let tagName = ''
-      let tagRemovedFromNode = false
-      let fromId: string | undefined
-      if (event?.detail) {
-        try {
-          const d = JSON.parse(event.detail)
-          if (typeof d.prev_strength === 'number') prevStrength = d.prev_strength
-          if (typeof d.tag_name === 'string') tagName = d.tag_name
-          if (typeof d.tag_removed_from_node === 'boolean') tagRemovedFromNode = d.tag_removed_from_node
-          if (typeof d.from_id === 'string') fromId = d.from_id
-        } catch { /* 事件 detail 解析失败，按默认值恢复 */ }
+      const detail = event ? JSON.parse(event.detail) : {}
+      const timestamp = now()
+      if (detail.tag_removed_from_node === true && typeof detail.tag_name === 'string' && detail.tag_name
+        && detail.from_id === link.from_id && (!detail.to_id || detail.to_id === link.to_id)) {
+        const node = db.prepare('SELECT tags FROM nodes WHERE id=?').get(link.from_id) as { tags: string | null } | undefined
+        if (!node) return
+        // 不能把损坏的原标签当作空数组覆盖。无法恢复时维持整个拒绝状态。
+        let tags: unknown
+        try { tags = JSON.parse(node.tags ?? '[]') } catch { return }
+        if (!Array.isArray(tags)) return
+        if (!tags.includes(detail.tag_name)) {
+          tags.push(detail.tag_name)
+          db.prepare('UPDATE nodes SET tags = ?, edit_seq = edit_seq + 1, updated = ? WHERE id = ?')
+            .run(JSON.stringify(tags), timestamp, link.from_id)
+        }
       }
-
-      // 1) 恢复 link — 只对当前 status='rejected_by_user' 的链接生效
-      // 守卫防御：对 confirmed / pending 链接误调用不会覆盖其数据。
-      const result = db.prepare(
-        "UPDATE links SET status = 'confirmed', strength = ?, updated = datetime('now'), edit_seq = edit_seq + 1 WHERE id = ? AND status = 'rejected_by_user'",
-      ).run(prevStrength, linkId)
-      if (result.changes === 0) return
+      // 旧版事件没有 prev_status，沿用原来的 confirmed 回退。
+      const status = detail.prev_status === 'pending' ? 'pending' : 'confirmed'
+      const strength = typeof detail.prev_strength === 'number' ? detail.prev_strength : 0.5
+      db.prepare('UPDATE links SET status=?, strength=?, updated=?, edit_seq=edit_seq+1 WHERE id=?')
+        .run(status, strength, timestamp, linkId)
       changed = true
-
-      // 2) 把标签名加回 node.tags（仅当之前确实移除过、且目前不存在）
-      if (tagRemovedFromNode && tagName.length > 0 && fromId) {
-        const node = db.prepare('SELECT tags FROM nodes WHERE id = ?').get(fromId) as { tags: string | null } | undefined
-        let tags: string[] = []
-        if (node?.tags) {
-          try { tags = JSON.parse(node.tags); if (!Array.isArray(tags)) tags = [] } catch { tags = [] }
-        }
-        if (!tags.includes(tagName)) {
-          tags.push(tagName)
-          // 同 rejectTag 路径,M3 一并 bump edit_seq(内容类 tags 编辑),否则 reconcile
-          // 内容仲裁 (edit_seq, updated) 下还原会被云端旧 tags 覆盖。
-          db.prepare("UPDATE nodes SET tags = ?, edit_seq = edit_seq + 1, updated = datetime('now') WHERE id = ?").run(JSON.stringify(tags), fromId)
-        }
-      }
     })()
     return { success: changed }
   })

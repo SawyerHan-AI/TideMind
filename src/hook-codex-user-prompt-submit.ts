@@ -38,7 +38,7 @@ async function main(): Promise<void> {
     if (!runtime.admitted() || !runtime.store.canEmit(runtime.scope, claim)) { await empty(); return; }
     outputStarted = true;
     await writeHookOutput(content, 'codex', 'UserPromptSubmit');
-    if (runtime.admitted()) runtime.store.markEmitted(runtime.scope, claim);
+    if (runtime.admitted() && runtime.store.markEmitted(runtime.scope, claim)) claim = null;
   } finally {
     try { if (claim) runtime.store.releaseClaim(runtime.scope, claim); }
     finally { runtime.close(); }

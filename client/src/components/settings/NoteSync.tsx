@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { useIPC } from '../../hooks/useIPC'
 import { Section } from './shared'
+import { checkWrite } from './useSettingsAutosave'
 import { useFormatters } from '../../hooks/useFormatters'
 import type { NoteSource, NoteSourceStat } from './note-sync/types'
 import { InitializingSourceCard } from './note-sync/InitializingSourceCard'
@@ -81,6 +82,10 @@ function AddNoteSourceWizard({
   const {
     createdSourceId,
     initPreview,
+    previewError,
+    retryPreview,
+    cleanupError,
+    closing,
     initReport,
     creating,
     createError,
@@ -110,9 +115,10 @@ function AddNoteSourceWizard({
   return (
     <Section
       title={t('noteSync.wizard.title')}
-      action={<button onClick={handleClose} className="text-gray-500 hover:text-gray-300 transition-colors"><X size={16} /></button>}
+      action={<button disabled={creating || closing} onClick={handleClose} className="text-gray-500 hover:text-gray-300 transition-colors"><X size={16} /></button>}
     >
-        <div>
+        {cleanupError && <p role="alert" className="text-xs text-red-400">{t('common:errors.unexpectedError')}</p>}
+        <fieldset disabled={creating || closing}>
           {/* Step 1: 选类型 + 命名 */}
           {step === 0 && (
             <AddNoteSourceToolStep
@@ -148,6 +154,8 @@ function AddNoteSourceWizard({
               toolType={toolType}
               sourceId={createdSourceId}
               initPreview={initPreview}
+              previewError={previewError}
+              retryPreview={retryPreview}
               onSessionStarted={markInitStarted}
               onTerminal={(snap) => {
                 onSessionTerminal(snap.status as 'done' | 'aborted' | 'error', snap.report)
@@ -160,12 +168,13 @@ function AddNoteSourceWizard({
           {step === 3 && (
             <AddNoteSourceCompleteStep toolType={toolType} initReport={initReport} />
           )}
-        </div>
+        </fieldset>
 
         {/* Footer */}
         <div className="pt-4 border-t border-white/5 flex justify-between">
           {step > 0 && step < 2 && (
             <button
+              disabled={creating}
               onClick={() => setStep(step - 1)}
               className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-200 transition-colors"
             >
@@ -228,6 +237,7 @@ export function NoteSync() {
   const [wizardOpen, setWizardOpen] = useState(false)
   const [expandedSource, setExpandedSource] = useState<string | null>(null)
   const [showArchived, setShowArchived] = useState(false)
+  const [restoreFailed, setRestoreFailed] = useState(false)
 
   const allSources = (sources ?? []) as NoteSource[]
   const activeSources = allSources.filter(s => !s.archived)
@@ -328,7 +338,7 @@ export function NoteSync() {
                       <StatusDot status={status} />
                     </div>
                     <span className="w-20 text-xs text-gray-400 text-right tabular-nums">
-                      {stats?.fileCount ? `${stats.fileCount}` : '-'}
+                      {stats?.fileCount ?? '-'}
                     </span>
                     <span className="w-28 text-xs text-gray-400 tabular-nums">
                       {source.last_synced ? timeAgo(source.last_synced) : '-'}
@@ -357,6 +367,7 @@ export function NoteSync() {
               <ChevronRight size={12} className={`transition-transform ${showArchived ? 'rotate-90' : ''}`} />
               {t('noteSync.archived')} ({archivedSources.length})
             </button>
+            {restoreFailed && <p role="alert" className="text-xs text-red-400">{t('common:errors.unexpectedError')}</p>}
             {showArchived && (
               <div className="mt-2 space-y-0.5 pl-2 border-l border-white/5">
                 {archivedSources.map(source => (
@@ -368,8 +379,13 @@ export function NoteSync() {
                     </div>
                     <button
                       onClick={async () => {
-                        await window.api.noteSources.unarchive(source.id)
-                        refetch()
+                        setRestoreFailed(false)
+                        try {
+                          checkWrite(await window.api.noteSources.unarchive(source.id))
+                          refetch()
+                        } catch {
+                          setRestoreFailed(true)
+                        }
                       }}
                       className="flex items-center gap-1 text-[10px] text-gray-500 hover:text-gray-300 transition-colors"
                     >

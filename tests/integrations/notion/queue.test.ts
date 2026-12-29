@@ -77,27 +77,6 @@ function page(lastEditedTime: string): NotionPageSummary {
 
 beforeEach(() => {
   db = setupTestDb();
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS notion_sync (
-      page_id TEXT NOT NULL,
-      content_hash TEXT NOT NULL,
-      last_edited_time TEXT NOT NULL,
-      page_type TEXT NOT NULL,
-      last_synced TEXT NOT NULL,
-      node_ids TEXT,
-      source_id TEXT NOT NULL DEFAULT '__default__',
-      PRIMARY KEY (page_id, source_id)
-    );
-    CREATE TABLE IF NOT EXISTS notion_pending_relations (
-      source_page_id TEXT NOT NULL,
-      target_page_id TEXT NOT NULL,
-      source_node_id TEXT NOT NULL,
-      property_name TEXT NOT NULL,
-      source_id TEXT NOT NULL DEFAULT '__default__',
-      created TEXT NOT NULL,
-      PRIMARY KEY (source_page_id, target_page_id, property_name, source_id)
-    );
-  `);
   resetProgress('src-notion');
   notionState.content = '';
   notionState.hash = '';
@@ -191,5 +170,51 @@ describe('Notion queue segment reduction', () => {
     stopNotionSource('src-test-f15');
 
     expect(__testing.hasProgress('src-test-f15')).toBe(false);
+  });
+});
+
+describe('Notion 整页提交', () => {
+  const sync = () => processNotionPages(db, 'fixture', [page('2026-01-02T00:00:00Z')], 'src-notion');
+  const state = () => getPageState(db, 'page-1', 'src-notion')!;
+  const current = () => db.prepare("SELECT id FROM nodes WHERE source_tool='notion' AND is_superseded=0 AND archived=0").pluck().all();
+
+  it.each(['rejected', 'exception', 'checkpoint'])('部分失败时维持旧快照，重试后只留一份新版本 (%s)', async failure => {
+    notionState.content = makeContent(3);
+    notionState.hash = 'v1';
+    await sync();
+    const old = state();
+    expect(old.node_ids.length).toBe(3);
+    const { digest } = await import('../../../src/tools/digest.js');
+    const mock = vi.mocked(digest);
+    if (failure === 'checkpoint') {
+      db.exec("CREATE TRIGGER fail_sync BEFORE INSERT ON notion_sync BEGIN SELECT RAISE(ABORT,'failure'); END");
+    } else {
+      mock.mockImplementationOnce(mock.getMockImplementation()!);
+      if (failure === 'exception') mock.mockRejectedValueOnce(new Error('failed second segment'));
+      else mock.mockResolvedValueOnce({ status: 'rejected', reject_reason: 'fixture', trace_id: 'fixture' });
+    }
+    notionState.hash = 'v2';
+    notionState.content = makeContent(3).replaceAll('architecture', 'revised');
+    await sync();
+    expect(state()).toEqual(old);
+    expect(getImportProgress('src-notion').failedFiles).toBe(1);
+    expect(current()).toEqual(old.node_ids);
+    db.exec('DROP TRIGGER IF EXISTS fail_sync');
+    await sync();
+    expect(state().content_hash).toBe('v2');
+    expect(current()).toEqual(state().node_ids);
+  });
+
+  it('标题快照也会接替旧正文', async () => {
+    notionState.content = makeContent(2);
+    notionState.hash = 'v1';
+    await sync();
+    const old = state();
+    notionState.content = '## Heading only';
+    notionState.hash = 'v2';
+    await sync();
+    expect(state().node_ids).toHaveLength(1);
+    expect(current()).toEqual(state().node_ids);
+    for (const id of old.node_ids) expect(getNode(db, id)?.is_superseded).toBe(1);
   });
 });

@@ -26,6 +26,43 @@ function setup(){
  return {db,runtime,bundle,identity,current,transport,token,client}
 }
 describe('authenticated vector cache transport',()=>{
+ it('requests bounded keys only and never treats a parent hint as an upload receipt', async () => {
+  const s = setup()
+  try {
+   const input = [s.identity, { ...s.identity, nodeId: 'other' }, { ...s.identity, nodeId: 'large' }]
+   s.transport.mockResolvedValueOnce(response([true, false, null]))
+   expect(await s.client.parents(input, s.runtime)).toEqual([true, false, null])
+   expect(String(s.transport.mock.calls[0][0])).toBe('https://fixture.invalid/api/v1/sync/vector-cache/parents')
+   expect(JSON.parse(String(s.transport.mock.calls[0][1]!.body))).toEqual(input.map(key))
+   s.transport.mockResolvedValueOnce(response([true, false, false]))
+   expect(await s.client.parents(input, s.runtime, undefined, true)).toEqual([true, false, false])
+   expect(String(s.transport.mock.calls[1][0])).toBe('https://fixture.invalid/api/v1/sync/vector-cache/parents?existing=1')
+   expect(s.db.prepare('SELECT count(*) FROM vector_upload_queue').pluck().get()).toBe(1)
+   s.transport.mockResolvedValueOnce(new Response(null, {status:404}))
+   expect(await s.client.parents(input, s.runtime)).toBeNull()
+   for (const malformed of [[], [1, true, null], ['true', false, true], {success:true}]) {
+    s.transport.mockResolvedValueOnce(response(malformed))
+    await expect(s.client.parents(input, s.runtime)).rejects.toMatchObject({kind:'protocol'})
+   }
+   await expect(s.client.parents(Array(201).fill(s.identity), s.runtime)).rejects.toMatchObject({kind:'protocol'})
+   s.transport.mockResolvedValueOnce(new Response(null, {status:429}))
+   await expect(s.client.parents(input, s.runtime)).rejects.toMatchObject({kind:'http',status:429})
+  } finally { s.client.dispose(); s.db.close() }
+ })
+ it('preserves a rate-limit deadline and rechecks a parent parked while waiting for a token',async()=>{
+  const s=setup();vi.useFakeTimers()
+  try{
+   s.transport.mockResolvedValueOnce(new Response(null,{status:429,headers:{'Retry-After':'900'}}))
+   await expect(s.client.uploadPending(s.identity,s.runtime)).rejects.toMatchObject({kind:'http',status:429,retryAfter:Date.now()+900_000})
+   s.token.mockImplementationOnce(async()=>{
+    s.db.prepare("INSERT INTO cloud_sync_excluded VALUES ('nodes',?,'device_not_registered',datetime('now'))").run(node.id)
+    return 'synthetic-token'
+   })
+   await expect(s.client.uploadPending(s.identity,s.runtime)).rejects.toMatchObject({kind:'stale'})
+   expect(s.transport).toHaveBeenCalledTimes(1)
+   expect(s.db.prepare('SELECT checksum FROM vector_upload_queue').pluck().get()).toBe(s.bundle.checksum)
+  }finally{s.client.dispose();s.db.close();vi.useRealTimers()}
+ })
  it('sends the exact durable snapshot and acknowledges its identity without storing the token',async()=>{
   const s=setup();try{
    s.transport.mockResolvedValue(response(receipt(s.bundle)))
@@ -46,6 +83,21 @@ describe('authenticated vector cache transport',()=>{
    expect(s.db.prepare('SELECT COUNT(*) AS n FROM vector_upload_queue').get()).toEqual({n:0})
    expect(JSON.parse(String(s.transport.mock.calls[1][1]!.body))).toEqual(key(authority))
   }finally{s.client.dispose();s.db.close()}
+ })
+ it('does not start a commit if disposed between the authority download and its upload continuation',async()=>{
+  const s=setup();const download=s.client.download.bind(s.client)
+  const transaction=vi.spyOn(s.db,'transaction')
+  try{
+   const authority=createVectorBundle(node,profile,[new Float32Array([0,1,0])])
+   s.transport.mockResolvedValueOnce(response(receipt(authority))).mockResolvedValueOnce(response(authority))
+   vi.spyOn(s.client,'download').mockImplementationOnce(async(...args)=>{
+    const bundle=await download(...args)
+    s.client.dispose();s.db.close()
+    return bundle
+   })
+   await expect(s.client.uploadPending(s.identity,s.runtime)).rejects.toMatchObject({kind:'stale'})
+   expect(transaction).not.toHaveBeenCalled()
+  }finally{transaction.mockRestore();s.client.dispose();if(s.db.open)s.db.close()}
  })
  it('does not clear a newer queued input when an old upload finishes',async()=>{
   const s=setup();try{

@@ -100,8 +100,9 @@ export function classifyCliFailure(message: string): CliLLMErrorKind {
   if (/not logged in|not authenticated|login required|unauthorized|http 401/.test(text)) {
     return 'not_authenticated';
   }
-  if (/usage.?limit|quota|credit.*exhaust|limit exceeded/.test(text)) return 'quota';
+  if (/usage.?limit|quota|credit.*exhaust/.test(text)) return 'quota';
   if (/rate.?limit|too many requests|http 429/.test(text)) return 'rate_limit';
+  if (/limit exceeded/.test(text)) return 'quota';
   if (/model.*(?:not found|unavailable|unsupported)|unknown model/.test(text)) {
     return 'model_unavailable';
   }

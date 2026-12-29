@@ -64,34 +64,44 @@ export function ensureVectorCacheSchema(db: Database.Database): void {
   }).immediate();
 }
 
+const hashRegistered = new WeakSet<Database.Database>();
+
+/** Archive the whole projection or a single orphan in the caller's transaction. */
+export function archiveVectorRows(db: Database.Database, segmentId?: string): number {
+  if (!hashRegistered.has(db)) {
+    db.function('tidemind_vector_hash', { deterministic: true, directOnly: true }, (bytes: unknown) => {
+      if (!Buffer.isBuffer(bytes) || bytes.length % 4 !== 0) throw new Error('Legacy vector bytes cannot be preserved');
+      return createHash('sha256').update(bytes).digest('hex');
+    });
+    hashRegistered.add(db);
+  }
+  // vec0 cannot seek by a text ID range. Paging by ORDER BY id LIMIT previously
+  // rescanned and sorted the entire virtual table for every 250 archived rows.
+  // LIMIT -1 OFFSET 0 keeps SQLite from flattening this streaming subquery:
+  // one expensive virtual column read supplies length, digest and archive bytes.
+  return db.prepare(`
+    INSERT INTO vector_legacy_archive
+      (segment_id,dimensions,vector_hash,embedding,node_id,segment_index,original_input_hash)
+    SELECT v.id,length(v.embedding)/4,tidemind_vector_hash(v.embedding),v.embedding,
+           s.node_id,s.segment_index,m.value
+    FROM (
+      SELECT id,embedding FROM nodes_vec ${segmentId === undefined ? '' : 'WHERE id=?'}
+      LIMIT -1 OFFSET 0
+    ) v LEFT JOIN node_segments s ON s.segment_id=v.id
+    LEFT JOIN metadata m ON m.key='vector.input:' || s.node_id
+    WHERE true
+    ON CONFLICT(segment_id,dimensions,vector_hash) DO NOTHING
+  `).run(...(segmentId === undefined ? [] : [segmentId])).changes;
+}
+
 /** Requires sqlite-vec loaded. Never assert provenance for these legacy bytes. */
 export function preserveLegacyVectorData(db: Database.Database, force = false): number {
   ensureVectorCacheSchema(db);
   const marker = db.prepare("SELECT value FROM metadata WHERE key='vector.legacy_archive_version'").get();
   if (marker && !force) return 0;
   return db.transaction(() => {
-    let count = 0;
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='nodes_vec'").get()) {
-      const rows = db.prepare(`SELECT v.id,v.embedding,s.node_id,s.segment_index,m.value AS original_input_hash
-        FROM nodes_vec v LEFT JOIN node_segments s ON s.segment_id=v.id
-        LEFT JOIN metadata m ON m.key='vector.input:' || s.node_id
-        WHERE (? IS NULL OR v.id > ?) ORDER BY v.id LIMIT 250`);
-      const save = db.prepare(`INSERT OR IGNORE INTO vector_legacy_archive
-        (segment_id,dimensions,vector_hash,embedding,node_id,segment_index,original_input_hash)
-        VALUES (?,?,?,?,?,?,?)`);
-      let after: string | null = null;
-      while (true) {
-        // Finish each bounded read before writing on this SQLite connection.
-        const batch = rows.all(after,after) as Array<{ id: string; embedding: Buffer; node_id: string | null; segment_index: number | null; original_input_hash: string | null }>;
-        if (!batch.length) break;
-        for (const row of batch) {
-          if (!Buffer.isBuffer(row.embedding) || row.embedding.length % 4 !== 0) throw new Error('Legacy vector bytes cannot be preserved');
-          count += save.run(row.id,row.embedding.length / 4,createHash('sha256').update(row.embedding).digest('hex'),
-            row.embedding,row.node_id,row.segment_index,row.original_input_hash).changes;
-        }
-        after = batch.at(-1)!.id;
-      }
-    }
+    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE name='nodes_vec'").get();
+    const count = exists ? archiveVectorRows(db) : 0;
     db.prepare("INSERT OR REPLACE INTO metadata(key,value) VALUES ('vector.legacy_archive_version','1')").run();
     return count;
   })();

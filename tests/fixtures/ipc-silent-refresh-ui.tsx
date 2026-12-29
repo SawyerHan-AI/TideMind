@@ -5,11 +5,15 @@ import { initReactI18next } from '../../client/node_modules/react-i18next/dist/e
 import { MemoryRouter } from '../../client/node_modules/react-router-dom/dist/index.mjs'
 import common from '../../client/src/locales/en/common.json'
 import dashboard from '../../client/src/locales/en/dashboard.json'
+import explorer from '../../client/src/locales/en/explorer.json'
+import { DetailPanel } from '../../client/src/components/explorer/DetailPanel'
 import constants from '../../client/src/locales/en/constants.json'
 import timeline from '../../client/src/locales/en/timeline.json'
 import { useIPC } from '../../client/src/hooks/useIPC'
 import { DataChangeProvider } from '../../client/src/contexts/DataChangeContext'
 import { Dashboard } from '../../client/src/pages/Dashboard'
+import { settingsScenarios } from './settings-regressions'
+import { exportScenarios } from './export-regressions'
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message)
@@ -167,7 +171,8 @@ const ipcScenarios: Record<string, () => Promise<void>> = {
       await render('a')
       await resolve(0, 'a1')
       await render('a')
-      assert(calls.length === 1, 're-render without changes triggered a request')
+      const callsBeforeQueryChange = calls.length
+      assert(callsBeforeQueryChange === 1, 're-render without changes triggered a request')
       await render('b')
       assert(calls.length === 2 && current().data === null, 'query change without refreshKey did not reset')
     })
@@ -322,14 +327,115 @@ const dashboardScenarios: Record<string, () => Promise<void>> = {
   },
 }
 
+const editorScenarios = {
+  async editorConflictsAndLateSaves() {
+    const harness = createDashboardApi()
+    const { container, root, unmount } = mount()
+    const navigated: string[] = []
+    const writes: unknown[][] = []
+    let attempts = 0, undoAttempts = 0, removed = false
+    let editSeq = 3
+    const pending = deferred<{ success: true; newNodeId: string }>()
+    const previousConfirm = window.confirm
+    let confirmed = false
+    window.confirm = () => confirmed
+    const fixture = {
+      ...harness.api,
+      nodes: { get: async (id: string) => ({
+        node: { id, title: 'Title ' + id, content: 'Note ' + id, version: 2, edit_seq: editSeq,
+          heat: 0.5, refinement: 0.5, connectivity: 0.5, independence: 0.5, maturity_score: 0.5,
+          created: '2026-01-01T12:00:00Z', specificity: 0.4, subjectivity: 0.5, actuality: 0.6 },
+        links: id === 'c' && !removed ? [{
+          id: 'tag-link', from_id: 'c', to_id: 'fixture-tag', relation: [{type: 'tagged', confidence: 0.8}],
+          strength: 0.5, status: 'pending', direction: 'outgoing', target_title: 'Fixture tag',
+        }] : [], versions: [],
+      }) },
+      links: {
+        rejectTag: async () => {
+          removed = ++attempts > 1
+          return { success: removed, tagName: 'Fixture tag' }
+        },
+        undoRejectTag: async () => {
+          if (++undoAttempts === 1) return { success: false }
+          if (undoAttempts === 2) throw new Error('temporary failure')
+          removed = false
+          return { success: true }
+        },
+      },
+      write: { editNode: async (...args: unknown[]) => {
+        writes.push(args)
+        if (writes.length === 1) return { success: false, error: 'edit_conflict' }
+        if (writes.length === 2) throw new Error('IPC unavailable')
+        if (writes.length === 3) return pending.promise
+        return { success: true, newNodeId: 'new-b' }
+      } },
+    }
+    Object.assign(window, { api: fixture })
+    const render = (id: string) => act(async () => {
+      root.render(<MemoryRouter><DataChangeProvider>
+        <DetailPanel key={id} nodeId={id} onNavigate={target => navigated.push(target)} />
+      </DataChangeProvider></MemoryRouter>)
+    })
+    const button = (label: string) => {
+      const match = Array.from(container.querySelectorAll('button')).find(el => el.textContent?.trim() === label || el.title === label)
+      assert(match, 'button missing: ' + label)
+      return match
+    }
+    const click = (label: string) => act(async () => button(label).click())
+    try {
+      await render('a')
+      await click(explorer.detail.edit)
+      const editor = container.querySelector('textarea')!
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, 'My draft')
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      editSeq++
+      await harness.push(['nodes'])
+      await settle()
+      await click(explorer.detail.save)
+      assert(!writes.length && editor.value === 'My draft', 'declining overwrite must keep the draft')
+      confirmed = true
+      await click(explorer.detail.save)
+      assert(writes[0][1] === 'My draft' && writes[0][4] === 2 && writes[0][5] === 4, 'stale edit version sent')
+      assert(container.querySelector('[role=alert]')?.textContent === explorer.detail.editConflict, 'missing conflict')
+      await click(explorer.detail.save)
+      assert(container.querySelector('[role=alert]')?.textContent === common.errors.unexpectedError, 'stale conflict after transport failure')
+      await click(explorer.detail.save)
+      assert(editor.disabled && button(explorer.detail.cancel).disabled, 'pending edits must be protected')
+      await render('b')
+      await act(async () => pending.resolve({ success: true, newNodeId: 'new-a' }))
+      assert(navigated.length === 0 && container.textContent?.includes('Title b'), 'late completion changed a different selection')
+      await click(explorer.detail.edit)
+      await click(explorer.detail.save)
+      assert(navigated.join() === 'new-b', 'the current save should navigate to its new version')
+
+      await render('c')
+      await click(explorer.detail.rejectTag)
+      assert(container.querySelector('[role=alert]'), 'a rejected tag action failed silently')
+      await click(explorer.detail.rejectTag)
+      assert(removed, 'tag action did not succeed on retry')
+      for (let i = 0; i < 2; i++) {
+        await click(explorer.detail.undo)
+        assert(removed && container.querySelector('[role=alert]'), 'failed undo must show an error and preserve retry')
+      }
+      await click(explorer.detail.undo)
+      assert(!removed && button(explorer.detail.rejectTag), 'undo retry did not refresh the restored tag')
+    } finally {
+      window.confirm = previousConfirm
+      await unmount()
+    }
+  },
+}
+
 async function run() {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   await i18n.use(initReactI18next).init({
     lng: 'en',
-    resources: { en: { common, dashboard, constants, timeline } },
+    resources: { en: { common, dashboard, constants, timeline, explorer } },
     interpolation: { escapeValue: false },
   })
-  const scenarios = { ...ipcScenarios, ...dashboardScenarios }
+  const scenarios = { ...ipcScenarios, ...dashboardScenarios, ...editorScenarios, ...settingsScenarios, ...exportScenarios }
   const passed: string[] = []
   const failures: Record<string, string> = {}
   for (const [name, scenario] of Object.entries(scenarios)) {

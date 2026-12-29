@@ -25,19 +25,24 @@ export function registerModelCatalogUiAuditHandlers(db: Database.Database, dataD
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('invalid fixture config')
     const parts = patch as Record<string, unknown>
     if (Object.keys(parts).some(key => !['llm', 'embedding'].includes(key))) throw new Error('only fixture model routes may be edited')
-    const llm = parts.llm as Record<string, unknown>
-    if (!llm || Object.values(llm).some(value => value !== undefined && typeof value !== 'string')) throw new Error('invalid fixture routes')
+    const patchLlm = parts.llm
+    if (!patchLlm || typeof patchLlm !== 'object' || Array.isArray(patchLlm)
+      || Object.values(patchLlm).some(value => typeof value !== 'string')) throw new Error('invalid fixture routes')
+    // The renderer sends a patch for one tier. Validate the entire resulting
+    // configuration, including routes that were intentionally left untouched.
+    const current = parse(fs.readFileSync(configPath, 'utf8'))
+    const llm = { ...(current.llm as Record<string, unknown>), ...patchLlm }
     for (const tier of ['light', 'standard', 'heavy']) {
       if (llm[`${tier}_connection`] !== 'mc_ui_audit_codex') throw new Error('only the fixture connection may be selected')
     }
-    const current = parse(fs.readFileSync(configPath, 'utf8'))
-    const embedding = parts.embedding as Record<string, unknown> | undefined
-    const originalEmbedding = current.embedding as Record<string, unknown> | undefined
-    if (embedding?.model !== originalEmbedding?.model || embedding?.dimensions !== originalEmbedding?.dimensions) {
-      throw new Error('generation model selection unexpectedly changed embedding')
+    const original = current.embedding as Record<string, unknown>
+    if (parts.embedding !== undefined) {
+      if (!parts.embedding || typeof parts.embedding !== 'object' || Array.isArray(parts.embedding)
+        || Object.entries(parts.embedding).some(([key, value]) => value !== original[key])) {
+        throw new Error('generation model selection unexpectedly changed embedding')
+      }
     }
-    // Embedding is intentionally unchanged; its production mutation API is absent.
-    const next = { ...current, llm: { ...(current.llm as Record<string, unknown>), ...llm } }
+    const next = { ...current, llm }
     fs.writeFileSync(configPath, stringify(next), { mode: 0o600 })
     return { success: true }
   })

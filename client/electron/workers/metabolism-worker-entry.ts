@@ -82,8 +82,10 @@ function stop(reason: 'restart' | 'shutdown'): Promise<void> {
   scheduleTimer = null
   stopPromise = (async () => {
     if (bootPromise) await bootPromise
-    if (stopReason === 'shutdown') await abortRuntimeOnce()
     if (tickPromise) await tickPromise
+    // Shutdown kicks the abort immediately, including when it arrives during
+    // a restart drain. Observe that exact result before cleanup can retry it.
+    if (stopReason === 'shutdown') await abortRuntimeOnce()
     if (runtimeCleanup) await runtimeCleanup()
     runtimeAbort = null
     runtimeCleanup = null
@@ -158,7 +160,7 @@ function handleMessage(value: unknown): void {
 
 function updateScheduleTimer(previous: typeof scheduleContext): void {
   if (!scheduleContext) return
-  if (scheduleContext.mode === 'paused') {
+  if (scheduleContext.mode === 'paused' || runtimeSnapshotInvalidated) {
     if (scheduleTimer) clearInterval(scheduleTimer)
     scheduleTimer = null
     pendingTrigger = false
@@ -175,7 +177,7 @@ function updateScheduleTimer(previous: typeof scheduleContext): void {
 }
 
 async function requestRun(): Promise<void> {
-  if (!ready || stopping || scheduleContext?.mode === 'paused' || !runScheduler) return
+  if (!ready || stopping || runtimeSnapshotInvalidated || scheduleContext?.mode === 'paused' || !runScheduler) return
   if (tickPromise) {
     pendingTrigger = true
     return tickPromise
@@ -245,6 +247,8 @@ async function boot(): Promise<void> {
       } catch {
         post({ kind: 'runtime_snapshot_invalidated', changeKind: 'strategy', sourceFingerprint: externalRuntimeFingerprint })
       }
+      // Drop the queued pass and timer before main can reply with the drain.
+      updateScheduleTimer(scheduleContext)
     }
     runtimeContext.installMetabolismWorkerRuntimeContext({
       runtimeRevision: bootstrap.runtimeRevision,

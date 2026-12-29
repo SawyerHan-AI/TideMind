@@ -24,7 +24,8 @@ import { runRecallFollowup, type RecallFollowupItem } from '../../src/metabolism
 import { LLMServiceError } from '../../src/llm/client.js';
 
 let db: Database.Database;
-const state = () => db.prepare('SELECT status, attempts, handled_json, not_before FROM recall_followups').get() as any;
+type QueueState = { status: string; attempts: number; handled_json: string; not_before: string | null };
+const state = () => db.prepare<[], QueueState>('SELECT status, attempts, handled_json, not_before FROM recall_followups').get();
 const plan = (keys: string[], run: (key: string) => Promise<void>, retryLater = false) => (row: { handled: string[] }): { items: RecallFollowupItem[]; retryLater: boolean } =>
   ({ items: keys.filter(k => !row.handled.includes(k)).map(key => ({ key, run: () => run(key) })), retryLater });
 
@@ -48,6 +49,42 @@ describe('recall follow-up runner', () => {
     expect(state()).toMatchObject({ status: 'pending', attempts: 0 });
   });
 
+  it.each([
+    ['handled_json', '["a",'],
+    ['handled_json', '["a",3]'],
+    ['node_ids_json', '{}'],
+  ])('does not replay or discard work when %s contains %s', async (field, raw) => {
+    db.prepare(`UPDATE recall_followups SET ${field} = ?`).run(raw);
+    const run = vi.fn(async () => {});
+    const handlers = { strategy: 's', planItems: plan(['a', 'b'], run) };
+    await runRecallFollowup(db, 'link_revalidate', handlers);
+    expect(run).not.toHaveBeenCalled();
+    expect(state()).toMatchObject({ status: 'pending', attempts: 1 });
+    expect(db.prepare(`SELECT ${field} FROM recall_followups`).pluck().get()).toBe(raw);
+    expect((state()?.not_before ?? '') > new Date().toISOString()).toBe(true);
+    // Backoff lets newer healthy work proceed without touching the damaged row.
+    enqueueRecallFollowup(db, { kind: 'link_revalidate', nodeIds: ['n2'], query: 'q' });
+    await runRecallFollowup(db, 'link_revalidate', handlers);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(db.prepare(`SELECT ${field} FROM recall_followups`).pluck().get()).toBe(raw);
+  });
+
+  it('does not invoke the model if SQLite did not persist the pre-call marker', async () => {
+    db.exec(`
+      CREATE TRIGGER skip_marker BEFORE UPDATE OF handled_json ON recall_followups
+      BEGIN SELECT RAISE(IGNORE); END;
+    `);
+    const run = vi.fn(async () => {});
+    const handlers = { strategy: 's', planItems: plan(['a'], run) };
+    await expect(runRecallFollowup(db, 'link_revalidate', handlers)).rejects.toThrow(/progress/);
+    expect(run).not.toHaveBeenCalled();
+    expect(state()).toMatchObject({ status: 'processing', handled_json: '[]' });
+    db.exec('DROP TRIGGER skip_marker');
+    await runRecallFollowup(db, 'link_revalidate', handlers);
+    expect(run).toHaveBeenCalledOnce();
+    expect(state()).toBeUndefined();
+  });
+
   it('deletes the row once every item ran', async () => {
     const ran: string[] = [];
     await runRecallFollowup(db, 'link_revalidate', { strategy: 's', planItems: plan(['a', 'b'], async k => { ran.push(k); }) });
@@ -62,7 +99,7 @@ describe('recall follow-up runner', () => {
     });
     const s = state();
     expect(s).toMatchObject({ status: 'pending', attempts: 1, handled_json: '["a"]' });
-    expect(s.not_before > new Date().toISOString()).toBe(true);
+    expect((s?.not_before ?? '') > new Date().toISOString()).toBe(true);
   });
 
   it('ambiguous outcome: item stays handled, row stays queued, error propagates, rest continues later', async () => {
@@ -136,6 +173,6 @@ describe('recall follow-up runner', () => {
     await runRecallFollowup(db, 'link_revalidate', { strategy: 's', planItems: plan([], async () => {}, true) });
     const s = state();
     expect(s).toMatchObject({ status: 'pending', attempts: 1, handled_json: '[]' });
-    expect(s.not_before > new Date(Date.now() + 30 * 60_000).toISOString()).toBe(true);
+    expect((s?.not_before ?? '') > new Date(Date.now() + 30 * 60_000).toISOString()).toBe(true);
   });
 });

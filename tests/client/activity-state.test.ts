@@ -128,6 +128,28 @@ describe('activity-state', () => {
     expect(getActivityState().getState()).toBe('active')
   })
 
+  it('系统恢复时保留窗口状态，重新显示只额外通知需要可见性的订阅者', () => {
+    const activity = getActivityState()
+    const regular = vi.fn()
+    const visibility: boolean[] = []
+    activity.onChange(regular)
+    const off = activity.onChange(() => visibility.push(activity.windowHidden), { includeWindowVisibility: true })
+    activity.notifyHidden('hide')
+    activity.notifySuspend()
+    activity.notifyResume('resume')
+    activity.notifyResume('unlock-screen')
+    expect(activity.getState()).toBe('active')
+    expect(activity.windowHidden).toBe(true)
+    activity.notifyVisible('show')
+    activity.notifyVisible('focus')
+    expect(regular.mock.calls).toEqual([['idle'], ['active']])
+    expect(visibility).toEqual([true, true, false])
+    off()
+    activity.notifyResume('resume', true)
+    activity.notifyHidden('minimize')
+    expect(visibility).toHaveLength(3)
+  })
+
   it('hidden 状态下 blur 是 no-op(不开新 timer 不 emit)', () => {
     getActivityState().notifyHidden('hide')
     const listener = vi.fn()

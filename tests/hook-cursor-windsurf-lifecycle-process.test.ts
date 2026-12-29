@@ -28,27 +28,36 @@ describe('Cursor and Devin lifecycle stdout delivery boundary', { timeout: 30_00
 
   afterAll(() => fs.rmSync(isolatedHome, { recursive: true, force: true }))
 
-  it('delivers Cursor startup context without launching prepare maintenance or writing prepare operations', async () => {
+  it.each([
+    { host: 'Cursor', tool: 'cursor', event: 'sessionStart', operations: 0 },
+    { host: 'Devin', tool: 'windsurf', event: 'SessionStart', operations: 1 },
+  ])('delivers $host context without detached maintenance and preserves its prepare logging policy', async ({ tool, event, operations }) => {
     const skillPath = path.join(isolatedHome, 'startup-skill.md')
     const content = 'Synthetic startup context instruction'
     fs.writeFileSync(skillPath, content)
     const hash = createHash('sha256').update(content).digest('hex')
-    const child = spawn(path.resolve('node_modules/.bin/tsx'), [path.resolve('src/hook-cursor-lifecycle.ts'),
-      '--event', 'sessionStart', '--agent-id', 'eb_cursor_epipe', '--activity-generation-token', 'generation_eb_cursor_epipe',
+    const agent = `eb_${tool}_epipe`
+    const child = spawn(path.resolve('node_modules/.bin/tsx'), [path.resolve(`src/hook-${tool}-lifecycle.ts`),
+      '--event', event, '--agent-id', agent, '--activity-generation-token', `generation_${agent}`,
       '--skill-path', skillPath, '--expected-skill-sha256', hash], {
-      cwd: path.resolve('.'), env: { ...process.env, HOME: isolatedHome }, stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: path.resolve('.'), env: { ...process.env, HOME: isolatedHome, EB_LOG_LEVEL: 'info' }, stdio: ['pipe', 'pipe', 'pipe'],
     })
     let output = ''; let error = ''
     child.stdout.on('data', chunk => { output += String(chunk) })
     child.stderr.on('data', chunk => { error += String(chunk) })
-    child.stdin.end(JSON.stringify({ hook_event_name: 'sessionStart', conversation_id: 'startup-probe', session_id: 'startup-probe', cursor_version: '3.10.20' }))
+    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: 'startup-probe', source: 'startup',
+      ...(tool === 'cursor' ? { conversation_id: 'startup-probe', cursor_version: '3.10.20' } : {}) }))
     const code = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('close', resolve) })
     expect(code, error).toBe(0)
-    expect(JSON.parse(output).additional_context, error).toContain(content)
+    const result = JSON.parse(output)
+    expect(tool === 'cursor' ? result.additional_context : result.hookSpecificOutput.additionalContext, error).toContain(content)
+    expect(error).not.toContain('maintenance tick failed')
     expect((error.match(/数据库已连接:/g) ?? []).length).toBe(1)
     const db = new Database(databasePath, { readonly: true })
-    try { expect(db.prepare("SELECT count(*) AS n FROM operation_log WHERE operation='prepare' AND agent_id='eb_cursor_epipe'").get()).toEqual({ n: 0 }) }
-    finally { db.close() }
+    try {
+      expect(db.prepare("SELECT count(*) AS n FROM operation_log WHERE operation='prepare' AND agent_id=?").get(agent)).toEqual({ n: operations })
+      expect(db.prepare("SELECT count(*) AS n FROM agent_host_activity_evidence WHERE signal_name='session_start' AND agent_id=?").get(agent)).toEqual({ n: 1 })
+    } finally { db.close() }
   })
 
   for (const fixture of [

@@ -19,7 +19,7 @@
  */
 
 import { listExcludedFromCloudSync } from '../../../src/db/cloud-sync-exclusions.js';
-import { INSTALLATION_ID_HEADER, getInstallationId } from './device.js';
+import { postBulkUpsert } from './uplink.js';
 import { handleUploadRejections } from './upload-rejections.js';
 import type Database from 'better-sqlite3';
 import { BrowserWindow, Notification } from 'electron';
@@ -47,7 +47,7 @@ const BULK_FETCH_TIMEOUT_MS = 30_000;
 const BATCH_SIZE = 25;
 // Transport can use the server's existing cap while local writes keep the
 // reviewed 25-row transaction limit and yield between chunks.
-const DOWNLOAD_BATCH_SIZE = 200;
+const TRANSPORT_BATCH_SIZE = 200;
 const MANIFEST_PAGE_LIMIT = 5000;
 /**
  * 单次 reconcile 跑 fetchServerManifest 的最大页数。
@@ -60,8 +60,8 @@ const MAX_MANIFEST_PAGES = 1000;
 // 环境下导入不会触发本文件顶部的 'electron' import 链(CI runner 干净环境
 // 没装 client/ 的 electron 依赖)。re-export 供本文件内部和外部调用者使用。
 export { chooseManifestWinner, normalizeTs, planReconcileActions, timestampsEqual, TS_EQUAL_TOLERANCE_MS } from './reconciler-utils.js';
-import { planReconcileActions } from './reconciler-utils.js';
-import { applyCloudRows } from './local-apply.js';
+import { normalizeUploadRow, parseFetchedRows, planReconcileActions } from './reconciler-utils.js';
+import { applyCloudRows, parseCloudSyncVersion } from './local-apply.js';
 
 export type Table = 'nodes' | 'links';
 export type ReconcilePhase = 'idle' | 'manifest' | 'diff' | 'upload' | 'download' | 'done' | 'failed';
@@ -111,15 +111,17 @@ export class Reconciler {
    * 整体幂等,中断后下次可以重跑。
    */
   async runAll(isInitial: boolean): Promise<ReconcileResult[]> {
-    this.aborted = false;
+    // 互斥锁可能在实例注册时已补发取消，不能在入口清掉它。
     const results: ReconcileResult[] = [];
     for (const table of ['nodes', 'links'] as const) {
       if (this.aborted) break;
+      // 后续页面失败时保留已经确认或写入的数量，调用方据此刷新已落库的变更。
+      const result: ReconcileResult = { table, uploaded: 0, downloaded: 0, conflicts: 0, skipped: 0, errors: [] };
+      results.push(result);
       try {
-        const r = await this.runTable(table, isInitial);
-        if (this.aborted) break;
-        results.push(r);
-        if (r.errors.length === 0 && r.skipped === 0) this.setMetadata(`cloud.last_reconcile_at_${table}`, new Date().toISOString());
+        await this.runTable(result, isInitial);
+        if (this.aborted) throw new Error('aborted');
+        if (result.skipped === 0) this.setMetadata(`cloud.last_reconcile_at_${table}`, new Date().toISOString());
       } catch (err) {
         const msg = (err as Error).message;
         log.error(`reconcile ${table} failed: ${msg}`);
@@ -128,12 +130,15 @@ export class Reconciler {
         // 修复(2026-05-20 Audit F-7):失败时也要 emit,否则 renderer 进度条
         // 卡在最后一次 'upload'/'download' 帧不动,只能靠 Notification 通知用户。
         this.emitProgress();
-        results.push({ table, uploaded: 0, downloaded: 0, conflicts: 0, skipped: 0, errors: [msg] });
+        result.errors.push(msg);
       }
     }
 
     // 取消后不再访问数据库，调用方可能正在关闭同步及连接。
-    if (this.aborted) return results;
+    if (this.aborted) {
+      this.aborted = false;
+      return results;
+    }
 
     // 整体状态 + 失败通知。
     // 'aborted' 是用户主动取消的信号(runTable 在 abort 时 throw new Error('aborted')),
@@ -141,7 +146,7 @@ export class Reconciler {
     const realErrors = (r: ReconcileResult): string[] => r.errors.filter(e => e !== 'aborted');
     const anyFailed = results.some(r => realErrors(r).length > 0 || r.skipped > 0);
     const anySucceeded = results.some(r => realErrors(r).length === 0);
-    const status = this.aborted ? 'partial' : (anyFailed ? (anySucceeded ? 'partial' : 'failed') : 'ok');
+    const status = anyFailed ? (anySucceeded ? 'partial' : 'failed') : 'ok';
     this.setMetadata('cloud.last_reconcile_status', status);
 
     if (anyFailed) {
@@ -176,7 +181,8 @@ export class Reconciler {
     }
   }
 
-  private async runTable(table: Table, isInitial: boolean): Promise<ReconcileResult> {
+  private async runTable(result: ReconcileResult, isInitial: boolean): Promise<void> {
+    const { table } = result;
     this.progress = { table, phase: 'manifest', total: 0, processed: 0 };
     this.emitProgress();
 
@@ -191,6 +197,7 @@ export class Reconciler {
 
     // Step 3: diff
     const actionPlan = planReconcileActions(localManifest, serverManifest);
+    result.conflicts = actionPlan.conflicts.length;
 
     log.info(`reconcile ${table}: onlyLocal=${actionPlan.onlyLocal.length} onlyServer=${actionPlan.onlyServer.length} conflict=${actionPlan.conflicts.length}`);
 
@@ -200,20 +207,30 @@ export class Reconciler {
     const toUpload = excluded.size === 0 ? actionPlan.toUpload : actionPlan.toUpload.filter(id => !excluded.has(id));
     this.progress = { table, phase: 'upload', total: toUpload.length, processed: 0 };
     this.emitProgress();
-    let uploaded = 0;
-    let uploadSkipped = 0;
-    for (let i = 0; i < toUpload.length; i += BATCH_SIZE) {
+    for (let i = 0; i < toUpload.length; i += TRANSPORT_BATCH_SIZE) {
       if (this.aborted) throw new Error('aborted');
-      const batch = toUpload.slice(i, i + BATCH_SIZE);
-      const items = this.loadFullRows(table, batch);
-      const { processed, skipped } = await this.bulkUpsert(table, items, isInitial);
+      const token = await refreshTokenIfNeeded();
       if (this.aborted) throw new Error('aborted');
-      uploaded += processed;
-      // 已识别并处理完的主设备把关拒收不算“被跳过”,否则对账永远无法记为完成。
-      const rejections = await handleUploadRejections(this.db, table, skipped);
+      if (!token) throw new Error('not_logged_in');
+      const batch = toUpload.slice(i, i + TRANSPORT_BATCH_SIZE);
+      // 按原本的 25 条小批读取顺序组包，避免改变归档释放配额和新建消耗配额的顺序。
+      const items: Record<string, unknown>[] = [];
+      for (let offset = 0; offset < batch.length; offset += BATCH_SIZE) {
+        items.push(...this.loadFullRows(table, batch.slice(offset, offset + BATCH_SIZE)));
+      }
+      if (items.length === 0) continue;
+      const cancelled = () => this.aborted;
+      const { processed, skipped } = await postBulkUpsert(this.db, token, table, items, isInitial, cancelled);
       if (this.aborted) throw new Error('aborted');
-      uploadSkipped += skipped.length - rejections.handled.length;
-      this.progress.processed = Math.min(toUpload.length, i + BATCH_SIZE);
+      result.uploaded += processed;
+      // 可能触发归档与软删除，仍按小事务处理。已处理的主设备拒收不影响对账完成。
+      for (let offset = 0; offset < skipped.length; offset += BATCH_SIZE) {
+        const chunk = skipped.slice(offset, offset + BATCH_SIZE);
+        const { handled } = await handleUploadRejections(this.db, table, chunk, { items, cancelled, isInitial });
+        if (this.aborted) throw new Error('aborted');
+        result.skipped += chunk.length - handled.length;
+      }
+      this.progress.processed = i + batch.length;
       this.emitProgress();
     }
 
@@ -221,18 +238,17 @@ export class Reconciler {
     const toDownload = actionPlan.toDownload;
     this.progress = { table, phase: 'download', total: toDownload.length, processed: 0 };
     this.emitProgress();
-    let downloaded = 0;
-    for (let i = 0; i < toDownload.length; i += DOWNLOAD_BATCH_SIZE) {
+    for (let i = 0; i < toDownload.length; i += TRANSPORT_BATCH_SIZE) {
       if (this.aborted) throw new Error('aborted');
-      const batch = toDownload.slice(i, i + DOWNLOAD_BATCH_SIZE);
+      const batch = toDownload.slice(i, i + TRANSPORT_BATCH_SIZE);
       const fetched = await this.bulkFetch(table, batch);
       if (this.aborted) throw new Error('aborted');
       for (let offset = 0; offset < fetched.length; offset += BATCH_SIZE) {
         if (this.aborted) throw new Error('aborted');
         const chunk = fetched.slice(offset, offset + BATCH_SIZE);
         this.applyServerRows(table, chunk);
-        downloaded += chunk.length;
-        this.progress.processed = downloaded;
+        result.downloaded += chunk.length;
+        this.progress.processed = result.downloaded;
         this.emitProgress();
         await new Promise<void>(resolve => setImmediate(resolve));
         if (this.aborted) throw new Error('aborted');
@@ -241,15 +257,6 @@ export class Reconciler {
 
     this.progress = { table, phase: 'done', total: toUpload.length + toDownload.length, processed: toUpload.length + toDownload.length };
     this.emitProgress();
-
-    return {
-      table,
-      uploaded,
-      downloaded,
-      conflicts: actionPlan.conflicts.length,
-      skipped: uploadSkipped,
-      errors: [],
-    };
   }
 
   // ── Manifest 拉取 ────────────────────────────────────────
@@ -261,6 +268,7 @@ export class Reconciler {
     // 量两年都到不了 100 万,命中就是异常。
     const SOFT_LIMIT = 1_000_000;
     const all: ManifestEntry[] = [];
+    const seen = new Set<string>();
     let cursor = '';
     let pages = 0;
     while (pages < MAX_MANIFEST_PAGES) {
@@ -280,30 +288,39 @@ export class Reconciler {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(MANIFEST_FETCH_TIMEOUT_MS),
       });
+      if (this.aborted) throw new Error('aborted');
       if (!res.ok) {
         noteUnauthorized(res.status);
         throw new Error(`manifest ${res.status}: ${(await res.text()).slice(0, 200)}`);
       }
       const data = await res.json() as { items: ManifestEntry[]; has_more: boolean; next_cursor: string | null };
-      all.push(...data.items);
+      if (this.aborted) throw new Error('aborted');
+      if (!Array.isArray(data?.items) || typeof data.has_more !== 'boolean'
+        || (data.has_more && (typeof data.next_cursor !== 'string' || !data.next_cursor || !data.items.length))) {
+        throw new Error('Invalid manifest page');
+      }
+      for (const row of data.items) {
+        if (typeof row?.id !== 'string' || !row.id.trim() || seen.has(row.id)
+          || parseCloudSyncVersion(row.sync_version) === null
+          || typeof row.updated !== 'string' || !row.updated.trim()) throw new Error('Invalid manifest entry');
+        seen.add(row.id);
+        all.push(row);
+      }
       // Audit-3 F7 软上限检查 + 伪进度上报(让 UI 在长 manifest 拉取时有反馈)
       if (all.length > SOFT_LIMIT) {
         throw new Error(`manifest too large (${all.length} > ${SOFT_LIMIT}); aborting to prevent OOM`);
       }
       this.progress.processed = pages * MANIFEST_PAGE_LIMIT;
       this.emitProgress();
-      if (!data.has_more || !data.next_cursor) break;
+      if (!data.has_more) return all;
       // 修复(2026-05-20 Audit F-2):防御服务端 cursor 退化 bug —
       // 如果新 cursor 等于上次 cursor,说明分页逻辑卡住了,立即报错避免内存无限增长。
       if (data.next_cursor === cursor) {
         throw new Error(`manifest pagination stuck at cursor=${cursor}`);
       }
-      cursor = data.next_cursor;
+      cursor = data.next_cursor!;
     }
-    if (pages >= MAX_MANIFEST_PAGES) {
-      throw new Error(`manifest exceeded MAX_MANIFEST_PAGES=${MAX_MANIFEST_PAGES}`);
-    }
-    return all;
+    throw new Error(`manifest exceeded MAX_MANIFEST_PAGES=${MAX_MANIFEST_PAGES}`);
   }
 
   // ── 本地 manifest ────────────────────────────────────────
@@ -351,27 +368,6 @@ export class Reconciler {
 
   // ── Bulk upsert / fetch ─────────────────────────────────
 
-  private installationHeaders(): Record<string, string> {
-    try { return { [INSTALLATION_ID_HEADER]: getInstallationId(this.db) }; } catch { return {}; }
-  }
-
-  private async bulkUpsert(table: Table, items: Record<string, unknown>[], isInitial: boolean): Promise<{ processed: number; skipped: Array<{ id: string; reason: string }> }> {
-    const token = await refreshTokenIfNeeded();
-    if (this.aborted) throw new Error('aborted');
-    if (!token) throw new Error('not_logged_in');
-    const res = await fetch(`${getCloudBaseUrl()}/api/v1/sync/bulk-upsert`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...this.installationHeaders() },
-      body: JSON.stringify({ table, is_initial_reconcile: isInitial, items }),
-      signal: AbortSignal.timeout(BULK_FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) {
-      noteUnauthorized(res.status);
-      throw new Error(`bulk-upsert ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    }
-    return await res.json() as { processed: number; skipped: Array<{ id: string; reason: string }> };
-  }
-
   private async bulkFetch(table: Table, ids: string[]): Promise<Array<Record<string, unknown>>> {
     if (ids.length === 0) return [];
     const token = await refreshTokenIfNeeded();
@@ -382,9 +378,15 @@ export class Reconciler {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(BULK_FETCH_TIMEOUT_MS),
     });
+    if (this.aborted) throw new Error('aborted');
     if (!res.ok) { noteUnauthorized(res.status); throw new Error(`bulk-fetch ${res.status}`); }
     const data = await res.json() as { items: Array<Record<string, unknown>> };
-    return data.items;
+    if (this.aborted) throw new Error('aborted');
+    const rows = parseFetchedRows(data?.items, ids);
+    if (rows.some(row => parseCloudSyncVersion(row.sync_version) === null)) {
+      throw new Error('Invalid bulk-fetch sync version');
+    }
+    return rows;
   }
 
   // ── 本地应用服务端行 ─────────────────────────────────────
@@ -392,25 +394,12 @@ export class Reconciler {
   private loadFullRows(table: Table, ids: string[]): Record<string, unknown>[] {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => '?').join(',');
-    const rows = this.db
-      .prepare(`SELECT * FROM ${table} WHERE id IN (${placeholders})`)
-      .all(...ids) as Record<string, unknown>[];
-    // 规范化:tags 是 JSON 字符串,转成 array(服务端期望 JSONB);
-    // archived (INTEGER) 转 boolean 方便 server parse。
-    return rows.map(r => {
-      const out: Record<string, unknown> = { ...r };
-      if (typeof out.tags === 'string') {
-        try { out.tags = JSON.parse(out.tags as string); } catch { /* 保留字符串,server 兼容 */ }
-      }
-      if (typeof out.archived === 'number') out.archived = Boolean(out.archived);
-      if (typeof out.is_crystal === 'number') out.is_crystal = Boolean(out.is_crystal);
-      if (typeof out.is_tag === 'number') out.is_tag = Boolean(out.is_tag);
-      if (typeof out.is_meta === 'number') out.is_meta = Boolean(out.is_meta);
-      if (typeof out.is_keystone === 'number') out.is_keystone = Boolean(out.is_keystone);
-      if (typeof out.is_superseded === 'number') out.is_superseded = Boolean(out.is_superseded);
-      if (typeof out.auto === 'number') out.auto = Boolean(out.auto);
-      return out;
-    });
+    // 生成对账计划后，实时上传可能已暂存或排除某条记录。发出请求前再核对一次。
+    const rows = this.db.prepare(`
+      SELECT r.* FROM ${table} r WHERE r.id IN (${placeholders})
+        AND NOT EXISTS (SELECT 1 FROM cloud_sync_excluded e WHERE e.tbl = ? AND e.id = r.id)
+    `).all(...ids, table) as Record<string, unknown>[];
+    return rows.map(normalizeUploadRow);
   }
 
   private applyServerRows(table: Table, rows: Array<Record<string, unknown>>): void {

@@ -1,7 +1,9 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { motion } from 'framer-motion'
-import { Check, Clock, Lock, Database, Link2, Sparkles, Search, Brain, Zap, Settings2, Cpu, Timer } from 'lucide-react'
+import { Check, Clock, Lock, Database, Link2, Sparkles, Search, Brain, Settings2, Cpu, Timer } from 'lucide-react'
+import { useConfigAutosave } from './useSettingsAutosave'
+import type { GateStatus } from '../../lib/api'
 import { useIPC } from '../../hooks/useIPC'
 import { NumberField, SliderField } from './shared'
 import type { GroupTab, ProcessingNode } from './internal-strategy/types'
@@ -127,59 +129,16 @@ function NodeDetailPanel({ node }: { node: ProcessingNode }) {
   const fetchGateStatus = useCallback(() => window.api.stats.gates(), [])
   const { data: config } = useIPC(fetchConfig)
   const { data: gateStatus } = useIPC(fetchGateStatus)
-  const [localConfig, setLocalConfig] = useState<Record<string, Record<string, number>>>({})
-  const [saved, setSaved] = useState(false)
-  // 历史 bug(2026-05-09):configInitialized.current 在 mount 后 100ms 永久置 true,
-  // 后续任何 DataChange 推送触发 useIPC refetch → loading effect setLocalConfig
-  // 创建新对象引用 → debounce save effect 把整段 metabolism/search/gates 写回
-  // 服务器。任何归一化差异就形成持续抖动。
-  // 修复:用 dirty.current 替代 — 只在用户通过 setVal 编辑后才 true,loading
-  // effect 不动它。
-  const dirty = useRef(false)
-  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    if (!config) return
-    const c = config as any
-    setLocalConfig({
-      metabolism: { ...c.metabolism },
-      search: { ...c.search },
-      gates: { ...c.gates },
-    })
-    // 注意:不再标记 dirty=true,loading 路径只更新本地展示状态。
-  }, [config])
-
-  const getVal = (section: string, key: string, fallback: number): number =>
-    localConfig[section]?.[key] ?? fallback
-
-  const setVal = (section: string, key: string, v: number) => {
-    dirty.current = true
-    setLocalConfig(prev => ({
-      ...prev,
-      [section]: { ...prev[section], [key]: v },
-    }))
+  const { edits, edit, status, retry } = useConfigAutosave(500)
+  const getVal = (section: string, key: string, fallback: number): number => {
+    const stored = config?.[section] as Record<string, unknown> | undefined
+    const value = edits[section]?.[key] ?? stored?.[key]
+    return typeof value === 'number' ? value : fallback
   }
 
-  // debounce 自动保存 config 参数:仅在 dirty.current=true(用户实际编辑后)才写回
-  useEffect(() => {
-    if (!dirty.current) return
-    const timer = setTimeout(async () => {
-      const res = await window.api.config.update(localConfig)
-      // 保存完成后清 dirty。否则后续任意 useIPC refetch 触发的 setLocalConfig
-      // 会让 effect 再次进入(dirty 仍 true)→ 反复写回相同 config 形成幽灵循环。
-      dirty.current = false
-      // config.toml 解析失败等情况下主进程 resolve {success:false},改动被静默丢弃。
-      // 这里至少不再误报「已保存」(完整错误提示 UI 见 backlog,本页暂无 error 状态)。
-      if (res && res.success === false) return
-      setSaved(true)
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-      savedTimerRef.current = setTimeout(() => setSaved(false), 2000)
-    }, 500)
-    return () => {
-      clearTimeout(timer)
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
-    }
-  }, [localConfig])
+  const setVal = (section: string, key: string, value: number) => {
+    edit({ [section]: { [key]: value } })
+  }
 
   // 分类策略参数
   const triggerStrategyParams = (node.strategyParams ?? []).filter(p => classifyParam(p.key) === 'trigger')
@@ -196,8 +155,6 @@ function NodeDetailPanel({ node }: { node: ProcessingNode }) {
     const current = (g.metric === 'link_count' ? gateStatus.link_count : gateStatus.node_count) ?? 0
     return current >= getVal('gates', g.key, g.default)
   }) : false
-
-  const hasConfigEdits = node.configParams && node.configParams.length > 0
 
   return (
     <motion.div
@@ -305,14 +262,20 @@ function NodeDetailPanel({ node }: { node: ProcessingNode }) {
             <EditableStrategyParams params={bizStrategyParams} />
           )}
 
-          {/* 自动保存提示 */}
-          {saved && (
-            <div className="flex items-center justify-end gap-1.5 pt-2 text-xs text-green-400">
-              <Check size={12} />
-              {t('strategy.saved')}
-            </div>
-          )}
         </SectionCard>
+      )}
+
+      {status === 'saved' && (
+        <div className="flex items-center justify-end gap-1.5 text-xs text-green-400">
+          <Check size={12} />
+          {t('strategy.saved')}
+        </div>
+      )}
+      {status === 'error' && (
+        <div role="alert" className="flex items-center justify-end gap-1.5 text-xs text-red-400">
+          {t('strategy.saveFailed')}
+          <button onClick={retry} className="underline">{t('common:errors.retry')}</button>
+        </div>
       )}
 
       {/* 板块 4: LLM 配置 */}
@@ -371,7 +334,7 @@ function SectionCard({ icon, title, children }: { icon: React.ReactNode; title: 
 
 function GateProgress({ gateKey, gateStatus, getVal, fallback, metric }: {
   gateKey: string
-  gateStatus: any
+  gateStatus: GateStatus
   getVal: (s: string, k: string, f: number) => number
   fallback: number
   metric?: 'node_count' | 'link_count'

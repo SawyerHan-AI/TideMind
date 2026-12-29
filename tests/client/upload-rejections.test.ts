@@ -22,11 +22,14 @@ const mockApp = vi.hoisted(() => ({ getVersion: () => '0.0.0-test' }))
 vi.mock('electron', () => ({ app: mockApp, default: { app: mockApp } }))
 vi.mock('../../client/node_modules/electron/index.js', () => ({ app: mockApp, default: { app: mockApp } }))
 
+import { writeLocalRole } from '../../src/metabolism/local-role.js'
+import { updateNode } from '../../src/db/nodes.js'
+import { syncRoleOutcome } from '../../client/electron/cloud/primary-device.js'
 import { setupTestDb, seedNode, seedLink } from '../helpers/test-db.js'
 import { handleUploadRejections } from '../../client/electron/cloud/upload-rejections.js'
-import { claimDirty, pumpUplink } from '../../client/electron/cloud/uplink.js'
+import { cancelActiveUplink, claimDirty, pumpUplink } from '../../client/electron/cloud/uplink.js'
 import { isExcludedFromCloudSync, releaseExcludedByReason } from '../../src/db/cloud-sync-exclusions.js'
-import { clearDeferredUploads, isUploadDeferred } from '../../client/electron/cloud/upload-deferral.js'
+import { clearDeferredUploads, isUploadDeferred, releaseParkedUploads } from '../../client/electron/cloud/upload-deferral.js'
 
 let db: Database.Database
 const notPrimary = { id: 'dev-2', isPrimary: false, primaryDeviceId: 'dev-1', revision: 3, cloudNotUpgraded: false }
@@ -58,6 +61,46 @@ describe('upload rejections', () => {
     expect(dirty('links')).toEqual([])
     // idempotent
     expect((await handleUploadRejections(db, 'nodes', [{ id: crystal.id, reason: 'not_primary_device' }])).handled).toEqual([crystal.id])
+  })
+
+  it('a newer primary notification supersedes a late non-primary recheck', async () => {
+    const { crystal, link } = crystalWithLink()
+    writeLocalRole(db, { organizer: true, revision: notPrimary.revision + 1, source: 'server' })
+    const out = await handleUploadRejections(db, 'nodes', [{ id: crystal.id, reason: 'not_primary_device' }])
+    expect(out).toEqual({ handled: [], requeued: [crystal.id] })
+    expect(node(crystal.id).archived).toBe(0)
+    expect(db.prepare('SELECT deleted FROM links WHERE id = ?').get(link.id)).toEqual({ deleted: 0 })
+    expect(dirty('nodes')).toEqual([crystal.id])
+  })
+
+  it.each(['cancel', 'edit', 'park-after-edit'] as const)('does not consume a newer edit or a cancelled batch during role verification (%s)', async action => {
+    const { crystal, link } = crystalWithLink()
+    updateNode(db, crystal.id, { content: 'uploaded revision' })
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      Response.json({ processed: 0, skipped: [{ id: crystal.id, reason: 'not_primary_device' }] }))
+    vi.mocked(syncRoleOutcome).mockImplementationOnce(async () => {
+      if (action === 'cancel') cancelActiveUplink(db)
+      else updateNode(db, crystal.id, { content: 'newer revision' })
+      return action === 'park-after-edit' ? { status: 'device_limit', limit: 2 } : { status: 'registered', registration: notPrimary }
+    })
+    await pumpUplink(db)
+    expect(dirty('nodes')).toEqual([crystal.id])
+    expect(node(crystal.id).archived).toBe(0)
+    expect(db.prepare('SELECT deleted FROM links WHERE id = ?').get(link.id)).toEqual({ deleted: 0 })
+    expect(db.prepare('SELECT id FROM cloud_sync_excluded').all()).toEqual([])
+  })
+
+  it('keeps the release and first-upload marker atomic if the marker write fails', () => {
+    const { crystal } = crystalWithLink()
+    db.prepare("INSERT INTO cloud_sync_excluded (tbl, id, reason, created) VALUES ('nodes', ?, 'device_not_registered', 't')").run(crystal.id)
+    db.exec(`CREATE TRIGGER fail_release BEFORE INSERT ON metadata WHEN NEW.key = 'cloud.upload_release_at'
+      BEGIN SELECT RAISE(ABORT, 'release marker failure'); END`)
+    expect(() => releaseParkedUploads(db)).toThrow('release marker failure')
+    expect(isExcludedFromCloudSync(db, 'nodes', crystal.id)).toBe(true)
+    expect(dirty('nodes')).toEqual([])
+    db.exec('DROP TRIGGER fail_release')
+    expect(releaseParkedUploads(db)).toBe(1)
+    expect(dirty('nodes')).toEqual([crystal.id])
   })
 
   it('still the primary device after re-checking: requeues, archives nothing', async () => {

@@ -1,5 +1,5 @@
 import { Bot, ChevronRight } from 'lucide-react'
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useFormatters } from '../../../hooks/useFormatters'
 import {
@@ -8,13 +8,13 @@ import {
   connectionSubtitleKey,
   isTemporaryManagementBlock,
   managementUnavailableHelpKey,
-  primaryInstallation,
+  primaryMember,
   managementStatusPresentation,
   statusReasonKey,
 } from './presentation'
 import { ComponentFact, StatusBadge } from './ManagedPrimitives'
 import type { ManagedSnapshotDto } from './types'
-import { connectionFamilies, installationsForFamily } from './types'
+import { connectionFamilies } from './types'
 
 export function ManagedFamilyList({
   snapshot,
@@ -28,9 +28,9 @@ export function ManagedFamilyList({
   const { t } = useTranslation('settings')
   const { timeAgo } = useFormatters()
   // Hosts that can only be detected are listed after real connections, under their own heading.
-  const allFamilies = connectionFamilies(snapshot)
-  const detectOnlyIds = new Set(allFamilies.filter(family => family.connection!.statusGroup !== 'needs_attention'
-    && installationsForFamily(family, snapshot).every(installation => !installation.manageable
+  const allFamilies = useMemo(() => connectionFamilies(snapshot), [snapshot])
+  const detectOnlyIds = new Set(allFamilies.filter(family => family.connection.statusGroup !== 'needs_attention'
+    && family.members.every(installation => !installation.manageable
       && installation.desiredState === 'unmanaged' && installation.statusReason !== 'legacy_callable_unmanaged'
       && !isTemporaryManagementBlock(installation.statusReason))).map(family => family.id))
   const families = [...allFamilies.filter(family => !detectOnlyIds.has(family.id)), ...allFamilies.filter(family => detectOnlyIds.has(family.id))]
@@ -61,24 +61,24 @@ export function ManagedFamilyList({
         <span />
       </div>
       {families.map(family => {
-        const installations = installationsForFamily(family, snapshot)
-        const primary = primaryInstallation(family, snapshot)
-        const activityAt = family.connection!.lastRealUseAt
+        const { connection, members: installations } = family
+        const primary = primaryMember(installations)
+        const activityAt = connection.lastRealUseAt
         const selected = selectedFamilyId === family.id
-        const connection = family.connection!
         const needsAction = connection.statusGroup === 'needs_attention'
         const detectOnly = installations.every(installation => !installation.manageable)
         const badgeReason = detectOnly && !needsAction ? primary.statusReason : connection.statusReason
         const bridgeStopped = installations.length > 0 && installations.every(installation => installation.deactivation?.bridge === 'stopped')
-        const maintenancePaused = installations.some(installation => installation.desiredState === 'disabled')
+        const maintenancePaused = connection.maintenance === 'paused'
         const statusLabel = t(managementStatusPresentation(needsAction ? 'needs_attention' : family.statusGroup, badgeReason, detectOnly, bridgeStopped).labelKey)
         const issueReason = needsAction || connection.actionInstallationIds.length > 0
           ? t(statusReasonKey(connection.issue?.reason ?? connection.attentionReason ?? connection.statusReason))
           : null
-        const unavailableDetail = installations.every(installation => !installation.manageable)
+        const unavailableDetail = detectOnly
           ? t(managementUnavailableHelpKey(primary.statusReason))
           : null
-        const subtitleKey = detectOnly ? null : connectionSubtitleKey(needsAction ? 'needs_attention' : family.statusGroup, badgeReason, Boolean(activityAt), bridgeStopped)
+        const maintenanceNote = maintenancePaused && !bridgeStopped ? t('agent.managed.maintenancePaused') : null
+        const subtitleKey = detectOnly || maintenancePaused ? null : connectionSubtitleKey(family.statusGroup, badgeReason, Boolean(activityAt), bridgeStopped)
         // Several entry points of one product: say which one was used when.
         const entryUse = installations.filter(installation => installation.lastRealUseAt)
         const componentSummary = connection.components.map(component =>
@@ -108,7 +108,7 @@ export function ManagedFamilyList({
               className="absolute inset-0 z-0 rounded-[inherit] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-400/60"
             />
             <span id={summaryId} className="sr-only">
-              {statusLabel}. {issueReason ? `${issueReason} ` : ''}{unavailableDetail ? `${unavailableDetail}. ` : ''}{componentSummary}. {t('agent.managed.activityLabel')}: {activityAt ? timeAgo(activityAt) : t('agent.managed.noActivity')}
+              {statusLabel}. {maintenanceNote && `${maintenanceNote}. `}{issueReason ? `${issueReason} ` : ''}{unavailableDetail ? `${unavailableDetail}. ` : ''}{componentSummary}. {t('agent.managed.activityLabel')}: {activityAt ? timeAgo(activityAt) : t('agent.managed.noActivity')}
             </span>
             <div className={`pointer-events-none relative z-[1] grid min-w-0 items-center ${wideTableLayout ? 'grid-cols-[minmax(120px,1fr)_minmax(150px,.9fr)_minmax(180px,1.15fr)_24px] gap-3' : 'gap-2'}`}>
               <div className="flex min-w-0 items-center gap-2.5">
@@ -133,6 +133,7 @@ export function ManagedFamilyList({
                   compact
                   detectOnly={detectOnly}
                 />
+                {maintenanceNote && <p className="text-xs text-gray-400">{maintenanceNote}</p>}
                 {issueReason && (
                   <p className="text-xs leading-relaxed text-amber-300" data-agent-current-issue={connection.id}>
                     {issueReason}

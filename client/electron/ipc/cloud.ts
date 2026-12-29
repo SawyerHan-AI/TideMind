@@ -2,7 +2,8 @@ import { refreshDesktopVectorRuntime } from '../cloud/vector-runtime.js';
 import { isSyncBootstrapCheck } from '../sync-bootstrap';
 import { ipcMain, BrowserWindow } from 'electron'
 import type Database from 'better-sqlite3'
-import { getConfig, reloadConfig } from '@server/config.js'
+import type { DeviceListResult } from '../cloud/primary-device.js'
+import { getConfig, persistConfigPatch } from '@server/config.js'
 import { createLogger } from '../../../src/utils/logger.js'
 import { parseRequiredBoolean } from './_schemas.js'
 import { getOutboxDiagnostics } from '../cloud/outbox.js'
@@ -19,10 +20,11 @@ function oldestReconcile(a: string | null, b: string | null): string | null {
   return new Date(a).getTime() < new Date(b).getTime() ? a : b;
 }
 
-function emitCloudChanged(): void {
+function emitCloudChanged(includeData = false): void {
+  const scopes = includeData ? ['cloud', 'nodes', 'links'] : ['cloud']
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) {
-      win.webContents.send('data-changed', { scopes: ['cloud'] })
+      win.webContents.send('data-changed', { scopes })
     }
   }
 }
@@ -65,16 +67,20 @@ export function registerCloudHandlers(db?: Database.Database): void {
 
   // Logout — 联动停止 sync client
   ipcMain.handle('cloud:logout', async () => {
-    const { logout } = await import('../cloud/auth-client.js');
+    const { logout, currentSignInGeneration, isLoggedIn } = await import('../cloud/auth-client.js');
+    const generation = currentSignInGeneration();
     const { destroySyncClient } = await import('../cloud/sync-client.js');
     const role = await import('../cloud/primary-device.js');
     // 主设备登出前释放身份,让其他设备可以接管(尽力而为)。
+    if (generation !== currentSignInGeneration()) return;
     if (db) await role.releasePrimaryIfHeld(db);
+    if (generation !== currentSignInGeneration()) return;
     destroySyncClient();
     await logout();
+    if (isLoggedIn()) return;
     if (db) {
       const { handleSignedOut } = await import('../cloud/session.js');
-      handleSignedOut(db);
+      if (!isLoggedIn()) handleSignedOut(db);
     } else emitCloudChanged();
   });
 
@@ -169,72 +175,45 @@ export function registerCloudHandlers(db?: Database.Database): void {
   });
 
   // 开关数据云同步
+  let preferenceRevision = 0;
   ipcMain.handle('cloud:set-sync-enabled', async (_event, enabled: unknown) => {
     const parsed = parseRequiredBoolean(enabled, 'enabled')
     if (!parsed.ok) return parsed.error
 
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const { parse: parseToml } = await import('smol-toml');
-    const { stringify: stringifyToml } = await import('smol-toml');
-    const { getDataDir } = await import('@server/config.js');
-
-    const configEntry = path.join(getDataDir(), 'config.toml');
-    const configPath = fs.existsSync(configEntry) ? fs.realpathSync(configEntry) : configEntry;
-
-    // 读取现有 config
-    let current: Record<string, unknown> = {};
-    if (fs.existsSync(configPath)) {
-      try {
-        current = parseToml(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
-      } catch (err) { return { success: false, error: 'sync_error', errorDetail: (err as Error).message }; }
+    const revision = ++preferenceRevision;
+    const [role, auth, sync] = await Promise.all([
+      import('../cloud/primary-device.js'), import('../cloud/auth-client.js'), import('../cloud/sync-client.js'),
+    ]);
+    if (revision !== preferenceRevision) return { success: true };
+    const generation = auth.currentSignInGeneration();
+    const current = () => revision === preferenceRevision && generation === auth.currentSignInGeneration()
+      && (!db || db.open) && getConfig().cloud?.sync_enabled === parsed.data;
+    try {
+      persistConfigPatch({ cloud: { sync_enabled: parsed.data, enabled: parsed.data } });
+    } catch (err) {
+      return { success: false, error: 'sync_error', errorDetail: (err as Error).message };
     }
-
-    let preferenceError: string | undefined;
-    const role = await import('../cloud/primary-device.js');
     if (!parsed.data) {
-      // 主设备关闭同步前释放身份(尽力而为)。
+      sync.destroySyncClient();
       if (db) await role.releasePrimaryIfHeld(db);
-      const { destroySyncClient } = await import('../cloud/sync-client.js');
-      destroySyncClient();
     }
-
-    // 深度合并 cloud section
-    const cloud = (current.cloud ?? {}) as Record<string, unknown>;
-    cloud.sync_enabled = parsed.data;
-    cloud.enabled = parsed.data; // 保留旧配置兼容字段；不会恢复云 MCP
-    current.cloud = cloud;
-
-    // 原子写:写 tmp 再 rename,防止写入中崩溃 / 断电留下半截 TOML 让下次
-     // parseToml 失败 fallback 到 {},用户云同步状态消失。
-    const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpPath, stringifyToml(current as any));
-    fs.renameSync(tmpPath, configPath);
-    reloadConfig();
-    if (db) role.evaluateLocalRole(db);
-    if(db) await refreshDesktopVectorRuntime(db);
+    // A newer setting or login owns the runtime after any asynchronous step.
+    if (!current()) return { success: true };
+    if (db) {
+      role.evaluateLocalRole(db);
+      await refreshDesktopVectorRuntime(db, undefined, current);
+    }
+    if (!current()) return { success: true };
     notifyMetabolismWorkerRuntimeMutation('config');
     log.info(`cloud sync ${parsed.data ? 'enabled' : 'disabled'}`);
-    // Local stop and persistence must complete even when the cloud is unreachable.
-    if (!parsed.data) {
-      emitCloudChanged();
-      const { isLoggedIn } = await import('../cloud/auth-client.js');
-      if (isLoggedIn()) {
-        try {
-        } catch (err) { preferenceError = (err as Error).message; }
-      }
-    }
-
 
     let startError: string | undefined;
     let startErrorDetail: string | undefined;
     if (parsed.data && db) {
-      const { isLoggedIn } = await import('../cloud/auth-client.js');
-      if (!isLoggedIn()) {
+      if (!auth.isLoggedIn()) {
         startError = 'not_logged_in';
       } else {
-        const { createCloudSyncClient } = await import('../cloud/sync-client.js');
-        const client = createCloudSyncClient(db);
+        const client = sync.createCloudSyncClient(db);
         // 等待首次 syncOnce 完成后检查客户端状态,把失败反馈给前端。
         // 历史上这里是 fire-and-forget,导致 token 失效 / 白名单未过 / 404 等失败
         // 只写到日志,UI 看到"开启成功"假象,之后"立即同步"按钮又因 online=false 灰掉,
@@ -250,6 +229,7 @@ export function registerCloudHandlers(db?: Database.Database): void {
           startErrorDetail = (err as Error).message;
           log.warn(`sync start threw: ${startErrorDetail}`);
         }
+        if (!current()) return { success: true };
         if (startError) {
           // start() 抛了异常(startErrorDetail 已记其 message),下面的状态字段判断跳过。
         } else if (client.cloudNotAvailable) {
@@ -269,13 +249,9 @@ export function registerCloudHandlers(db?: Database.Database): void {
           log.warn(`sync start reported: ${startError}${startErrorDetail ? ' — ' + startErrorDetail : ''}`);
         }
       }
-    } else if (!parsed.data) {
-      const { destroySyncClient } = await import('../cloud/sync-client.js');
-      destroySyncClient();
     }
 
     emitCloudChanged();
-    if (preferenceError) return { success: false, error: 'sync_error', errorDetail: preferenceError };
     if (startError) return { success: false, error: startError, errorDetail: startErrorDetail };
     return { success: true };
   });
@@ -322,14 +298,20 @@ export function registerCloudHandlers(db?: Database.Database): void {
   //    自动 reconcile 对用户的"取消"返 not_running 无法停)
   //  - reconciler.abort() 只在当前 batch 结束后退出,非立即生效
   ipcMain.handle('cloud:force-reconcile', async () => {
-    if (!db) return { success: false, error: 'db_not_ready' };
+    if (!db?.open) return { success: false, error: 'db_not_ready' };
     const dbForReconcile = db;
     try {
-      const { isLoggedIn } = await import('../cloud/auth-client.js');
+      const { isLoggedIn, currentSignInGeneration } = await import('../cloud/auth-client.js');
       if (!isLoggedIn()) return { success: false, error: 'not_logged_in' };
-      const { runExclusive } = await import('../cloud/reconcile-lock.js');
-      const { Reconciler } = await import('../cloud/reconciler.js');
-      const { isInitialSyncState } = await import('../cloud/initial-sync-state.js');
+      const generation = currentSignInGeneration();
+      const { getCloudSyncClient } = await import('../cloud/sync-client.js');
+      const client = getCloudSyncClient();
+      const current = () => dbForReconcile.open && isLoggedIn()
+        && generation === currentSignInGeneration() && client === getCloudSyncClient();
+      const [{ runExclusive }, { Reconciler }, { isInitialSyncState }] = await Promise.all([
+        import('../cloud/reconcile-lock.js'), import('../cloud/reconciler.js'), import('../cloud/initial-sync-state.js'),
+      ]);
+      if (!current()) return { success: false, error: 'not_initialized' };
       const outcome = await runExclusive(async (register) => {
         const reconciler = new Reconciler(dbForReconcile);
         register(reconciler);
@@ -337,6 +319,10 @@ export function registerCloudHandlers(db?: Database.Database): void {
         return reconciler.runAll(isInitialSyncState(dbForReconcile));
       });
       if (!outcome.ok) return { success: false, error: 'already_running' };
+      if (!current()) return { success: false, error: 'not_initialized' };
+      const changed = outcome.value.some(r => r.uploaded > 0 || r.downloaded > 0);
+      if (changed && client) client.notifyReconcileChanges();
+      else emitCloudChanged(changed);
       return { success: true, results: outcome.value };
     } catch (err) {
       return { success: false, error: (err as Error).message };
@@ -362,15 +348,38 @@ export function registerCloudHandlers(db?: Database.Database): void {
     }
   });
 
-  // 产品决策 #7(2026-05-20):用量查询(本地 active 节点数 vs 当前 plan 上限)。
-  // 仅当用户开了 cloud sync 才有意义,但 free plan 即便没开 sync 也会用 500 上限
-  // 作为参考显示。
-  // 设备列表与主设备（主设备负责后台记忆整理）。
-  ipcMain.handle('cloud:devices', async () => {
+  // 同一会话内只共享还在途的列表。切换主设备、重新登录或重新显示窗口后须取新状态。
+  let deviceRead: {
+    generation: number; epoch: number; base: string; token: string;
+    automatic: boolean; request: Promise<DeviceListResult>;
+  } | null = null;
+  ipcMain.handle('cloud:devices', async (_event, source?: unknown) => {
     if (!db) return { success: false, error: 'db_not_ready' };
     try {
-      const { fetchDeviceList } = await import('../cloud/primary-device.js');
-      return { success: true, data: await fetchDeviceList(db) };
+      const [role, auth, device] = await Promise.all([
+        import('../cloud/primary-device.js'), import('../cloud/auth-client.js'), import('../cloud/device.js'),
+      ]);
+      const generation = auth.currentSignInGeneration();
+      const epoch = device.getRegistrationEpoch();
+      const base = auth.getCloudBaseUrl();
+      const account = auth.getCloudAuth();
+      if (!account) return { success: false, error: 'not_logged_in' };
+      const token = account.accessToken;
+      const automatic = source === 'automatic' || source === 'resume';
+      const retryLimit = !automatic && deviceRead?.automatic && device.getLastRegistrationOutcome()?.status === 'device_limit';
+      if (!deviceRead || deviceRead.generation !== generation || deviceRead.epoch !== epoch
+        || deviceRead.base !== base || deviceRead.token !== token || source === 'resume' || retryLimit) {
+        const request: Promise<DeviceListResult> = role.fetchDeviceList(db, { automatic }).then(data => {
+          if (auth.currentSignInGeneration() !== generation || !auth.isLoggedIn()
+            || device.getRegistrationEpoch() !== epoch || auth.getCloudBaseUrl() !== base) throw new Error('not_logged_in');
+          if (deviceRead?.request !== request) throw new Error('superseded');
+          return data;
+        }).finally(() => {
+          if (deviceRead?.request === request) deviceRead = null;
+        });
+        deviceRead = { generation, epoch, base, token, automatic, request };
+      }
+      return { success: true, data: await deviceRead.request };
     } catch (err) {
       return { success: false, error: (err as Error).message };
     }
@@ -384,6 +393,7 @@ export function registerCloudHandlers(db?: Database.Database): void {
     try {
       const { setPrimaryDevice } = await import('../cloud/primary-device.js');
       await setPrimaryDevice(db, deviceId);
+      deviceRead = null;
       emitCloudChanged();
       return { success: true };
     } catch (err) {
@@ -391,7 +401,7 @@ export function registerCloudHandlers(db?: Database.Database): void {
     }
   });
 
-  ipcMain.handle('cloud:memory-usage', async () => {
+  ipcMain.handle('cloud:memory-usage', async (_event, source?: unknown) => {
     const FREE_LIMIT = 500;
     const PRO_LIMIT = 50000; // Pro 默认上限,纯展示用,不会真触发拒收
     try {
@@ -403,11 +413,10 @@ export function registerCloudHandlers(db?: Database.Database): void {
         .prepare('SELECT COUNT(*) AS n FROM nodes WHERE archived = 0')
         .get() as { n: number } | undefined;
       const used = row?.n ?? 0;
-      const { getCloudAuth, refreshPlanNow } = await import('../cloud/auth-client.js');
+      const { refreshPlanNow } = await import('../cloud/auth-client.js');
       // 升级/降级发生在服务端;读 plan 前先收敛一次,避免 Creem 升级后这里长期显示旧 plan。
       // 未登录时 refreshPlanNow 是廉价 no-op。
-      await refreshPlanNow();
-      const plan = (getCloudAuth()?.plan ?? 'free') as 'free' | 'pro' | 'pro_plus';
+      const plan = (await refreshPlanNow(source === 'resume' ? 'resume' : undefined) ?? 'free') as 'free' | 'pro' | 'pro_plus';
       const limit = plan === 'free' ? FREE_LIMIT : PRO_LIMIT;
       return { used, limit, plan };
     } catch (err) {

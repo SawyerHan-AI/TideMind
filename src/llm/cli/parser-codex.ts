@@ -68,6 +68,9 @@ export function parseCodexJsonLines(
     if (!event || typeof event.type !== 'string') {
       throw new CliLLMError('protocol', 'Codex CLI event is missing its type');
     }
+    if (completed || (turnStarted && event.type === 'turn.started')) {
+      throw new CliLLMError('protocol', 'Codex CLI returned events outside its single turn');
+    }
     if (event.type === 'error' || event.type === 'turn.failed') {
       const message = typeof event.message === 'string' ? event.message : 'Codex turn failed';
       throw new CliLLMError(classifyCliFailure(message), 'Codex turn failed');

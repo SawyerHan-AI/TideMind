@@ -38,24 +38,7 @@ function defaultConfigPath(): string {
   return path.join(os.homedir(), '.tidemind', 'config.toml');
 }
 
-/**
- * 检查并迁移 [llm] 节下三个 *_model 字段的过期 ID。
- * @param log 用于输出迁移日志(stderr)
- * @param configPath 可选自定义路径,默认 ~/.tidemind/config.toml
- * @returns 是否实际改写了文件
- */
-export function migrateConfigIfNeeded(log: Logger, configPath?: string): boolean {
-  const file = configPath ?? defaultConfigPath();
-  if (!fs.existsSync(file)) return false;
-
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, 'utf-8');
-  } catch (err) {
-    log.warn(`无法读取 config 进行迁移检查: ${(err as Error).message}`);
-    return false;
-  }
-
+function planModelRenames(raw: string) {
   const renames: Array<{ field: string; from: string; to: string }> = [];
 
   const newLines = raw.split('\n').map(line => {
@@ -73,12 +56,53 @@ export function migrateConfigIfNeeded(log: Logger, configPath?: string): boolean
     return line;
   });
 
-  if (renames.length === 0) return false;
+  return { renames, newLines };
+}
+
+/**
+ * 检查并迁移 [llm] 节下三个 *_model 字段的过期 ID。
+ * @param log 用于输出迁移日志(stderr)
+ * @param configPath 可选自定义路径,默认 ~/.tidemind/config.toml
+ * @returns 是否实际改写了文件
+ */
+export function migrateConfigIfNeeded(log: Logger, configPath?: string): boolean {
+  const file = configPath ?? defaultConfigPath();
+  if (!fs.existsSync(file)) return false;
+
+  let raw: string;
+  let target: string;
+  try {
+    target = fs.realpathSync(file);
+    raw = fs.readFileSync(target, 'utf-8');
+  } catch (err) {
+    log.warn(`无法读取 config 进行迁移检查: ${(err as Error).message}`);
+    return false;
+  }
+
+  let plan = planModelRenames(raw);
+  if (plan.renames.length === 0) return false;
 
   // Resolve the same configured data root before changing routes or backups.
   const parsed = parseToml(raw) as { general?: { data_dir?: string } };
   const dataDir = (parsed.general?.data_dir ?? path.join(os.homedir(), '.tidemind')).replace(/^~(?=$|\/)/, os.homedir());
   migrateExistingDatabaseIfNeeded(path.join(dataDir, 'graph', 'brain.sqlite'), file);
+
+  // v9 可能刚写入连接 ID，不能再用升级前的旧文本覆盖它。
+  try {
+    if (fs.realpathSync(file) !== target) {
+      log.warn('配置文件目标已变化，跳过自动迁移');
+      return false;
+    }
+    const current = fs.readFileSync(target, 'utf-8');
+    if (current !== raw) {
+      raw = current;
+      plan = planModelRenames(raw);
+      if (plan.renames.length === 0) return false;
+    }
+  } catch (err) {
+    log.warn(`无法复查迁移后的 config: ${(err as Error).message}`);
+    return false;
+  }
 
   // 同日多次启动只备份一次,避免覆盖原始备份
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -93,13 +117,13 @@ export function migrateConfigIfNeeded(log: Logger, configPath?: string): boolean
   }
 
   try {
-    fs.writeFileSync(file, newLines.join('\n'));
+    fs.writeFileSync(target, plan.newLines.join('\n'));
   } catch (err) {
     log.warn(`无法写回迁移后的 config: ${(err as Error).message}`);
     return false;
   }
 
-  for (const r of renames) {
+  for (const r of plan.renames) {
     log.info(`已自动迁移 ${r.field}: ${r.from} → ${r.to}`);
   }
   log.info(`原 config 已备份至 ${path.basename(backupPath)}`);

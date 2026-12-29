@@ -6,7 +6,7 @@
 // ============================================================
 
 import fs from 'node:fs';
-import { safeReadTextFileSync } from '../../utils/safe-fs.js';
+import { safeReadTextFileSync, safeStatSync } from '../../utils/safe-fs.js';
 import { expandTilde } from '../../utils/path.js';
 import type Database from 'better-sqlite3';
 import { getConfig, reloadConfig, isLlmConfigured } from '../../config.js';
@@ -15,26 +15,30 @@ import { logTimelineEvent } from '../../db/log.js';
 import { now } from '../../utils/time.js';
 
 import { SqliteRepository } from '../../db/sqlite-repository.js';
-import { walkMdFiles, buildBlockIndex, preprocessFile, stripCodeForScan } from './preprocessor.js';
+import { walkMdFiles, buildBlockIndex, readAndPreprocessFile, stripCodeForScan } from './preprocessor.js';
 import { SYSTEM_PROPERTIES } from './types.js';
 import { segmentContent } from './segmenter.js';
 import { classifyFiles, buildInDegreeMap, type ClassifiedFile, type ClassificationResult } from './classifier.js';
 import { inferPageDates, sortByTime, type InferredDates } from './time-inference.js';
 import { computeInitialHeat } from './initial-heat.js';
 import { importVersionHistory, scanVersionFiles, deduplicateVersions } from './version-files.js';
-import { ensureSyncSchema, setFileState, getFileState, computeFileHash, computeContentHash, computeSegmentHash, getFileStat } from './sync-state.js';
+import {
+  ensureSyncSchema, setFileState, getFileState, computeContentHash, computeSegmentHash, getFileStat,
+  markFullScanCompleted, resetFullScanState,
+} from './sync-state.js';
 import { digest } from '../../tools/digest.js';
 import { createLink, linkExists } from '../../db/links.js';
-import { promotePropertyValues, getOrCreateTagNode } from '../shared/property-promote.js';
+import { createTagNodeScope, promotePropertyValues, getOrCreateTagNode } from '../shared/property-promote.js';
 import { runAnnotation } from '../../metabolism/annotate.js';
 import { runLinkEvaluate } from '../../metabolism/link-evaluate.js';
 import { runKeystoneIdentification } from '../../metabolism/divergent.js';
 import { runCrystalEmergence } from '../../metabolism/divergent.js';
 import { runTemporalCrystal } from '../../metabolism/temporal-crystal.js';
 import { promoteFrequentTags } from '../../metabolism/tag-promote.js';
-import { markFullScanCompleted } from './sync-state.js';
+import { discardSourceSegments } from '../shared/version.js';
+import { processFileChange } from './queue.js';
 import { findLandingConnections } from '../../graph/landing.js';
-import { getVectorForNode } from '../../db/vectors.js';
+import { getVectorForNode, hasVectors } from '../../db/vectors.js';
 import { estimateCost } from '../../llm/pricing.js';
 import type { InitSessionContext } from '../shared/init-session.js';
 
@@ -175,12 +179,7 @@ export async function runInitialization(
   const startTime = Date.now();
   const startedAtIso = now();
 
-  const checkAborted = () => {
-    if (signal.aborted) {
-      throw signal.reason ?? new Error('初始化已中断');
-    }
-  };
-
+  signal.throwIfAborted();
   reloadConfig(); // 确保读到客户端最新保存的 config
   const config = getConfig();
 
@@ -192,9 +191,19 @@ export async function runInitialization(
     if (!logseqPath) throw new Error('Logseq path not configured');
     graphRoot = expandTilde(logseqPath);
   }
-  if (!fs.existsSync(graphRoot)) throw new Error(`Logseq path not found: ${graphRoot}`);
+  const rootStat = safeStatSync(graphRoot);
+  if (!rootStat?.isDirectory()) throw new Error(`Logseq path not found: ${graphRoot}`);
+  const rootChanged = () => {
+    const current = safeStatSync(graphRoot);
+    return !current?.isDirectory() || current.dev !== rootStat.dev || current.ino !== rootStat.ino;
+  };
+  const checkAborted = () => {
+    signal.throwIfAborted();
+    if (rootChanged()) throw new Error('Logseq 目录已断开或被替换');
+  };
 
   ensureSyncSchema(db);
+  resetFullScanState(db, sourceId);
 
   let nodesCreated = 0;
   let linksCreated = 0;
@@ -203,8 +212,13 @@ export async function runInitialization(
   ctx.reportPhase(0, '扫描分类', 0);
   log.info('Phase 0: 扫描分类');
 
-  const allFiles = walkMdFiles(graphRoot);
-  const classification = classifyFiles(allFiles, graphRoot);
+  let offline = false;
+  let incomplete = false;
+  const allFiles = walkMdFiles(graphRoot, () => { offline = true; }, () => { incomplete = true; });
+  // 分类、UUID 索引和时间推断共用同一份读取。入库前仍重新读取每个文件的最新快照。
+  const contentCache = new Map<string, string>();
+  const classification = classifyFiles(allFiles, graphRoot, contentCache);
+  if (incomplete || classification.files.length !== allFiles.length) throw new Error('Logseq 扫描不完整，请检查文件或目录是否可读');
   ctx.setProgress({ total: classification.summary.total, current: classification.summary.total });
 
   checkAborted();
@@ -213,18 +227,8 @@ export async function runInitialization(
   ctx.reportPhase(1, '预处理', classification.summary.total);
   log.info('Phase 1: 全量预处理');
 
-  buildBlockIndex(graphRoot);
-
-  // 共享文件内容缓存（时间推断 + 入度统计复用）
-  const contentCache = new Map<string, string>();
-  const readCached = (fp: string): string | null => {
-    if (!contentCache.has(fp)) {
-      const r = safeReadTextFileSync(fp);
-      if (!r.ok) return null;
-      contentCache.set(fp, r.content);
-    }
-    return contentCache.get(fp) ?? null;
-  };
+  buildBlockIndex(graphRoot, allFiles, contentCache);
+  const readCached = (fp: string): string | null => contentCache.get(fp) ?? null;
 
   // 时间推断（六层策略链）
   const inferredDates = inferPageDates(classification.files, readCached);
@@ -247,26 +251,37 @@ export async function runInitialization(
 
   // 文件 → 节点ID 映射（用于 Phase 3 显式链接）
   const fileToNodeIds = new Map<string, string[]>();
+  let failedFiles = 0;
 
   for (const file of sortedFiles) {
     checkAborted();
 
-    // 断点恢复：跳过已入库的文件
-    const existingState = getFileState(db, file.relPath, sourceId);
-    if (existingState && existingState.node_ids.length > 0) {
-      fileToNodeIds.set(file.title, existingState.node_ids);
-      nodesCreated += existingState.node_ids.length;
-      ctx.advance();
-      continue;
-    }
-
     try {
-      const nodeIds = await processFileForInit(db, file, graphRoot, inferredDates, inDegreeMap, importDate, sourceId);
+      // 恢复时复核上次已提交的文件。等待重试期间的编辑按增量更新，避免直接跳过旧版本。
+      let state = getFileState(db, file.relPath, sourceId);
+      let nodeIds: string[];
+      if (state?.node_ids.length) {
+        const snapshot = safeReadTextFileSync(file.filePath);
+        if (!snapshot.ok) throw new Error('断点文件暂不可读');
+        contentCache.set(file.filePath, snapshot.content);
+        const hash = computeContentHash(snapshot.content);
+        if (hash !== state.content_hash) {
+          await processFileChange(db, file.filePath, graphRoot, sourceId, () => signal.aborted || rootChanged());
+          checkAborted();
+          state = getFileState(db, file.relPath, sourceId);
+          if (state?.content_hash !== hash) throw new Error('断点文件更新未完成');
+        }
+        nodeIds = state.node_ids;
+      } else {
+        nodeIds = await processFileForInit(db, file, graphRoot, inferredDates, inDegreeMap, importDate, { ctx, checkAborted, contentCache });
+      }
       if (nodeIds.length > 0) {
         fileToNodeIds.set(file.title, nodeIds);
         nodesCreated += nodeIds.length;
       }
     } catch (err) {
+      checkAborted();
+      failedFiles++;
       log.warn(`文件入库失败 ${file.relPath}: ${(err as Error).message}`);
     }
 
@@ -274,13 +289,14 @@ export async function runInitialization(
     ctx.heartbeat();
   }
 
+  if (failedFiles > 0) throw new Error(`Logseq 文件入库失败 (${failedFiles})，已保留成功文件的断点`);
   log.info(`Phase 2 完成: ${nodesCreated} 个节点`);
   checkAborted();
 
   // === Phase 2.5: 版本文件导入 ===
   log.info('Phase 2.5: 版本文件导入');
   try {
-    const versionCount = await importVersionHistory(db, graphRoot, fileToNodeIds);
+    const versionCount = await importVersionHistory(db, graphRoot, fileToNodeIds, signal);
     if (versionCount > 0) {
       log.info(`Phase 2.5 完成: ${versionCount} 个历史版本`);
     }
@@ -294,7 +310,7 @@ export async function runInitialization(
   ctx.reportPhase(3, '显式链接', nodesCreated);
   log.info('Phase 3: Logseq 显式链接转化');
 
-  const explicitResult = await createExplicitLinks(db, sortedFiles, fileToNodeIds, contentCache);
+  const explicitResult = await createExplicitLinks(db, sortedFiles, fileToNodeIds, contentCache, signal);
   linksCreated += explicitResult.created;
   const danglingRefs = explicitResult.dangling;
   ctx.setProgress({ current: nodesCreated });
@@ -350,14 +366,17 @@ export async function runInitialization(
   // === Phase 5: Landing Connections ===
   // nodes_vec.id 存的是 segment_id（`${nodeId}#${index}`），不是 node.id。
   // 必须通过 node_segments 桥接才能统计"已 embed 的节点数"。
-  const embeddedNodeCount = (db.prepare(
-    'SELECT COUNT(DISTINCT n.id) as cnt FROM nodes n JOIN node_segments s ON s.node_id = n.id JOIN nodes_vec v ON v.id = s.segment_id WHERE n.heat > 0.01 AND n.is_meta = 0 AND n.is_superseded = 0 AND n.archived = 0',
-  ).get() as { cnt: number }).cnt;
-  ctx.reportPhase(5, 'Landing 连接', embeddedNodeCount);
-  log.info(`Phase 5: Landing Connections (${embeddedNodeCount} 个节点)`);
+  const embeddedNodes = hasVectors(db) ? db.prepare(`
+    SELECT DISTINCT n.id FROM nodes n
+    JOIN node_segments s ON s.node_id = n.id
+    JOIN nodes_vec v ON v.id = s.segment_id
+    WHERE n.heat > 0.01 AND n.is_meta = 0 AND n.is_superseded = 0 AND n.archived = 0
+  `).all() as Array<{ id: string }> : [];
+  ctx.reportPhase(5, 'Landing 连接', embeddedNodes.length);
+  log.info(`Phase 5: Landing Connections (${embeddedNodes.length} 个节点)`);
 
   const landingResult = await createLandingConnections(
-    db,
+    db, embeddedNodes,
     () => signal.aborted,
     (n: number) => { ctx.advance(n); ctx.heartbeat(); },
   );
@@ -411,6 +430,7 @@ export async function runInitialization(
       log.warn(`拓扑结晶失败: ${(err as Error).message}`);
     }
 
+    checkAborted();
     try {
       const temporalResult = await runTemporalCrystal(db);
       crystalsCreated += temporalResult.crystals_created;
@@ -419,8 +439,7 @@ export async function runInitialization(
     }
   }
 
-  // 标记全量扫描完成
-  markFullScanCompleted(db, sourceId);
+  checkAborted();
 
   // 计算时间覆盖率（文件级别：有推断日期的文件 / 总文件数）
   const totalFiles = classification.files.length;
@@ -448,17 +467,27 @@ export async function runInitialization(
     durationMs,
   };
 
-  // 将报告作为节点存入图谱
-  await saveReportAsNode(db, report);
-
-  // 记录时间线事件
-  logTimelineEvent(db, {
-    type: 'memory',
-    subtype: 'logseq_sync',
-    title: JSON.stringify({ key: 'logseq_init_complete', params: { nodes: nodesCreated, links: linksCreated, crystals: crystalsCreated } }),
-    detail: report as unknown as Record<string, unknown>,
-    important: 1,
-  });
+  // 报告身份、全扫标记与时间线必须一起提交。回退时只识别本来源明确记录的报告。
+  const reportIds = await saveReportAsNode(db, report);
+  try {
+    checkAborted();
+    db.transaction(() => {
+      for (const id of reportIds) {
+        db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(`logseq_init_report:${sourceId}:${id}`, id);
+      }
+      if (!offline) markFullScanCompleted(db, sourceId);
+      logTimelineEvent(db, {
+        type: 'memory',
+        subtype: 'logseq_sync',
+        title: JSON.stringify({ key: 'logseq_init_complete', params: { nodes: nodesCreated, links: linksCreated, crystals: crystalsCreated } }),
+        detail: report as unknown as Record<string, unknown>,
+        important: 1,
+      });
+    })();
+  } catch (err) {
+    discardSourceSegments(db, reportIds);
+    throw err;
+  }
 
   log.info(`初始化完成! 耗时 ${Math.round(durationMs / 1000)}s, ${nodesCreated} 节点, ${linksCreated} 链接`);
 
@@ -477,8 +506,9 @@ async function processFileForInit(
   inferredDates: InferredDates,
   inDegreeMap: Map<string, number>,
   importDate: string,
-  sourceId?: string,
+  options: { ctx: InitSessionContext; checkAborted: () => void; contentCache: Map<string, string> },
 ): Promise<string[]> {
+  const { ctx: { sourceId, signal }, checkAborted, contentCache } = options;
   const repo = new SqliteRepository(db);
   // 计算初始 heat 和原始创建时间
   const dateInfo = inferredDates.get(file.title);
@@ -488,184 +518,139 @@ async function processFileForInit(
     ? `${dateInfo.date}T00:00:00.000Z`
     : undefined;
 
-  // 避免 TOCTOU：在 digest（分钟级）开始前抓 stat snapshot,写回 sync state 的 mtime/size
-  // 用它,而不是 digest 后重读盘。否则 digest 期间用户编辑文件 → 下一轮增量 isFileChanged
-  // 的 mtime+size 快速路径短路判未变更,这次编辑永久丢失。与增量路径(queue.ts)一致。
+  // 内容、hash 和 stat 全部在 digest 前获取，提交失败或取消时只补偿本文件新建的节点。
   const snapshotStat = getFileStat(file.filePath);
-
-  // 空白页 → 创建普通节点（不直接标记 is_tag，由 promoteFrequentTags 按阈值判断）
-  if (file.category === 'empty_tag') {
-    // 空白页分支不走 preprocessFile（拿不到 rawContent),在 digest 前读一份 content
-    // snapshot 算 hash,保证 hash 与 mtime/size 来自同一时刻;走 safe-fs,dataless 时为 undefined。
-    const snapshotRead = safeReadTextFileSync(file.filePath);
-    const snapshotContentHash = snapshotRead.ok ? computeContentHash(snapshotRead.content) : undefined;
-    // read-time snapshot:入口 stat 为 null 但此处读成功 ⇒ 文件可读,在 digest 前补抓
-    // stat,与 snapshotContentHash 同源;若内容也没读到则保持 null(updateSyncState 会跳过)。
-    const tagSnapshot = (snapshotStat === null && snapshotRead.ok) ? getFileStat(file.filePath) : snapshotStat;
-    const result = await digest(repo, {
-      content: file.title,
-      source: { tool: 'logseq', files: [file.relPath] },
-      context: `Logseq 标签页: ${file.title}`,
-      tags: [file.title],
-      async: false,
-      initialHeat,
-      created: originalCreated,
-      // 身份由 file.relPath 负责
-      skipDedupMerge: true,
-    });
-    const nodeIds = result.created_nodes?.map(n => n.id) ?? [];
-    // 更新同步状态(F3: empty_tag 单 title 段,每节点对齐一个段 hash)
-    updateSyncState(db, file, nodeIds, sourceId, snapshotContentHash, tagSnapshot, nodeIds.map(() => computeSegmentHash(file.title)));
-    return nodeIds;
-  }
-
-  // 其他文件 → 预处理 + 分段 + digest
-  const preprocessed = preprocessFile(file.filePath, graphRoot);
-  if (!preprocessed) return [];
-
-  // read-time snapshot:入口 stat 为 null 但 preprocessFile 随后成功 ⇒ 文件此刻可读,
-  // 在 digest 前补抓 stat,与下面的 contentHash 同源。
-  const regularSnapshot = snapshotStat ?? getFileStat(file.filePath);
-
-  // 避免 TOCTOU：用预处理时读到的 rawContent 算 hash,而不是 digest 后重读盘。
-  // preprocessFile 要么返回 null(上方已 return),要么 rawContent 恒为字符串
-  // (preprocessor.ts 所有返回路径都填),与 Obsidian 写法对齐,无需 undefined 守卫。
-  const contentHash = computeContentHash(preprocessed.rawContent);
-
-  const segments = segmentContent(
-    preprocessed.cleanContent,
-    preprocessed.title,
-    file.category === 'journal',
-  );
-
-  if (segments.length === 0) return [];
-
-  // #5 Logseq 属性提取：将自定义属性拼入上下文
-  const propEntries = Object.entries(preprocessed.metadata.properties);
-  const propsStr = propEntries.length > 0
-    ? `属性: ${propEntries.slice(0, 10).map(([k, v]) => `${k}=${v}`).join(', ')}`
-    : '';
-
   const nodeIds: string[] = [];
-  const segmentHashes: string[] = []; // F3(2026-06-24): 与 nodeIds 严格等长,首次编辑时增量路径段级复用可命中,不再全量重 digest
+  const segmentHashes: string[] = [];
+  const tagScope = createTagNodeScope(db, () => signal.aborted);
+  const propertyLinks: Array<() => void> = [];
+  const commit = (contentHash: string, stat: ReturnType<typeof getFileStat>, title = file.title) => {
+    checkAborted();
+    db.transaction(() => {
+      for (const create of propertyLinks) create();
+      for (let i = 1; i < nodeIds.length; i++) {
+        createLink(db, {
+          from_id: nodeIds[i],
+          to_id: nodeIds[i - 1],
+          relation: [{ type: 'part_of', confidence: 0.95 }],
+          strength: 0.9,
+          note: `页面分段 ${i + 1}/${nodeIds.length}: ${title}`,
+          auto: true,
+          status: 'confirmed',
+        });
+      }
+      setFileState(db, {
+        file_path: file.relPath, content_hash: contentHash, mtime: stat?.mtime ?? 0, size: stat?.size ?? 0,
+        last_synced: now(), node_ids: nodeIds, segment_hashes: segmentHashes,
+      }, sourceId);
+    }).immediate();
+    return nodeIds;
+  };
 
-  for (const segment of segments) {
-    const contextParts = [
-      `Logseq: ${preprocessed.title}`,
-      segment.context !== preprocessed.title ? segment.context : '',
-      propsStr,
-      preprocessed.metadata.tags.length > 0
-        ? `标签: ${preprocessed.metadata.tags.join(', ')}`
-        : '',
-      preprocessed.metadata.pageRefs.length > 0
-        ? `关联页面: ${preprocessed.metadata.pageRefs.slice(0, 5).join(', ')}`
-        : '',
-    ].filter(Boolean).join(' | ');
-
-    const combinedTags = [
-      ...new Set([
-        ...preprocessed.metadata.tags,
-        ...preprocessed.metadata.pageRefs,
-      ]),
-    ];
-
-    const result = await digest(repo, {
-      content: segment.content,
-      // 日记页子节点不设 title——日期标题对多个 segment 都一样，不如让 annotate 生成有意义的标题
-      title: file.category === 'journal' ? undefined : preprocessed.title,
-      source: { tool: 'logseq', files: [file.relPath] },
-      context: contextParts,
-      tags: combinedTags.length > 0 ? combinedTags : undefined,
-      async: false,
-      initialHeat,
-      created: originalCreated,
-      // 身份由 file.relPath + segment 顺序负责
-      skipDedupMerge: true,
-    });
-
-    if (result.created_nodes && result.created_nodes.length > 0) {
-      const segHash = computeSegmentHash(segment.content); // F3:与增量路径 queue.ts 同算法
-      for (const n of result.created_nodes) {
-        nodeIds.push(n.id);
-        segmentHashes.push(segHash); // 同段多节点共享 hash,保持与 nodeIds 等长
+  try {
+    if (file.category === 'empty_tag') {
+      const snapshot = safeReadTextFileSync(file.filePath);
+      if (!snapshot.ok) throw new Error('空白页暂不可读');
+      // 分类之后文件可能已经写入正文，不能以标题节点覆盖新内容的 hash。
+      if (Buffer.byteLength(snapshot.content) <= 2) {
+        contentCache.set(file.filePath, snapshot.content);
+        const stat = snapshotStat ?? getFileStat(file.filePath);
+        const result = await digest(repo, {
+          content: file.title,
+          source: { tool: 'logseq', files: [file.relPath] },
+          context: `Logseq 标签页: ${file.title}`,
+          tags: [file.title],
+          async: false, initialHeat, created: originalCreated, skipDedupMerge: true,
+        });
+        for (const node of result.created_nodes ?? []) {
+          nodeIds.push(node.id);
+          segmentHashes.push(computeSegmentHash(file.title));
+        }
+        return commit(computeContentHash(snapshot.content), stat);
       }
     }
-  }
 
-  // #3 多段 part_of 关系串联：按顺序创建 part_of 链接
-  if (nodeIds.length > 1) {
-    for (let i = 1; i < nodeIds.length; i++) {
-      createLink(db, {
-        from_id: nodeIds[i],
-        to_id: nodeIds[i - 1],
-        relation: [{ type: 'part_of', confidence: 0.95 }],
-        strength: 0.9,
-        note: `页面分段 ${i + 1}/${nodeIds.length}: ${preprocessed.title}`,
-        auto: true,
-        status: 'confirmed',
-      });
-    }
-  }
+    const snapshot = readAndPreprocessFile(file.filePath, graphRoot);
+    if (snapshot.kind === 'unreadable') throw new Error('笔记暂不可读');
+    if (snapshot.kind === 'empty') return [];
+    const preprocessed = snapshot.page;
+    contentCache.set(file.filePath, preprocessed.rawContent);
+    const regularSnapshot = snapshotStat ?? getFileStat(file.filePath);
+    const contentHash = computeContentHash(preprocessed.rawContent);
 
-  // 属性值提升为 tag 节点
-  if (propEntries.length > 0) {
-    await promotePropertyValues(
-      db, preprocessed.metadata.properties, nodeIds,
-      'logseq', SYSTEM_PROPERTIES, originalCreated,
+    const segments = segmentContent(
+      preprocessed.cleanContent,
+      preprocessed.title,
+      file.category === 'journal',
     );
+
+    if (segments.length === 0) return [];
+
+    // #5 Logseq 属性提取：将自定义属性拼入上下文
+    const propEntries = Object.entries(preprocessed.metadata.properties);
+    const propsStr = propEntries.length > 0
+      ? `属性: ${propEntries.slice(0, 10).map(([k, v]) => `${k}=${v}`).join(', ')}`
+      : '';
+
+    for (const segment of segments) {
+      const contextParts = [
+        `Logseq: ${preprocessed.title}`,
+        segment.context !== preprocessed.title ? segment.context : '',
+        propsStr,
+        preprocessed.metadata.tags.length > 0
+          ? `标签: ${preprocessed.metadata.tags.join(', ')}`
+          : '',
+        preprocessed.metadata.pageRefs.length > 0
+          ? `关联页面: ${preprocessed.metadata.pageRefs.slice(0, 5).join(', ')}`
+          : '',
+      ].filter(Boolean).join(' | ');
+
+      const combinedTags = [
+        ...new Set([
+          ...preprocessed.metadata.tags,
+          ...preprocessed.metadata.pageRefs,
+        ]),
+      ];
+
+      const result = await digest(repo, {
+        content: segment.content,
+        // 日记页子节点不设 title——日期标题对多个 segment 都一样，不如让 annotate 生成有意义的标题
+        title: file.category === 'journal' ? undefined : preprocessed.title,
+        source: { tool: 'logseq', files: [file.relPath] },
+        context: contextParts,
+        tags: combinedTags.length > 0 ? combinedTags : undefined,
+        async: false,
+        initialHeat,
+        created: originalCreated,
+        // 身份由 file.relPath + segment 顺序负责
+        skipDedupMerge: true,
+      });
+
+      if (result.created_nodes && result.created_nodes.length > 0) {
+        const segHash = computeSegmentHash(segment.content); // F3:与增量路径 queue.ts 同算法
+        for (const n of result.created_nodes) {
+          nodeIds.push(n.id);
+          segmentHashes.push(segHash); // 同段多节点共享 hash,保持与 nodeIds 等长
+        }
+      }
+      checkAborted();
+    }
+
+    // 属性值提升为 tag 节点
+    if (propEntries.length > 0) {
+      await promotePropertyValues(
+        db, preprocessed.metadata.properties, nodeIds,
+        'logseq', SYSTEM_PROPERTIES, originalCreated, tagScope, create => propertyLinks.push(create),
+      );
+    }
+
+    return commit(contentHash, regularSnapshot, preprocessed.title);
+  } catch (error) {
+    discardSourceSegments(db, nodeIds);
+    throw error;
+  } finally {
+    tagScope.finish();
   }
-
-  // 更新同步状态（即使只处理了部分段也写入，支持断点恢复）
-  updateSyncState(db, file, nodeIds, sourceId, contentHash, regularSnapshot, segmentHashes);
-
-  return nodeIds;
-}
-
-function updateSyncState(
-  db: Database.Database,
-  file: ClassifiedFile,
-  nodeIds: string[] = [],
-  sourceId?: string,
-  contentHash?: string,
-  snapshotStat?: { mtime: number; size: number } | null,
-  segmentHashes: string[] = [], // F3(2026-06-24): 与 nodeIds 等长的段 hash,写入 sync state 供首次编辑段级复用
-): void {
-  // snapshotStat 三态语义(与 4 条路径一致):调用方已在「内容读取成功那一刻、digest 前」
-  // 把有效 snapshot 捕获/补抓好传进来,这里不再重抓(digest 后重抓会拿到编辑后的 mtime/size
-  // 配 digest 前的 hash,下轮 isFileChanged 快速路径短路丢编辑)。
-  // 不给初始值:下面四个分支(含 return)恰好覆盖全部可达路径并各自赋值,
-  // 给 `= 0` 初始值反而成 no-useless-assignment(lint 阻塞项)。
-  let mtime: number, size: number;
-  if (snapshotStat) {
-    // 有 read-time snapshot:mtime/size 与 contentHash 同源(都反映被 digest 那份内容)。
-    mtime = snapshotStat.mtime;
-    size = snapshotStat.size;
-  } else if (snapshotStat === null && contentHash === undefined) {
-    // null 且无 contentHash = 内容根本没读到(dataless / 消失,本就没 digest)。整条跳过。
-    return;
-  } else if (snapshotStat === null) {
-    // null 但有 contentHash = 极罕见:内容读成功却连 read-time 补抓 stat 都失败。用 mtime=0/
-    // size=0 + 已算出的 hash；下一轮仍以内容 hash 作最终判断(既不丢编辑也无孤儿)。
-    mtime = 0;
-    size = 0;
-  } else {
-    // 未传(undefined) → 退回重读盘(保持旧行为)。
-    const fileStat = getFileStat(file.filePath);
-    mtime = fileStat?.mtime ?? 0;
-    size = fileStat?.size ?? 0;
-  }
-  // 优先用调用方已持有的 content hash（来自预处理 snapshot）,否则退回重读盘。
-  const hash = contentHash ?? computeFileHash(file.filePath);
-  if (hash === null) return; // dataless / missing — 不写入空 hash
-  setFileState(db, {
-    file_path: file.relPath,
-    content_hash: hash,
-    mtime,
-    size,
-    last_synced: now(),
-    node_ids: nodeIds,
-    segment_hashes: segmentHashes, // F3: 与 node_ids 等长,杜绝首次编辑 oldHashes=[] 全量重 digest
-  }, sourceId);
 }
 
 /**
@@ -676,6 +661,7 @@ async function createExplicitLinks(
   files: ClassifiedFile[],
   fileToNodeIds: Map<string, string[]>,
   fileContentCache: Map<string, string>,
+  signal: AbortSignal,
 ): Promise<{ created: number; dangling: number }> {
   let created = 0;
   let dangling = 0;
@@ -687,13 +673,9 @@ async function createExplicitLinks(
     const sourceNodeIds = fileToNodeIds.get(file.title);
     if (!sourceNodeIds || sourceNodeIds.length === 0) continue;
 
-    // 优先从缓存读取，否则读文件
-    let content = fileContentCache.get(file.filePath);
-    if (!content) {
-      const r = safeReadTextFileSync(file.filePath);
-      if (!r.ok) continue;
-      content = r.content;
-    }
+    // 链接必须对应实际入库的内容，避免读到导入期间的又一次改动。
+    const content = fileContentCache.get(file.filePath);
+    if (content === undefined) continue;
 
     // 修复(2026-05-09):先 stripCodeForScan 把代码块/行内 backtick 替换成
     // 空格再跑 regex,否则用户笔记里的代码示例(围栏内含 `[[name]]`)会被
@@ -704,6 +686,7 @@ async function createExplicitLinks(
     const uniqueRefs = [...new Set(refs)];
 
     for (const ref of uniqueRefs) {
+      signal.throwIfAborted();
       const sourceId = sourceNodeIds[0];
       const targetNodeIds = fileToNodeIds.get(ref);
 
@@ -725,8 +708,10 @@ async function createExplicitLinks(
         created++;
       } else {
         // 悬空引用 → 创建 tag 节点
+        const scope = createTagNodeScope(db, () => signal.aborted);
         try {
-          const tagNodeId = await getOrCreateTagNode(db, ref, 'logseq');
+          const tagNodeId = await getOrCreateTagNode(db, ref, 'logseq', undefined, scope);
+          signal.throwIfAborted();
           if (tagNodeId !== sourceId && !linkExists(db, sourceId, tagNodeId)) {
             createLink(db, {
               from_id: sourceId,
@@ -740,7 +725,10 @@ async function createExplicitLinks(
             created++;
           }
         } catch {
+          signal.throwIfAborted();
           dangling++;
+        } finally {
+          scope.finish();
         }
       }
     }
@@ -754,18 +742,10 @@ async function createExplicitLinks(
  */
 async function createLandingConnections(
   db: Database.Database,
+  nodes: Array<{ id: string }>,
   isAborted: () => boolean,
   onProgress: (count: number) => void,
 ): Promise<number> {
-  // nodes_vec.id 是 segment_id，不是 node.id。通过 node_segments 桥接取
-  // "有 embedding 的节点"；DISTINCT 防止多段节点被重复返回。
-  const nodes = db.prepare(`
-    SELECT DISTINCT n.id FROM nodes n
-    JOIN node_segments s ON s.node_id = n.id
-    JOIN nodes_vec v ON v.id = s.segment_id
-    WHERE n.heat > 0.01 AND n.is_meta = 0 AND n.is_superseded = 0 AND n.archived = 0
-  `).all() as Array<{ id: string }>;
-
   let totalLinks = 0;
   const failed: string[] = [];
 
@@ -784,7 +764,7 @@ async function createLandingConnections(
   };
 
   // 分批处理
-  for (let i = 0; i < nodes.length; i += batchSize) {
+  for (let i = 0; i < nodes.length;) {
     if (isAborted()) break;
 
     const batch = nodes.slice(i, i + batchSize);
@@ -799,6 +779,7 @@ async function createLandingConnections(
       }
     }
 
+    i += batch.length; // 下批大小可变，游标只按本批实际处理的数量前进。
     onProgress(batch.length);
 
     // 动态调整批大小
@@ -808,6 +789,8 @@ async function createLandingConnections(
     } else if (elapsed > 5000 && batchSize > MIN_BATCH_SIZE) {
       batchSize = Math.max(batchSize - 2, MIN_BATCH_SIZE);
     }
+    // SQLite 同步执行会阻塞下一次取消通知，每批结束后让事件循环处理已到达的请求。
+    await new Promise<void>(resolve => setImmediate(resolve));
   }
 
   // 重试失败节点（最多 2 轮）
@@ -835,7 +818,7 @@ async function createLandingConnections(
 /**
  * 将初始化报告作为节点存入图谱（走 digest 流程，获得 embedding + landing）
  */
-async function saveReportAsNode(db: Database.Database, report: InitReport): Promise<void> {
+async function saveReportAsNode(db: Database.Database, report: InitReport): Promise<string[]> {
   const repo = new SqliteRepository(db);
   const reportContent = [
     `Logseq 初始化报告`,
@@ -850,7 +833,7 @@ async function saveReportAsNode(db: Database.Database, report: InitReport): Prom
     `- 耗时: ${Math.round(report.durationMs / 1000)}s`,
   ].join('\n');
 
-  await digest(repo, {
+  const result = await digest(repo, {
     content: reportContent,
     source: { tool: 'logseq' },
     tags: ['初始化'],
@@ -858,4 +841,6 @@ async function saveReportAsNode(db: Database.Database, report: InitReport): Prom
     // 初始化报告每次都是独立事件，不应被向量归并
     skipDedupMerge: true,
   });
+  if (!result.created_nodes?.length) throw new Error('Logseq 初始化报告未保存');
+  return result.created_nodes.map(node => node.id);
 }

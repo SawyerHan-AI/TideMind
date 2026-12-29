@@ -77,6 +77,27 @@ describe('searchFTS', () => {
     }
   });
 
+  it('使用同一组标题、正文、标签权重返回 BM25 分数和排序', () => {
+    const title = seedNode(db, { title: 'quartz', content: 'many extra words to extend the document length' });
+    seedNode(db, { title: 'example', content: 'quartz' });
+    seedNode(db, { content: 'another document', tags: ['quartz'] });
+    const results = searchFTS(db, 'quartz');
+    const weighted = db.prepare(`
+      SELECT rowid, bm25(nodes_fts, 5.0, 1.0, 2.0) AS rank
+      FROM nodes_fts WHERE nodes_fts MATCH 'quartz' ORDER BY rank
+    `).all();
+    expect(results[0].id).toBe(title.id);
+    expect(results.map(({ rowid, rank }) => ({ rowid, rank }))).toEqual(weighted);
+  });
+
+  it('全文索引不可用时仍按匹配模式返回可用的行号', () => {
+    const match = seedNode(db, { content: 'alpha beta' });
+    seedNode(db, { content: 'alpha' });
+    db.exec('DROP TABLE nodes_fts');
+    const rowid = db.prepare('SELECT rowid FROM nodes WHERE id=?').pluck().get(match.id);
+    expect(searchFTS(db, 'alpha beta', 10, 'and')).toEqual([{ rowid, id: match.id, content: 'alpha beta', rank: -1 }]);
+  });
+
   it('should return empty for empty query', () => {
     seedNode(db, { content: 'some content' });
     const results = searchFTS(db, '');
@@ -144,4 +165,13 @@ describe('rebuildFTS', () => {
     const results = searchFTS(db, 'rebuild');
     expect(results).toHaveLength(1);
   });
+});
+
+it('BM25 同分时保留原热度索引的顺序，并在截断前过滤归档结果', () => {
+  seedNode(db, { content: 'fixed term', heat: 0.4 });
+  const a = seedNode(db, { content: 'fixed term', heat: 0.8 });
+  const b = seedNode(db, { content: 'fixed term', heat: 0.8 });
+  const hidden = seedNode(db, { content: 'fixed term', heat: 1 });
+  archiveNode(db, hidden.id);
+  expect(searchFTS(db, 'fixed term', 2).map(row => row.id)).toEqual([a.id, b.id]);
 });

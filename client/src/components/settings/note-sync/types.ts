@@ -73,5 +73,6 @@ export interface InitReport {
 const INIT_PHASES = ['scan', 'preprocess', 'digest', 'explicitLinks', 'annotate', 'landing', 'linkEval', 'keystone', 'emergence'] as const
 
 export function noteSourceInitPhases(toolType: string) {
+  if (toolType === 'apple-notes') return ['scan', 'digest', 'annotate', 'linkEval', 'keystone', 'emergence'] as const
   return toolType === 'obsidian' ? INIT_PHASES.slice(0, 4) : INIT_PHASES
 }

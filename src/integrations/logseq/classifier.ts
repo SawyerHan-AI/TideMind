@@ -51,6 +51,7 @@ const EMPTY_PAGE_THRESHOLD = 2;      // 字节数低于此值视为空白页
 export function classifyFiles(
   filePaths: string[],
   graphRoot: string,
+  contentCache?: Map<string, string>,
 ): ClassificationResult {
   const files: ClassifiedFile[] = [];
   const byCategory: Record<PageCategory, number> = {
@@ -79,6 +80,7 @@ export function classifyFiles(
       continue;
     }
     const content = readRes.content;
+    contentCache?.set(filePath, content);
 
     // 判断是否日记
     // 支持 YYYY-MM-DD / YYYY_MM_DD / YYYYMMDD 三种默认格式。

@@ -75,6 +75,25 @@ describe('CacheManager - applyChanges nodes', () => {
     expect(row.type).toBe('fact');
   });
 
+  it('reuses prepared statements but still applies same-clock edits and acknowledges newly pending failures', async () => {
+    const row = {
+      table: 'nodes', action: 'upsert', sync_version: 8,
+      data: { id: 'replay', content: 'fixture', edit_seq: 2, created: '2026-01-01T00:00:00Z', updated: '2026-01-01T00:00:00Z' },
+    };
+    await cache.applyChanges([row], '', false);
+    await cache.applyChanges([row], '', false); // Warm the update path too.
+    db.prepare(`INSERT INTO cloud_sync_dead_letters(resource_table,resource_id,sync_version,payload,error_message)
+      VALUES ('nodes','replay',8,'{}','fixture')`).run();
+    const prepare = vi.spyOn(db, 'prepare');
+    try {
+      await cache.applyChanges([{ ...row, data: { ...row.data, refinement: 0.8, is_tag: true } }], '', false);
+      expect(prepare).not.toHaveBeenCalled();
+    } finally { prepare.mockRestore(); }
+    expect(db.prepare('SELECT refinement,is_tag FROM nodes').get()).toEqual({ refinement: 0.8, is_tag: 1 });
+    expect(db.prepare('SELECT count(*) FROM cloud_sync_dead_letters').pluck().get()).toBe(0);
+    expect(cache.getLastSyncedVersion()).toBe(0);
+  });
+
   it('should update synced version to max of applied changes', async () => {
     const changes = [
       { table: 'nodes', action: 'upsert', sync_version: 3, data: { id: 'n-a', type: 'fact', content: 'a', heat: 1, refinement: 0, connectivity: 0, independence: 0, maturity_score: 0.2, created: '2026-01-01T00:00:00Z' } },

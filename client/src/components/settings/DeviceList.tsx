@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useDataRevision } from '../../contexts/DataChangeContext'
+import { useMountedRef } from '../../hooks/useMountedRef'
 import { Section } from './shared'
 import { ConfirmDialog } from '../shared/ConfirmDialog'
 import { timeAgo } from '../../lib/format'
@@ -22,7 +23,7 @@ function Tag({ children, accent = false }: { children: React.ReactNode; accent?:
 }
 
 /** 账号下的设备列表与主设备选择。主设备负责后台记忆整理。 */
-export function DeviceList({ syncEnabled }: { syncEnabled: boolean }) {
+export function DeviceList({ syncEnabled, resume }: { syncEnabled: boolean; resume: number }) {
   const { t } = useTranslation()
   const rev = useDataRevision(['cloud'])
   const [data, setData] = useState<CloudDeviceListData | null>(null)
@@ -31,25 +32,31 @@ export function DeviceList({ syncEnabled }: { syncEnabled: boolean }) {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState(false)
 
-  const load = useCallback(async () => {
+  const mounted = useMountedRef()
+  const request = useRef(0)
+  const load = useCallback(async (source?: 'automatic' | 'resume') => {
+    if (!mounted.current || document.visibilityState !== 'visible') return
+    const sequence = ++request.current
     setError(false)
     try {
-      const result = await window.api.cloud.devices()
+      const result = await window.api.cloud.devices(source)
       if (!result.success || !result.data) throw new Error(result.error ?? 'failed')
-      setData(result.data)
+      if (mounted.current && request.current === sequence) setData(result.data)
     } catch {
-      setError(true)
+      if (mounted.current && request.current === sequence) setError(true)
     }
-  }, [])
+  }, [mounted])
 
-  // 同步事件很频繁：打开时加载一次，之后最多每 30 秒随同步事件刷新一次。
-  const lastLoad = useRef(0)
+  // 打开页面及手动重试属于用户操作。恢复显示时立即取在线状态，其余同步事件沿用 30 秒间隔。
+  const lastLoad = useRef<{ time: number; resume: number } | null>(null)
   useEffect(() => {
-    if (!syncEnabled) return
-    if (Date.now() - lastLoad.current < 30_000) return
-    lastLoad.current = Date.now()
-    void load()
-  }, [syncEnabled, load, rev])
+    if (!syncEnabled || document.visibilityState !== 'visible') return
+    const previous = lastLoad.current
+    const now = Date.now()
+    if (previous?.resume === resume && now - previous.time < 30_000) return
+    lastLoad.current = { time: now, resume }
+    void load(!previous ? undefined : previous.resume !== resume ? 'resume' : 'automatic')
+  }, [syncEnabled, load, rev, resume])
 
   const confirm = async () => {
     if (!pending) return
