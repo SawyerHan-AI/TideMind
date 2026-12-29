@@ -1286,6 +1286,43 @@ describe('real-host Agent Integration acceptance verifier', () => {
 })
 
 
+describe('0.2.105 ordinary-use acceptance', () => {
+  const archive = 'tests/fixtures/agent-integration'
+  const archivedPolicy = path.join(archive, 'host-acceptance-requirements-0.2.105.json')
+  const policy = fs.existsSync(archivedPolicy) ? archivedPolicy : 'scripts/agent-integration-host-acceptance-requirements.json'
+  const manifest = fs.existsSync(archivedPolicy) ? path.join(archive, 'release-manifest-0.2.105.ts.txt') : undefined
+
+  it('keeps every target and upgrade source, with explicit disclosure and no full-host pass', () => {
+    const requirements = loadAgentHostAcceptanceRequirements(policy, manifest)
+    expect(requirements.appVersion).toBe('0.2.105')
+    expect(requirements.upgradeFromAppVersions).toEqual(['0.2.104'])
+    expect(requirements.realHostPolicy.reason).toContain('one M4')
+    expect(requirements.realHostPolicy.desktopAcceptance.releaseNotesDisclosureRequired).toBe(true)
+    expect(requirements.migrationAcceptanceDeferral).toMatchObject({
+      policyId: '0.2.105-single-user-manual-migration', scopes: ['upgrade_matrix', 'observed_schema41'],
+    })
+    expect(requirements.targets).toHaveLength(23)
+    expect(requirements.customTargets).toHaveLength(5)
+    for (const target of [...requirements.targets, ...requirements.customTargets]) {
+      const deferred = deferredHostAcceptanceTarget(requirements, target)
+      expect(deferred.realHostDeferral).toMatchObject({ status: 'deferred', policyId: '0.2.105-ordinary-use-only' })
+      expect(upgradeTargetIdentityDigest(deferred, requirements.releaseContractSha256)).toMatch(/^[a-f0-9]{64}$/)
+    }
+  })
+
+  it('rejects a copied approval for a subsequent release or an undisclosed desktop deferral', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'host-policy-'))
+    roots.push(root)
+    const file = path.join(root, 'requirements.json')
+    const data = JSON.parse(fs.readFileSync(policy, 'utf8'))
+    data.realHostPolicy.desktopAcceptance.releaseNotesDisclosureRequired = false
+    fs.writeFileSync(file, JSON.stringify(data))
+    expect(() => loadAgentHostAcceptanceRequirements(file, manifest)).toThrow(/approved disclosure/)
+    fs.writeFileSync(file, fs.readFileSync(policy, 'utf8').replaceAll('0.2.105', '0.2.106'))
+    expect(() => loadAgentHostAcceptanceRequirements(file, manifest)).toThrow(/acceptance requirements/)
+  })
+})
+
 describe('0.2.94 authorized Codex real-host policy', () => {
   it('keeps full catalog and migration matrix while requiring only Codex runtime steps', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'host-policy-')); roots.push(root)

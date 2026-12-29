@@ -95,6 +95,27 @@ describe('source release contract matches the actual runtime manifest', () => {
     expect(() => parseSourceAgentIntegrationReleaseContract(sourceManifest, mismatched)).toThrow(/unsupported Catalog instruction projection/)
   })
 
+  it('follows renamed tuple elements and rejects mismatched checks or delivery modes in Electron bundles', () => {
+    const renamed = catalogSource.replace(/\boptions\b/g, 'options2')
+      .replace('memoryTools, lifecycle] = modes', 'memoryTools, lifecycle2] = modes')
+      .replace('lifecycle ===', 'lifecycle2 ===')
+      .replace('\n        lifecycle,', '\n        lifecycle2,')
+    const embedded = renamed + '\n' + sourceManifest.replace("import { AGENT_CATALOG } from './catalog'", '')
+    expect(parseSourceAgentIntegrationReleaseContract(embedded)).toEqual(sourceContract)
+    for (const mismatched of [
+      embedded.replace('lifecycle2 ===', 'memoryTools ==='),
+      embedded.replace('\n        lifecycle2,', '\n        lifecycle,'),
+      embedded.replace('\n        lifecycle2,', '\n        memoryTools,'),
+      embedded.replace('memoryTools, lifecycle2] = modes', 'lifecycle2, memoryTools] = modes'),
+      embedded.replace('memoryTools, lifecycle2] = modes', 'memoryTools, lifecycle2] = other'),
+      embedded.replace('memoryTools, lifecycle2] = modes', 'memoryTools, memoryTools] = modes'),
+      embedded.replace('options2.lifecycleDomain', 'options.lifecycleDomain'),
+    ]) {
+      expect(mismatched).not.toBe(embedded)
+      expect(() => parseSourceAgentIntegrationReleaseContract(mismatched)).toThrow(/unsupported Catalog/)
+    }
+  })
+
   it('rejects unsupported components, ambiguous declarations and unknown Catalog syntax', () => {
     const unsupported = catalogSource.replace("'codex-cli': p0Components(['managed', 'managed', 'managed']", "'codex-cli': p0Components(['managed', 'managed', 'not_applicable']")
     expect(() => parseSourceAgentIntegrationReleaseContract(sourceManifest, unsupported)).toThrow(/not supported by Catalog/)

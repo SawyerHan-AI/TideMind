@@ -137,6 +137,51 @@ function releasedEntry(catalogId, disposition, targetCapability, requiredCompone
   })
 }
 
+// Rollup can rename both parameters and destructured bindings. Follow the
+// tuple positions through each branch so a renamed binding cannot hide a swap.
+function validateComponentFactory(parsed, components) {
+  const factories = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && node.name?.text === 'p0Components')
+  const factory = factories[0]
+  const [modes, options] = factory?.parameters ?? []
+  const [binding, returned] = factory?.body?.statements ?? []
+  if (factories.length !== 1 || factory.parameters.length !== 2
+    || !ts.isIdentifier(modes.name) || !ts.isIdentifier(options.name) || modes.dotDotDotToken || options.dotDotDotToken
+    || factory.body?.statements.length !== 2 || !ts.isVariableStatement(binding)
+    || binding.declarationList.declarations.length !== 1 || !(binding.declarationList.flags & ts.NodeFlags.Const)
+    || !ts.isReturnStatement(returned) || !returned.expression || !ts.isArrayLiteralExpression(returned.expression)
+    || returned.expression.elements.length !== components.length) throw new Error('unsupported Catalog p0Components parameters')
+  const { name, initializer } = binding.declarationList.declarations[0]
+  if (!initializer || !ts.isIdentifier(initializer) || initializer.text !== modes.name.text
+    || !ts.isArrayBindingPattern(name) || name.elements.length !== components.length
+    || name.elements.some(item => !ts.isBindingElement(item) || !ts.isIdentifier(item.name) || item.dotDotDotToken || item.initializer)
+    || new Set([modes.name.text, options.name.text, ...name.elements.map(item => item.name.text)]).size !== components.length + 2) {
+    throw new Error('unsupported Catalog mode bindings')
+  }
+  const literal = (node, value) => node && ts.isStringLiteral(node) && node.text === value
+  function hasFallback(expression, field, validate) {
+    if (!expression || !ts.isBinaryExpression(expression) || expression.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) return
+    const access = expression.left
+    return ts.isPropertyAccessExpression(access) && !access.questionDotToken && ts.isIdentifier(access.expression)
+      && access.expression.text === options.name.text && access.name.text === field && validate(expression.right)
+  }
+  for (const [index, [key, prefix]] of components.entries()) {
+    const mode = name.elements[index].name.text
+    const item = returned.expression.elements[index]
+    const projectsMode = node => node && ts.isIdentifier(node) && node.text === mode
+    const calls = (node, target) => ts.isCallExpression(node) && !node.questionDotToken && ts.isIdentifier(node.expression)
+      && node.expression.text === target && literal(node.arguments[0], key)
+    if (!ts.isConditionalExpression(item) || !ts.isBinaryExpression(item.condition)
+      || item.condition.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+      || !projectsMode(item.condition.left) || !literal(item.condition.right, 'not_applicable')
+      || !calls(item.whenTrue, 'notApplicable') || !calls(item.whenFalse, 'supportedComponent')
+      || !projectsMode(item.whenFalse.arguments[1])
+      || !hasFallback(item.whenFalse.arguments[2], prefix + 'Artifacts', ts.isArrayLiteralExpression)
+      || !hasFallback(item.whenFalse.arguments[3], prefix + 'Domain', value => literal(value, 'file_fragment'))) {
+      throw new Error(`unsupported Catalog ${key} projection`)
+    }
+  }
+}
+
 // Only the current Catalog's literal p0Components declarations are supported.
 // This is data parsing, not execution of Catalog or packaged application code.
 function catalogComponentDeclarations(source) {
@@ -175,18 +220,8 @@ function catalogComponentDeclarations(source) {
       : ts.isIdentifier(value) && value.text === (field === 'actions' ? 'actions' : parameterNames.get(field))
     if (!valid) throw new Error('unsupported Catalog supportedComponent projection')
   }
-  const factory = uniqueFunctionBody(source, 'function p0Components(', 'Catalog p0Components')
-  const factories = parsed.statements.filter(statement => ts.isFunctionDeclaration(statement) && statement.name?.text === 'p0Components')
-  if (factories.length !== 1 || factories[0].parameters.length !== 2
-    || !ts.isIdentifier(factories[0].parameters[1].name)) throw new Error('unsupported Catalog p0Components parameters')
-  // Rollup can rename this parameter (e.g. options2); bind references to the
-  // actual declaration rather than accepting an arbitrary options-like name.
-  const optionsName = factories[0].parameters[1].name.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const components = [['instruction', 'instruction', 'instruction'], ['memory_tools', 'memoryTools', 'memory'], ['lifecycle', 'lifecycle', 'lifecycle']]
-  for (const [key, mode, prefix] of components) {
-    const call = new RegExp(`supportedComponent\\(\\s*['"]${key}['"],\\s*${mode},\\s*${optionsName}\\.${prefix}Artifacts\\s*\\?\\?\\s*\\[[^\\]]*\\],\\s*${optionsName}\\.${prefix}Domain\\s*\\?\\?\\s*['"]file_fragment['"]`, 'u')
-    if (!call.test(factory)) throw new Error(`unsupported Catalog ${key} projection`)
-  }
+  const components = [['instruction', 'instruction'], ['memory_tools', 'memory'], ['lifecycle', 'lifecycle']]
+  validateComponentFactory(parsed, components)
   const result = new Map()
   for (const property of declarations[0].initializer.properties) {
     if (!ts.isPropertyAssignment(property) || !ts.isStringLiteral(property.name)
@@ -200,7 +235,7 @@ function catalogComponentDeclarations(source) {
     if (!Array.isArray(modes) || modes.length !== 3
       || modes.some(mode => !['managed', 'guided', 'detectable', 'cataloged', 'not_applicable'].includes(mode))
       || !options || Array.isArray(options) || typeof options !== 'object') throw new Error('invalid Catalog component modes/options')
-    result.set(id, new Map(components.map(([key, , prefix], index) => {
+    result.set(id, new Map(components.map(([key, prefix], index) => {
       const domain = options[`${prefix}Domain`] ?? 'file_fragment'
       if (!['file_fragment', 'directory', 'host_registry', 'plugin_manager', 'none'].includes(domain)) throw new Error('invalid Catalog mutation domain')
       return [key, { applicability: modes[index] === 'not_applicable' ? 'not_applicable' : 'supported', deliveryMode: modes[index], mutationDomain: domain }]

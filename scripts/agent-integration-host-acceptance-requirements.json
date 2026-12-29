@@ -77,5 +77,29 @@
       "schemaKind": "opencode_mcp",
       "selectorKey": "tidemind_opencode"
     }
-  ]
+  ],
+  "realHostPolicy": {
+    "id": "0.2.105-ordinary-use-only",
+    "requiredCatalogIds": [],
+    "otherCatalogs": "deferred",
+    "customPaths": "deferred",
+    "reason": "Ordinary use is required on one M4 Mac after a consistent backup and upgrade from 0.2.104. Check cold start, data and settings, account, primary-device role, sync and an actual selected local-subscription model call. The full Agent and Custom real-host matrix and a second installation are deferred and must be disclosed.",
+    "desktopAcceptance": {
+      "status": "deferred",
+      "releaseNotesDisclosureRequired": true,
+      "reason": "Complete Codex Desktop C4 lifecycle acceptance is deferred. Check ordinary Codex prepare and recall on the upgraded M4 and disclose the limits of this check."
+    }
+  },
+  "migrationAcceptanceDeferral": {
+    "policyId": "0.2.105-single-user-manual-migration",
+    "appVersion": "0.2.105",
+    "audience": "single_user",
+    "status": "deferred_to_installation",
+    "execution": "manual_after_release",
+    "scopes": [
+      "upgrade_matrix",
+      "observed_schema41"
+    ],
+    "reason": "The historical per-target upgrade matrix and observed schema 41 recovery are deferred and must be disclosed. The actual 0.2.104 to 0.2.105 M4 upgrade with data, configuration and role preservation is required before publication."
+  }
 }

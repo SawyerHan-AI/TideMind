@@ -269,9 +269,9 @@ export function loadAgentHostAcceptanceRequirements(
   const requirements = record(value, 'acceptance requirements')
   const singleUserRelease = ['0.2.94', '0.2.95'].includes(requirements.appVersion)
   const antigravityRelease = requirements.appVersion === '0.2.101'
-  // 0.2.102: no new host adapter. Full real-host acceptance is deferred for every catalog;
-  // ordinary use on both installation machines is checked outside this contract.
-  const ordinaryUseRelease = ['0.2.102', '0.2.103', '0.2.104'].includes(requirements.appVersion)
+  // Explicit version approvals only. The per-release policy identifies the machines
+  // on which ordinary use must be checked separately from this evidence contract.
+  const ordinaryUseRelease = ['0.2.102', '0.2.103', '0.2.104', '0.2.105'].includes(requirements.appVersion)
   const scopedRelease = singleUserRelease || antigravityRelease || ordinaryUseRelease
   exactKeys(requirements, [
     'schemaVersion', 'appVersion', 'releaseMacArchitectures', 'upgradeFromAppVersions', 'stepPolicy', 'customPaths', 'customGuidedTargets',
@@ -321,7 +321,7 @@ export function loadAgentHostAcceptanceRequirements(
       || policy.policyId !== `${requirements.appVersion}-single-user-manual-migration` || policy.audience !== 'single_user'
       || policy.status !== 'deferred_to_installation' || policy.execution !== 'manual_after_release'
       || JSON.stringify(policy.scopes) !== JSON.stringify(['upgrade_matrix','observed_schema41'])) {
-      throw new Error('migration deferral is only authorized for matching 0.2.94/0.2.95/0.2.101/0.2.102/0.2.103/0.2.104 single-user installation')
+      throw new Error('migration deferral is only authorized for matching 0.2.94/0.2.95/0.2.101/0.2.102/0.2.103/0.2.104/0.2.105 single-user installation')
     }
     nonEmptyString(policy.reason, 'migration deferral reason')
     migrationAcceptanceDeferral = Object.freeze({ ...policy, scopes: Object.freeze([...policy.scopes]) })
@@ -486,6 +486,7 @@ export function upgradeTargetIdentityDigest(target, releaseContractSha256) {
     '0.2.102-ordinary-use-only': '0.2.102',
     '0.2.103-ordinary-use-only': '0.2.103',
     '0.2.104-ordinary-use-only': '0.2.104',
+    '0.2.105-ordinary-use-only': '0.2.105',
   })[target.realHostDeferral.policyId]
   if (!contractVersion) throw new Error('unknown deferred upgrade policy')
   return sha256Bytes(Buffer.from(JSON.stringify([`${contractVersion}-deferred-upgrade-contract`, releaseContractSha256,
